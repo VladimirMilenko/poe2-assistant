@@ -1,0 +1,45 @@
+{
+  "numbers": {
+    "dps": 137.2880085195,
+    "life": 646.0,
+    "ehp": 953.58620696833,
+    "fire": 0.0,
+    "cold": 13.0,
+    "lightning": -1.0
+  },
+  "verdicts": {
+    "Amulet": "KEEP FOR LATER",
+    "Belt": "BIG UPGRADE",
+    "Body Armour": "KEEP FOR LATER",
+    "Boots": "KEEP FOR LATER",
+    "Gloves": "KEEP FOR LATER",
+    "Helmet": "KEEP FOR LATER",
+    "Ring 1": "KEEP FOR LATER",
+    "Ring 2": "KEEP FOR LATER",
+    "Weapon 1": "KEEP FOR LATER"
+  },
+  "advice": [
+    "res",
+    "gear-Weapon 1",
+    "planitem-Belt",
+    "gear-Boots",
+    "gear-Gloves",
+    "gear-Ring 1"
+  ],
+  "bases": {
+    "Amulet": "Lapis Amulet",
+    "Belt": "Invoking Belt",
+    "Body Armour": "Studded Vest",
+    "Boots": "Studded Boots",
+    "Gloves": "Bolstered Mitts",
+    "Helmet": "Swathed Cap",
+    "Ring 1": "Two-Stone Ring",
+    "Ring 2": "Two-Stone Ring",
+    "Weapon 1": "Alloy Crossbow"
+  },
+  "topStats": [
+    "#% increased movement speed",
+    "+# to level of all projectile skills",
+    "#% increased attack speed"
+  ]
+}

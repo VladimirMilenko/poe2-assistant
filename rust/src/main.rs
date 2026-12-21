@@ -1,0 +1,278 @@
+// PoE2 Assistant — native app (Rust + GPUI).
+//  • Path of Building (PoE2)'s calculation engine in a child process (exact DPS / EHP / resistances / attributes)
+//  • Assistant: plan vs. your character, slot values, divergence, new-drop impact, combat understanding
+//  • PoE account sync (PoB's OAuth flow), game log watcher, clipboard watcher, optional Claude coaching
+//  • Main window + in-game overlay
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
+mod account;
+mod ai;
+mod assess;
+mod art;
+mod assistant;
+mod buildfile;
+mod clientlog;
+mod coach;
+mod combat;
+mod config;
+mod craft;
+mod filter;
+mod journey;
+mod logfile;
+mod trade;
+mod update;
+mod engine;
+mod model;
+mod paths;
+mod pob;
+mod service;
+mod ui;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--pob-host") {
+        pob::host_main();
+    }
+    logfile::init();
+    if args.iter().any(|a| a == "--install") {
+        // what the packaged app does on first start, headless
+        let t = std::time::Instant::now();
+        match update::install() {
+            Ok(()) => {
+                println!("installed in {:.0}s, PoB ready: {}", t.elapsed().as_secs_f32(), paths::pob_installed());
+                if !args.iter().any(|a| a == "--selftest") {
+                    std::process::exit(0);
+                }
+            }
+            Err(e) => {
+                println!("install failed: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--selftest") {
+        std::process::exit(selftest::run());
+    }
+    ui::run();
+}
+
+/// Headless check of the whole pipeline: `poe2-helper --selftest [plan-file] [character-file]`.
+mod selftest {
+    use crate::assess::{build_advice, drop_verdict, impact_text};
+    use crate::assistant::Request;
+    use crate::service::Services;
+
+    pub fn run() -> i32 {
+        let args: Vec<String> = std::env::args().skip_while(|a| a != "--selftest").skip(1).filter(|a| !a.starts_with("--")).collect();
+        let root = crate::paths::root().to_path_buf();
+        let fx = root.join("test").join("fixtures");
+        let plan = args.first().map(std::path::PathBuf::from).unwrap_or(fx.join("target.build"));
+        let chr = args.get(1).map(std::path::PathBuf::from).unwrap_or(fx.join("user-build.txt"));
+        let t0 = std::time::Instant::now();
+        let s = Services::new();
+        if !s.load_game_data(false) {
+            println!("game data: exporting from PoB…");
+            if !s.load_game_data(true) {
+                println!("FAIL: no game data");
+                return 1;
+            }
+        }
+        println!("game data ok ({} ms)", t0.elapsed().as_millis());
+        let req = Request {
+            plan: std::fs::read_to_string(&plan).unwrap_or_default(),
+            character: std::fs::read_to_string(&chr).unwrap_or_default().trim().to_string(),
+            level: 32.0,
+            act: "3".into(),
+            combat: crate::assistant::CombatReq { mode: "clear".into(), overrides: Default::default() },
+            ..Default::default()
+        };
+        let a = match s.assistant.analyze(&req) {
+            Ok(a) => a,
+            Err(e) => {
+                println!("FAIL analyze: {e:#}");
+                return 1;
+            }
+        };
+        let you = a.you();
+        println!("analysis ok ({} ms): {} level {} — DPS {:.0}, life {:.0}", t0.elapsed().as_millis(), you.state.who(), you.state.level, crate::combat::dps_of(&you.state.stats), you.state.stats.g("Life"));
+        if let Some(p) = &a.plan {
+            println!("plan: {} ({} nodes)", p.name, p.details.node_ids.len());
+        }
+        if let Some(i) = &a.items {
+            println!("item layer: {} slots, archetype {}, elements {:?}", i.slots.len(), i.archetype, i.elements);
+            for (slot, e) in &i.slots {
+                if let Some(id) = &e.ideal {
+                    println!("  {slot}: {} — {} | {}", id.base.n, id.affixes.iter().map(|x| x.text.clone()).collect::<Vec<_>>().join("; "), e.regex);
+                }
+            }
+        }
+        if let Some(d) = &a.divergence {
+            println!("divergence: shared {} missing {} refunds {}", d.shared_nodes, d.missing_nodes.len(), d.refunds.as_ref().map_or(0, |r| r.nodes.len()));
+        }
+        for ad in build_advice(&a).iter().take(10) {
+            println!("  - {} {}", ad.title, ad.impact.as_ref().map(|d| format!("({})", impact_text(d))).unwrap_or_default());
+        }
+        // item check with one of the plan's items
+        if let Some((slot, it)) = a.plan.as_ref().and_then(|p| p.details.items.iter().next()) {
+            match s.assistant.compare(a.key.as_deref().unwrap_or(""), &it.raw) {
+                Ok(c) => {
+                    let v = drop_verdict(&c, &a);
+                    println!("compare {slot}: {:?}", v.map(|v| (v.kind.code(), v.slot, impact_text(&v.delta))));
+                }
+                Err(e) => println!("FAIL compare: {e:#}"),
+            }
+        }
+        match s.assistant.tree_layout() {
+            Ok(t) => println!("tree: {} nodes, {} edges", t.nodes.len(), t.edges.len()),
+            Err(e) => println!("FAIL tree: {e:#}"),
+        }
+        let mut fails = 0;
+        // new features on the real character
+        let sv = crate::assess::stat_values(&a);
+        println!("stat values: {}", sv.iter().take(5).map(|(v, d)| format!("{} → {}", v.roll_text, impact_text(d))).collect::<Vec<_>>().join(" | "));
+        if sv.is_empty() {
+            println!("FAIL stat values empty");
+            fails += 1;
+        }
+        if let Some(i) = &a.items {
+            for (slot, e) in &i.slots {
+                if !e.craft.is_empty() {
+                    println!("  craft {slot}: {}", e.craft.join(" / "));
+                }
+            }
+        }
+        let ups = crate::journey::upcoming(&a);
+        println!("upcoming: {}", ups.iter().take(6).map(|u| format!("lv{} {}", u.level, u.text)).collect::<Vec<_>>().join(" | "));
+        println!("points: {:?}", crate::journey::points_check(&a, "3", &Default::default()).map(|p| (p.allocated, p.from_level, p.unspent, p.maybe_missed.len())));
+        println!("max hits: {:?}", ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|k| a.you().state.stats.get(&format!("{k}MaximumHitTaken"))));
+        println!("post-mortem: {:?}", crate::journey::post_mortem(&a, Some(36)));
+        if let Some(gd) = s.assistant.gd.read().unwrap().clone() {
+            let f = crate::filter::blocks(&a, &gd, true);
+            println!("filter: {} blocks, {} bytes", f.matches("\nShow").count() + f.matches("\nHide").count() + usize::from(f.starts_with("Show")), f.len());
+            if f.is_empty() {
+                println!("FAIL filter empty");
+                fails += 1;
+            }
+        }
+        // coach tools (no API key needed: they only run PoB)
+        let req2 = req.clone();
+        let main_sup = a.you().details.groups.iter().find(|g| g.main).and_then(|g| g.gems.iter().find(|x| x.support).map(|x| x.name.clone()));
+        let t = crate::coach::run_tool(&s, &req2, "try_supports", &serde_json::json!({ "supports": main_sup.into_iter().collect::<Vec<_>>() }));
+        println!("tool try_supports: {t}");
+        let notable = a.divergence.as_ref().and_then(|d| d.missing_nodes.iter().find(|n| n.node.ty == "Notable").map(|n| n.node.name.clone()));
+        if let Some(n) = notable {
+            let t = crate::coach::run_tool(&s, &req2, "try_passive", &serde_json::json!({ "notable": n }));
+            println!("tool try_passive: {t}");
+            if t.starts_with("Error") {
+                fails += 1;
+            }
+        }
+        if let Some((_, it)) = a.plan.as_ref().and_then(|p| p.details.items.iter().next()) {
+            let t = crate::coach::run_tool(&s, &req2, "try_item", &serde_json::json!({ "item_text": it.raw }));
+            println!("tool try_item: {}", t.lines().take(2).collect::<Vec<_>>().join(" / "));
+            if t.starts_with("Error") {
+                fails += 1;
+            }
+        }
+        if std::env::args().any(|x| x == "--net") {
+            fails += net_checks(&a);
+        }
+        if std::env::args().any(|x| x == "--regress") {
+            fails += regress(&s, &a, std::env::args().any(|x| x == "--update"));
+        }
+        if fails > 0 {
+            println!("SELFTEST FAILED ({fails}) in {} ms", t0.elapsed().as_millis());
+            return 1;
+        }
+        println!("SELFTEST OK in {} ms", t0.elapsed().as_millis());
+        0
+    }
+
+    /// Network checks (public endpoints only): trade searches accepted by the trade API; coach request shape
+    /// accepted by Anthropic's token counter (free, needs ANTHROPIC_API_KEY or the saved key).
+    fn net_checks(a: &crate::model::Analysis) -> usize {
+        let mut fails = 0;
+        match crate::trade::stat_ids() {
+            Ok(ids) => {
+                println!("trade: {} stat ids", ids.len());
+                for (slot, e) in a.items.as_ref().map(|i| i.slots.iter().collect::<Vec<_>>()).unwrap_or_default() {
+                    let Some(url) = crate::trade::search_url(e, a.level(), &std::env::var("POE2_LEAGUE").unwrap_or("Standard".into()), &ids) else { continue };
+                    let q = urlencoding::decode(url.split("?q=").nth(1).unwrap()).unwrap().to_string();
+                    let n = serde_json::from_str::<serde_json::Value>(&q).unwrap()["query"]["stats"][0]["filters"].as_array().map_or(0, |f| f.len());
+                    let r = ureq::post(&format!("https://www.pathofexile.com/api/trade2/search/poe2/{}", urlencoding::encode(&std::env::var("POE2_LEAGUE").unwrap_or("Standard".into())))).set("User-Agent", "poe2-assistant/3.0").set("Content-Type", "application/json").send_string(&q);
+                    match r {
+                        Ok(r) => {
+                            let v: serde_json::Value = r.into_json().unwrap_or_default();
+                            println!("  trade {slot}: accepted ({n} mod filters) — {} results, id {}", v["total"], v["id"]);
+                        }
+                        Err(ureq::Error::Status(c, r)) => {
+                            println!("  FAIL trade {slot}: {c} {}", r.into_string().unwrap_or_default());
+                            fails += 1;
+                        }
+                        Err(e) => println!("  trade {slot}: network error {e}"),
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1500)); // be gentle with the trade API
+                }
+            }
+            Err(e) => println!("trade stats: {e:#}"),
+        }
+        match crate::config::api_key() {
+            Some(k) => match crate::ai::count_chat_tokens(&k, &crate::ai::analysis_context(a), "What's my biggest weakness?") {
+                Ok(n) => println!("coach request shape OK ({n} input tokens)"),
+                Err(e) => {
+                    println!("FAIL coach request: {e:#}");
+                    fails += 1;
+                }
+            },
+            None => println!("coach: no API key, skipped"),
+        }
+        fails
+    }
+
+    /// Golden snapshot of the fixture analysis: key numbers (±3%) and decisions (exact). `--update` rewrites it.
+    fn regress(s: &Services, a: &crate::model::Analysis, update: bool) -> usize {
+        use serde_json::{json, Value};
+        let st = &a.you().state.stats;
+        let mut verdicts = serde_json::Map::new();
+        if let Some(p) = &a.plan {
+            for (slot, it) in &p.details.items {
+                if let Ok(c) = s.assistant.compare(a.key.as_deref().unwrap_or(""), &it.raw) {
+                    verdicts.insert(slot.clone(), json!(drop_verdict(&c, a).map(|v| v.kind.code().to_string())));
+                }
+            }
+        }
+        let snap = json!({
+            "numbers": {
+                "dps": crate::combat::dps_of(st), "life": st.g("Life"), "ehp": crate::combat::ehp_of(st),
+                "fire": st.g("FireResist"), "cold": st.g("ColdResist"), "lightning": st.g("LightningResist"),
+            },
+            "verdicts": verdicts,
+            "advice": build_advice(a).iter().take(6).map(|x| x.id.clone()).collect::<Vec<_>>(),
+            "bases": a.items.as_ref().map(|i| i.slots.iter().map(|(k, e)| (k.clone(), json!(e.best_base.as_ref().map(|b| b.n.clone())))).collect::<serde_json::Map<_, _>>()),
+            "topStats": crate::assess::stat_values(a).iter().take(3).map(|x| x.0.key.clone()).collect::<Vec<_>>(),
+        });
+        let file = crate::paths::root().join("test").join("fixtures").join("native-regress.json");
+        if update || !file.exists() {
+            let _ = std::fs::write(&file, serde_json::to_string_pretty(&snap).unwrap());
+            println!("regress: baseline written to {}", file.display());
+            return 0;
+        }
+        let old: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap_or_default()).unwrap_or_default();
+        let mut fails = 0;
+        for (k, v) in snap["numbers"].as_object().unwrap() {
+            let (n, o) = (v.as_f64().unwrap_or(0.0), old["numbers"][k].as_f64().unwrap_or(f64::NAN));
+            if !((n - o).abs() <= o.abs() * 0.03 + 0.5) {
+                println!("REGRESS {k}: {o} → {n}");
+                fails += 1;
+            }
+        }
+        for k in ["verdicts", "advice", "bases", "topStats"] {
+            if snap[k] != old[k] {
+                println!("REGRESS {k}:\n  was {}\n  now {}", old[k], snap[k]);
+                fails += 1;
+            }
+        }
+        println!("regress: {}", if fails == 0 { "matches baseline".to_string() } else { format!("{fails} difference(s) — if intended, rerun with --update") });
+        fails
+    }
+}

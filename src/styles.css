@@ -1,0 +1,9 @@
+/* Small global touches on top of Mantine */
+body { background: #0f0d0b; }
+.r-NORMAL { color: #c8c8c8; } .r-MAGIC { color: #8c8cff; } .r-RARE { color: #ffff77; } .r-UNIQUE { color: #d07a3c; }
+.mods { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.mods li { padding: 1px 0; overflow-wrap: anywhere; }
+.mods li.imp { font-style: italic; color: var(--mantine-color-dimmed); }
+.mono { font-family: ui-monospace, Consolas, monospace; }
+.clickable { cursor: pointer; }
+.clickable:hover { outline: 1px solid var(--mantine-color-gold-6); }

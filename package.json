@@ -1,0 +1,38 @@
+{
+  "name": "poe2-assistant",
+  "version": "3.0.0",
+  "private": true,
+  "description": "PoE2 in-game assistant: Path of Building (PoE2) engine + real item data + optional Claude coaching. Tracks you against your build, evaluates drops, and finds where you diverge.",
+  "type": "module",
+  "scripts": {
+    "setup": "node scripts/setup-pob.mjs && node scripts/build-data.cjs",
+    "dev": "node server.mjs --dev",
+    "build": "tsc -p . && vite build",
+    "start": "node server.mjs",
+    "update-pob": "node scripts/setup-pob.mjs",
+    "data": "node scripts/build-data.cjs",
+    "test": "node test/test.mjs && node test/tracking.test.mjs && node test/pob.test.mjs && node test/account-import.test.mjs && node test/assistant.test.mjs && node test/concurrency.test.mjs",
+    "typecheck": "tsc -p .",
+    "overlay": "electron overlay/main.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.23.0",
+    "@mantine/core": "^7.13.2",
+    "@mantine/hooks": "^7.13.2",
+    "@tabler/icons-react": "^3.19.0",
+    "electron": "^33.2.0",
+    "koffi": "^2.16.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}

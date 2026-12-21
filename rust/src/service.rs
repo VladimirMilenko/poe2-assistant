@@ -1,0 +1,325 @@
+//! Background services shared by the main window and the overlay: the PoB engine + assistant, PoE account sync,
+//! the game log watcher and the clipboard watcher. Everything here is blocking and runs off the UI thread; the UI
+//! learns about changes through `Event`s.
+use anyhow::{bail, Result};
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::account::{now_ms, PoeAccount};
+use crate::assistant::Assistant;
+use crate::clientlog::{find_client_log, ClientLogWatcher, LogEvent};
+use crate::config::{self, StoredCharacter};
+use crate::engine::{GameData, RawGameData};
+use crate::paths;
+use crate::pob::PobEngine;
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// account character synced (changed = new data)
+    Character { changed: bool, level: Option<u32>, name: String },
+    AccountError(String),
+    /// login finished (Ok) or failed
+    Login(Result<(), String>),
+    Level { character: String, level: u32 },
+    Area(String),
+    /// a player died (name from the log) — the store checks it's you
+    Death(String),
+    AreaLevel(u32),
+    LogFound(String),
+    /// item-looking text copied in the game (Ctrl+C)
+    Clipboard(String),
+    DataReady,
+}
+
+pub struct Services {
+    pub pob: Arc<PobEngine>,
+    pub assistant: Arc<Assistant>,
+    pub account: Arc<PoeAccount>,
+    pub log: Arc<ClientLogWatcher>,
+    tx: flume::Sender<Event>,
+    pub rx: flume::Receiver<Event>,
+    syncing: Mutex<()>,
+    soon_gen: AtomicU64,
+    level_gen: AtomicU64,
+    clip_on: Arc<AtomicBool>,
+}
+
+impl Services {
+    pub fn new() -> Arc<Services> {
+        let pob = Arc::new(PobEngine::new());
+        let assistant = Arc::new(Assistant::new(pob.clone()));
+        let ua = format!("Path of Building/{}", paths::pob_version().unwrap_or_else(|| "0.0".into()));
+        let (tx, rx) = flume::unbounded();
+        Arc::new(Services {
+            pob,
+            assistant,
+            account: Arc::new(PoeAccount::new(ua)),
+            log: Arc::new(ClientLogWatcher::new()),
+            tx,
+            rx,
+            syncing: Mutex::new(()),
+            soon_gen: AtomicU64::new(0),
+            level_gen: AtomicU64::new(0),
+            clip_on: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.tx.send(e);
+    }
+
+    /// Boot: game data, PoB engine, game log, periodic account sync. Returns immediately.
+    pub fn start(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            me.load_game_data(false);
+            if !paths::pob_installed() {
+                // packaged app, first run: fetch the calculation engine
+                match crate::update::install() {
+                    Ok(()) => crate::logfile::log("Path of Building installed"),
+                    Err(e) => crate::logfile::log(format!("Path of Building install failed: {e:#}")),
+                }
+            }
+            if paths::pob_installed() {
+                if let Err(e) = me.pob.start() {
+                    crate::logfile::log(format!("PoB engine failed to start: {e:#}"));
+                }
+            }
+            if me.assistant.gd.read().unwrap().is_none() {
+                me.load_game_data(true);
+            }
+        });
+        let me = self.clone();
+        std::thread::spawn(move || me.client_log_loop());
+        let me = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let p = me.account.poe();
+            if !p.auto_sync || p.character.is_none() || p.refresh_token.is_none() {
+                continue;
+            }
+            let every = (p.interval_min.unwrap_or(10).max(5) as i64) * 60_000;
+            if p.last_sync.map_or(true, |t| now_ms() - t >= every) {
+                let _ = me.sync_character();
+            }
+        });
+    }
+
+    /// data/gamedata.json, or (missing / `rebuild`) exported from the installed PoB and saved.
+    pub fn load_game_data(&self, rebuild: bool) -> bool {
+        let file = paths::data_file();
+        if !rebuild {
+            if let Some(raw) = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str::<RawGameData>(&s).ok()) {
+                *self.assistant.gd.write().unwrap() = Some(Arc::new(GameData::new(raw)));
+                self.emit(Event::DataReady);
+                return true;
+            }
+        }
+        if !paths::pob_installed() {
+            return false;
+        }
+        match self.assistant.export_game_data() {
+            Ok(mut v) => {
+                v["meta"] = json!({
+                    "source": format!("PathOfBuilding-PoE2@{}", paths::pob_commit().or(paths::pob_version()).unwrap_or_else(|| "local".into())),
+                    "built": chrono::Utc::now().to_rfc3339(),
+                });
+                let _ = std::fs::create_dir_all(file.parent().unwrap());
+                let _ = std::fs::write(&file, serde_json::to_string(&v).unwrap_or_default());
+                if let Ok(raw) = serde_json::from_value::<RawGameData>(v) {
+                    *self.assistant.gd.write().unwrap() = Some(Arc::new(GameData::new(raw)));
+                    self.emit(Event::DataReady);
+                    return true;
+                }
+                false
+            }
+            Err(e) => {
+                crate::logfile::log(format!("Game data export failed: {e:#}"));
+                false
+            }
+        }
+    }
+
+    // ───────── account sync ─────────
+
+    pub fn sync_character(&self) -> Result<(bool, Option<u32>, String)> {
+        let Ok(_g) = self.syncing.try_lock() else { bail!("Already updating.") };
+        let Some(name) = self.account.poe().character else { bail!("Pick a character first.") };
+        match self.account.character(&name) {
+            Ok(data) => {
+                use sha1::Digest;
+                let json = serde_json::to_string(&data)?;
+                let hash = hex::encode(sha1::Sha1::digest(json.as_bytes()));
+                let changed = config::stored_character().map_or(true, |p| p.hash != hash);
+                if changed {
+                    config::store_character(&StoredCharacter { hash, at: now_ms(), name: name.clone(), json });
+                }
+                self.account.set_poe(json!({ "lastSync": now_ms(), "lastError": null }));
+                let level = data["character"]["level"].as_u64().map(|l| l as u32);
+                self.emit(Event::Character { changed, level, name: name.clone() });
+                Ok((changed, level, name))
+            }
+            Err(e) => {
+                self.account.set_poe(json!({ "lastError": e.to_string() }));
+                self.emit(Event::AccountError(e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    /// Gear changes aren't in the log, but people swap gear around zone changes (town, hideout, next area) — so sync
+    /// shortly after a zone change, and after an item check said "equip it". Never more than once a minute.
+    pub fn sync_soon(self: &Arc<Self>, delay_ms: i64) -> bool {
+        let p = self.account.poe();
+        if !p.auto_sync || p.character.is_none() || p.refresh_token.is_none() {
+            return false;
+        }
+        let wait = delay_ms.max(p.last_sync.unwrap_or(0) + 60_000 - now_ms());
+        let gen = self.soon_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(wait.max(0) as u64));
+            if me.soon_gen.load(Ordering::SeqCst) == gen {
+                let _ = me.sync_character();
+            }
+        });
+        true
+    }
+
+    fn on_log(self: &Arc<Self>, ev: LogEvent) {
+        match ev {
+            LogEvent::Level { character, level, .. } => {
+                self.emit(Event::Level { character: character.clone(), level });
+                let p = self.account.poe();
+                if !p.auto_sync || p.character.as_deref() != Some(&character) {
+                    return;
+                }
+                // wait a bit (people level up mid-fight), and keep at least 2 minutes between syncs
+                let wait = 30_000i64.max(p.last_sync.unwrap_or(0) + 120_000 - now_ms());
+                let gen = self.level_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let me = self.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(wait as u64));
+                    if me.level_gen.load(Ordering::SeqCst) == gen {
+                        let _ = me.sync_character();
+                    }
+                });
+            }
+            LogEvent::Area(a) => {
+                self.emit(Event::Area(a));
+                self.sync_soon(5_000);
+            }
+            LogEvent::Death(n) => self.emit(Event::Death(n)),
+            LogEvent::AreaLevel(l) => self.emit(Event::AreaLevel(l)),
+        }
+    }
+
+    /// Find the game log by itself: saved path → usual folders → registry / Steam / running game. Keep looking every 30 s.
+    fn client_log_loop(self: &Arc<Self>) {
+        loop {
+            if !self.log.status.lock().unwrap().watching {
+                let saved = self.account.poe().log_path;
+                let file = saved.clone().map(std::path::PathBuf::from).filter(|p| p.is_file()).or_else(find_client_log);
+                if let Some(f) = file {
+                    let me = self.clone();
+                    if self.log.start(&f, move |ev| me.on_log(ev)) {
+                        let fs = f.to_string_lossy().to_string();
+                        if saved.as_deref() != Some(fs.as_str()) {
+                            self.account.set_poe(json!({ "logPath": fs }));
+                        }
+                        self.emit(Event::LogFound(fs));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+    /// Use a log path the user typed in (only needed if it's never found).
+    pub fn set_log_path(self: &Arc<Self>, path: &str) {
+        self.account.set_poe(json!({ "logPath": path }));
+        let me = self.clone();
+        if self.log.start(std::path::Path::new(path), move |ev| me.on_log(ev)) {
+            self.emit(Event::LogFound(path.to_string()));
+        }
+    }
+
+    /// Update Path of Building to its latest version, restart it and rebuild item data.
+    pub fn update_pob(&self) -> Result<String> {
+        self.pob.kill();
+        let r = crate::update::apply();
+        self.assistant.reset();
+        if let Err(e) = self.pob.start() {
+            bail!("Path of Building didn't restart after the update: {e:#}");
+        }
+        let v = r?;
+        self.load_game_data(true);
+        Ok(v)
+    }
+
+    pub fn begin_login(self: &Arc<Self>) -> Result<String> {
+        let me = self.clone();
+        self.account.begin_login(move |r| me.emit(Event::Login(r.map_err(|e| e.to_string()))))
+    }
+
+    // ───────── clipboard: Ctrl+C on an item in the game ─────────
+
+    /// Watches the clipboard while on; forwards text that looks like a PoE item and nothing else.
+    pub fn set_clipboard_watch(self: &Arc<Self>, on: bool) {
+        if self.clip_on.swap(on, Ordering::SeqCst) == on || !on {
+            return;
+        }
+        let flag = self.clip_on.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let Ok(mut cb) = arboard::Clipboard::new() else { return };
+            let mut last: Option<String> = None; // ignore what was on the clipboard before watching started
+            while flag.load(Ordering::SeqCst) {
+                let text = cb.get_text().unwrap_or_default().replace('\r', "").trim().to_string();
+                match &last {
+                    None => last = Some(text),
+                    Some(l) if *l == text => {}
+                    Some(_) => {
+                        last = Some(text.clone());
+                        if looks_like_item(&text) {
+                            let _ = tx.send(Event::Clipboard(text));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+    }
+}
+
+pub fn looks_like_item(t: &str) -> bool {
+    t.len() < 8000 && t.lines().any(|l| l.starts_with("Item Class:") || l.starts_with("Rarity:"))
+}
+
+/// pobb.in / poe.ninja links → PoB code.
+pub fn fetch_build(url: &str) -> Result<String> {
+    let pobb = regex::Regex::new(r"(?i)pobb\.in/(?:pob/)?([\w-]+)").unwrap();
+    let ninja = regex::Regex::new(r"(?i)poe\.ninja/(?:poe2/)?pob/(?:raw/)?([\w-]+)").unwrap();
+    let raw = if let Some(c) = pobb.captures(url) {
+        format!("https://pobb.in/{}/raw", &c[1])
+    } else if let Some(c) = ninja.captures(url) {
+        format!("https://poe.ninja/poe2/pob/raw/{}", &c[1])
+    } else {
+        bail!("Supported links: pobb.in and poe.ninja. Otherwise paste a PoB code or load a .build file.")
+    };
+    let text = match ureq::get(&raw).set("User-Agent", "poe2-assistant/3.0").call() {
+        Ok(r) => r.into_string()?.trim().to_string(),
+        Err(ureq::Error::Status(c, _)) => bail!("Could not fetch build ({c})."),
+        Err(e) => bail!("Could not fetch build: {e}"),
+    };
+    let ok = regex::Regex::new(r"^[A-Za-z0-9_\-+/=\s]+$").unwrap();
+    if !ok.is_match(&text) || text.len() < 50 {
+        bail!("Link did not return a PoB code.");
+    }
+    Ok(text)
+}
+pub fn is_link(s: &str) -> bool {
+    let t = s.trim();
+    (t.starts_with("http://") || t.starts_with("https://")) && !t.contains('\n')
+}

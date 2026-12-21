@@ -1,0 +1,948 @@
+//! App state shared by the main window and the overlay, and every action the UI can take. Slow work (PoB, network)
+//! runs on plain threads; results come back through `bg()` and update the store on the UI thread.
+use gpui_kit::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::account::{now_ms, CharEntry};
+use crate::ai::{self, Coach, ItemOpinion};
+use crate::assess::{drop_verdict, impact_text, DropVerdict, Tab, Tone};
+use crate::assistant::{CombatReq, Request};
+use crate::config::{self, AppState, HistoryEntry};
+use crate::model::{Analysis, CompareResult, TreeLayout};
+use crate::service::{self, Event, Services};
+
+/// Run `f` on a thread; await the receiver for its result.
+pub fn bg<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> flume::Receiver<T> {
+    let (tx, rx) = flume::bounded(1);
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .expect("thread");
+    rx
+}
+
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub tone: Tone,
+    pub at: Instant,
+}
+
+pub struct Check {
+    pub raw: String,
+    pub compare: CompareResult,
+    pub verdict: Option<DropVerdict>,
+    pub ai: Option<Result<ItemOpinion, String>>,
+    pub ai_busy: bool,
+    pub at: Instant,
+    pub from_game: bool,
+    /// craft / vendor advice for the dropped item
+    pub craft: Vec<String>,
+}
+
+pub struct UpdateState {
+    pub checking: bool,
+    pub applying: bool,
+    pub status: Option<Result<crate::update::Status, String>>,
+}
+
+pub struct Store {
+    /// Item / gem name (lower case) → picture URL from the synced character.
+    pub art_idx: Arc<std::collections::HashMap<String, String>>,
+    /// Passive node id → decoded icon (tree canvas and lists).
+    pub tree_art: Arc<std::collections::HashMap<i64, (std::path::PathBuf, Arc<gpui_kit::RenderImage>)>>,
+    pub svc: Arc<Services>,
+    pub st: AppState,
+    pub analysis: Option<Arc<Analysis>>,
+    pub busy: bool,
+    pending: bool,
+    pub error: Option<String>,
+    pub check: Option<Check>,
+    pub checking: bool,
+    pub check_error: Option<String>,
+    pub coach: Option<Result<Coach, String>>,
+    pub coach_busy: bool,
+    pub toasts: Vec<Toast>,
+    toast_id: u64,
+    pub chars: Vec<CharEntry>,
+    pub chars_busy: bool,
+    pub syncing: bool,
+    pub tree: Option<Arc<TreeLayout>>,
+    tree_loading: bool,
+    pub tab: Tab,
+    pub area: Option<String>,
+    pub data_ready: bool,
+    pub data_busy: bool,
+    pub key_present: bool,
+    pub plan_busy: bool,
+    pub overlay_visible: bool,
+    pub area_level: Option<u32>,
+    /// latest death (for the overlay card)
+    pub death: Option<(crate::journey::DeathEntry, Instant)>,
+    filter_sig: Option<String>,
+    pub filter_error: Option<String>,
+    pub update: UpdateState,
+    pub chat_busy: bool,
+    pub trade_busy: Option<String>,
+}
+
+impl Store {
+    pub fn new(svc: Arc<Services>, cx: &mut Context<Self>) -> Self {
+        let st = AppState::load();
+        svc.set_clipboard_watch(st.watch);
+        let rx = svc.rx.clone();
+        // service events → store
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv_async().await {
+                if this.update(cx, |s, cx| s.on_event(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // toast expiry
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let ok = this.update(cx, |s, cx| {
+                let n = s.toasts.len();
+                s.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(6));
+                if n != s.toasts.len() {
+                    cx.notify();
+                }
+            });
+            if ok.is_err() {
+                break;
+            }
+        })
+        .detach();
+        let configured = st.configured();
+        let overlay_visible = st.overlay;
+        let mut s = Store {
+            svc,
+            st,
+            analysis: None,
+            busy: false,
+            pending: false,
+            error: None,
+            check: None,
+            checking: false,
+            check_error: None,
+            coach: None,
+            coach_busy: false,
+            toasts: vec![],
+            toast_id: 0,
+            chars: vec![],
+            chars_busy: false,
+            syncing: false,
+            tree: None,
+            tree_loading: false,
+            art_idx: Arc::new(crate::art::character_index()),
+            tree_art: Default::default(),
+            tab: match std::env::var("POE2_TAB").ok().as_deref() {
+                Some("item") => Tab::Item,
+                Some("combat") => Tab::Combat,
+                Some("gear") => Tab::Gear,
+                Some("skills") => Tab::Skills,
+                Some("tree") => Tab::Passives,
+                Some("stats") => Tab::Stats,
+                Some("setup") => Tab::Setup,
+                Some("journey") => Tab::Journey,
+                Some("coach") => Tab::Coach,
+                _ if configured => Tab::Home,
+                _ => Tab::Setup,
+            },
+            area: None,
+            data_ready: false,
+            data_busy: false,
+            key_present: config::api_key().is_some(),
+            plan_busy: false,
+            overlay_visible,
+            area_level: None,
+            death: None,
+            filter_sig: None,
+            filter_error: None,
+            update: UpdateState { checking: false, applying: false, status: None },
+            chat_busy: false,
+            trade_busy: None,
+        };
+        s.check_update(cx);
+        if configured {
+            s.analyze(cx);
+        }
+        if s.tab == Tab::Passives {
+            s.load_tree(cx);
+        }
+        if s.svc.account.connected() {
+            s.load_characters(cx);
+        }
+        s
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, tone: Tone, cx: &mut Context<Self>) {
+        self.toast_id += 1;
+        self.toasts.push(Toast { id: self.toast_id, text: text.into(), tone, at: Instant::now() });
+        cx.notify();
+    }
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.st.save();
+        cx.notify();
+    }
+    pub fn set_tab(&mut self, t: Tab, cx: &mut Context<Self>) {
+        self.tab = t;
+        if t == Tab::Passives {
+            self.load_tree(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        match ev {
+            Event::Character { changed, level, name } => {
+                self.syncing = false;
+                if changed {
+                    self.toast(format!("{name} updated from your account{}", level.map(|l| format!(" (level {l})")).unwrap_or_default()), Tone::Green, cx);
+                    if self.st.use_account {
+                        self.analyze(cx);
+                    }
+                }
+            }
+            Event::AccountError(e) => {
+                self.syncing = false;
+                self.toast(e, Tone::Red, cx);
+            }
+            Event::Login(r) => match r {
+                Ok(()) => {
+                    self.toast("PoE account connected", Tone::Green, cx);
+                    self.load_characters(cx);
+                }
+                Err(e) => self.toast(e, Tone::Red, cx),
+            },
+            Event::Death(name) => self.on_death(name, cx),
+            Event::AreaLevel(l) => {
+                self.area_level = Some(l);
+                cx.notify();
+            }
+            Event::Level { character, level } => {
+                self.st.journal.add_level(now_ms(), level);
+                self.st.save();
+                if !self.st.use_account {
+                    self.st.level = level as f64;
+                    self.st.save();
+                    self.toast(format!("{character} reached level {level}"), Tone::Gold, cx);
+                    self.analyze(cx);
+                } else {
+                    self.toast(format!("{character} reached level {level} — updating soon"), Tone::Gold, cx);
+                }
+            }
+            Event::Area(a) => {
+                self.area = Some(a);
+                cx.notify();
+            }
+            Event::LogFound(_) => cx.notify(),
+            Event::Clipboard(text) => {
+                if self.st.watch {
+                    self.check_item(text, true, cx);
+                }
+            }
+            Event::DataReady => {
+                self.data_ready = true;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn request(&self) -> Request {
+        let cj = if self.st.use_account { config::stored_character().map(|c| c.json) } else { None };
+        Request {
+            plan: self.st.plan_text.clone(),
+            character: if self.st.use_account { String::new() } else { self.st.char_text.clone() },
+            character_json: cj,
+            gear: self.st.gear.clone(),
+            level: self.st.level,
+            act: self.st.act.clone(),
+            combat: CombatReq { mode: self.st.combat_mode.clone(), overrides: self.st.combat_overrides.clone() },
+        }
+    }
+
+    /// Re-run the analysis (coalesces: one at a time, the latest request wins).
+    pub fn analyze(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            self.pending = true;
+            return;
+        }
+        let req = self.request();
+        if req.is_empty() {
+            self.analysis = None;
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.assistant.analyze(&req));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match r {
+                    Ok(Ok(a)) => {
+                        if let Some(you) = &a.you {
+                            if you.state.level > 0.0 && s.st.use_account {
+                                s.st.level = you.state.level;
+                            }
+                        }
+                        s.analysis = Some(a);
+                        s.coach = None;
+                        s.refresh_filter(false, cx);
+                        s.refresh_art(cx);
+                    }
+                    Ok(Err(e)) => s.error = Some(format!("{e:#}")),
+                    Err(_) => s.error = Some("analysis thread failed".into()),
+                }
+                if std::mem::take(&mut s.pending) {
+                    s.analyze(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Item check: compare against the current character (re-analyzing first if PoB holds another build).
+    pub fn check_item(&mut self, raw: String, from_game: bool, cx: &mut Context<Self>) {
+        let raw = raw.replace('\r', "").trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        if !self.st.configured() {
+            self.toast("Set up your character first (Setup tab).", Tone::Orange, cx);
+            return;
+        }
+        self.checking = true;
+        self.check_error = None;
+        self.st.candidate = raw.clone();
+        if !from_game {
+            self.tab = Tab::Item;
+        }
+        cx.notify();
+        let svc = self.svc.clone();
+        let req = self.request();
+        let raw2 = raw.clone();
+        let rx = bg(move || -> anyhow::Result<(Arc<Analysis>, CompareResult)> {
+            for _ in 0..2 {
+                let a = svc.assistant.analyze(&req)?;
+                match svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw2) {
+                    Ok(c) => return Ok((a, c)),
+                    Err(e) if e.to_string() == "stale" => {
+                        // the cached analysis no longer matches what PoB holds: force a fresh run
+                        *svc.assistant.last.lock().unwrap() = None;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            anyhow::bail!("Busy — try again.")
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.checking = false;
+                match r {
+                    Ok(Ok((a, c))) => {
+                        if let Some(e) = &c.error {
+                            s.check_error = Some(e.clone());
+                            cx.notify();
+                            return;
+                        }
+                        let v = drop_verdict(&c, &a);
+                        if let Some(v) = &v {
+                            s.st.history.insert(
+                                0,
+                                HistoryEntry {
+                                    at: now_ms(),
+                                    name: c.item.display_name(),
+                                    rarity: c.item.rarity.clone(),
+                                    slot: v.slot.clone(),
+                                    verdict: v.kind.code().into(),
+                                    impact: impact_text(&v.delta),
+                                    raw: raw.clone(),
+                                },
+                            );
+                            s.st.history.truncate(30);
+                            if v.kind.is_upgrade() {
+                                // you'll probably equip it: pick up the new gear from the account soon
+                                s.svc.sync_soon(45_000);
+                            }
+                        }
+                        let craft = v.as_ref().map(|v| s.svc.assistant.drop_craft(&raw, a.level(), &v.slot, v.kind.is_upgrade() || v.kind == crate::assess::VerdictKind::KeepForLater)).unwrap_or_default();
+                        s.analysis = Some(a);
+                        s.check = Some(Check { raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, craft });
+                        s.st.save();
+                    }
+                    Ok(Err(e)) => s.check_error = Some(format!("{e:#}")),
+                    Err(_) => s.check_error = Some("check failed".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn ask_item_ai(&mut self, cx: &mut Context<Self>) {
+        let (Some(key), Some(a), Some(c)) = (config::api_key(), self.analysis.clone(), self.check.as_mut()) else {
+            self.toast("Add an Anthropic API key in Setup to use the AI coach.", Tone::Orange, cx);
+            return;
+        };
+        let slot = c.verdict.as_ref().map(|v| v.slot.clone()).unwrap_or_default();
+        let ctx = ai::drop_context(&a, &c.compare, &slot);
+        c.ai_busy = true;
+        cx.notify();
+        let rx = bg(move || ai::item(&key, &ctx).map_err(|e| e.to_string()));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                if let Some(c) = s.check.as_mut() {
+                    c.ai_busy = false;
+                    c.ai = Some(r);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn ask_coach(&mut self, cx: &mut Context<Self>) {
+        let (Some(key), Some(a)) = (config::api_key(), self.analysis.clone()) else {
+            self.toast("Add an Anthropic API key in Setup to use the AI coach.", Tone::Orange, cx);
+            return;
+        };
+        if a.you.is_none() {
+            return;
+        }
+        self.coach_busy = true;
+        cx.notify();
+        let rx = bg(move || ai::coach(&key, &ai::analysis_context(&a)).map_err(|e| e.to_string()));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                s.coach_busy = false;
+                s.coach = Some(r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-read the character's picture links and download missing pictures in the background.
+    pub fn refresh_art(&mut self, cx: &mut Context<Self>) {
+        let idx = crate::art::character_index();
+        let urls: Vec<String> = idx.values().filter(|u| crate::art::cached(u).is_none()).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        self.art_idx = Arc::new(idx);
+        if urls.is_empty() {
+            return;
+        }
+        let rx = bg(move || crate::art::prefetch(urls));
+        cx.spawn(async move |this, cx| {
+            if let Ok(n) = rx.recv_async().await {
+                if n > 0 {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Cached picture for an item or gem, by any of its names.
+    pub fn art_for(&self, names: &[&str]) -> Option<std::path::PathBuf> {
+        names.iter().filter(|n| !n.is_empty()).find_map(|n| self.art_idx.get(&n.to_lowercase())).and_then(|u| crate::art::cached(u))
+    }
+
+    /// Decode passive icons for notables, keystones and jewel sockets (first time: a second or two, then cached PNGs).
+    fn load_tree_art(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.clone() else { return };
+        let rx = bg(move || {
+            crate::art::ensure_tree_sheets();
+            let mut m = std::collections::HashMap::new();
+            let mut by_icon: std::collections::HashMap<String, Option<(std::path::PathBuf, Arc<gpui_kit::RenderImage>)>> = Default::default();
+            for n in tree.nodes.iter().filter(|n| n.a.is_none() && !n.ic.is_empty() && !matches!(n.t.as_str(), "mastery" | "classstart" | "ascendstart")) {
+                let e = by_icon.entry(n.ic.clone()).or_insert_with(|| {
+                    let p = crate::art::passive_icon(&n.ic)?;
+                    let ri = crate::art::render_image(&p)?;
+                    Some((p, ri))
+                });
+                if let Some(v) = e {
+                    m.insert(n.id, v.clone());
+                }
+            }
+            m
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(m) = rx.recv_async().await {
+                let _ = this.update(cx, |s, cx| {
+                    s.tree_art = Arc::new(m);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_tree(&mut self, cx: &mut Context<Self>) {
+        if self.tree.is_some() || self.tree_loading {
+            return;
+        }
+        self.tree_loading = true;
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.assistant.tree_layout());
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.tree_loading = false;
+                match r {
+                    Ok(Ok(t)) => {
+                        s.tree = Some(t);
+                        s.load_tree_art(cx);
+                    }
+                    Ok(Err(e)) => s.toast(format!("Passive tree: {e:#}"), Tone::Red, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ───────── setup ─────────
+
+    /// Target build from pasted text: PoB code, pobb.in / poe.ninja link, or .build file contents.
+    pub fn set_plan_text(&mut self, text: String, label: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if service::is_link(&text) {
+            self.plan_busy = true;
+            cx.notify();
+            let rx = bg(move || service::fetch_build(&text));
+            cx.spawn(async move |this, cx| {
+                let r = rx.recv_async().await;
+                let _ = this.update(cx, |s, cx| {
+                    s.plan_busy = false;
+                    match r {
+                        Ok(Ok(code)) => s.set_plan_text(code, "Build from link".into(), cx),
+                        Ok(Err(e)) => s.toast(e.to_string(), Tone::Red, cx),
+                        Err(_) => {}
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.st.plan_text = text;
+        self.st.plan_label = label;
+        self.save(cx);
+        self.analyze(cx);
+    }
+    pub fn load_build_file(&mut self, cx: &mut Context<Self>) {
+        let rx = bg(|| rfd::FileDialog::new().add_filter("PoE2 build planner", &["build", "txt", "xml"]).pick_file());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(path)) = rx.recv_async().await {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let _ = this.update(cx, |s, cx| s.set_plan_text(text, name, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_characters(&mut self, cx: &mut Context<Self>) {
+        if self.chars_busy {
+            return;
+        }
+        self.chars_busy = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.account.characters());
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.chars_busy = false;
+                match r {
+                    Ok(Ok(mut c)) => {
+                        c.sort_by(|a, b| b.level.cmp(&a.level));
+                        s.chars = c;
+                    }
+                    Ok(Err(e)) => s.toast(e.to_string(), Tone::Red, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub fn pick_character(&mut self, name: String, cx: &mut Context<Self>) {
+        self.svc.account.set_poe(serde_json::json!({ "character": name, "autoSync": true }));
+        self.st.use_account = true;
+        self.st.save();
+        self.sync_now(cx);
+    }
+    pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.sync_character());
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.syncing = false;
+                if let Ok(Ok((changed, _, _))) = r {
+                    if !changed {
+                        s.toast("No changes since the last update", Tone::Gray, cx);
+                        if s.analysis.is_none() {
+                            s.analyze(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub fn login(&mut self, cx: &mut Context<Self>) {
+        match self.svc.begin_login() {
+            Ok(url) => {
+                cx.open_url(&url);
+                self.toast("Log in in your browser, then come back here.", Tone::Blue, cx);
+            }
+            Err(e) => self.toast(e.to_string(), Tone::Red, cx),
+        }
+    }
+    pub fn logout(&mut self, cx: &mut Context<Self>) {
+        self.svc.account.logout();
+        self.chars.clear();
+        self.st.use_account = false;
+        self.save(cx);
+        self.analyze(cx);
+    }
+    pub fn set_api_key(&mut self, key: String, cx: &mut Context<Self>) {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            config::set_api_key(None);
+            self.key_present = false;
+            self.toast("API key removed", Tone::Gray, cx);
+            return;
+        }
+        let rx = bg(move || ai::verify_key(&key).map(|_| key));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| match r {
+                Ok(Ok(k)) => {
+                    config::set_api_key(Some(&k));
+                    s.key_present = true;
+                    s.toast("API key saved — AI coach is on", Tone::Green, cx);
+                }
+                Ok(Err(e)) => s.toast(e.to_string(), Tone::Red, cx),
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+    pub fn rebuild_data(&mut self, cx: &mut Context<Self>) {
+        if self.data_busy {
+            return;
+        }
+        self.data_busy = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.load_game_data(true));
+        cx.spawn(async move |this, cx| {
+            let ok = rx.recv_async().await.unwrap_or(false);
+            let _ = this.update(cx, |s, cx| {
+                s.data_busy = false;
+                if ok {
+                    s.toast("Item data rebuilt from Path of Building", Tone::Green, cx);
+                    s.analyze(cx);
+                } else {
+                    s.toast("Could not rebuild item data (is Path of Building installed?)", Tone::Red, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    pub fn set_watch(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.st.watch = on;
+        self.svc.set_clipboard_watch(on);
+        self.save(cx);
+    }
+    pub fn set_combat_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        self.st.combat_mode = mode.into();
+        self.save(cx);
+        self.analyze(cx);
+    }
+    pub fn toggle_situation(&mut self, var: &str, on: bool, auto: bool, cx: &mut Context<Self>) {
+        if on == auto {
+            self.st.combat_overrides.remove(var);
+        } else {
+            self.st.combat_overrides.insert(var.into(), on);
+        }
+        self.save(cx);
+        self.analyze(cx);
+    }
+    pub fn toggle_overlay(&mut self, cx: &mut Context<Self>) {
+        self.overlay_visible = !self.overlay_visible;
+        self.st.overlay = self.overlay_visible;
+        if self.overlay_visible {
+            self.st.hud = true; // bring the HUD back if it was closed with ✕
+        }
+        self.save(cx);
+    }
+
+    // ───────── deaths ─────────
+
+    fn on_death(&mut self, name: String, cx: &mut Context<Self>) {
+        let mine = self.svc.account.poe().character.as_deref() == Some(name.as_str())
+            || self.svc.log.status.lock().unwrap().character.as_deref() == Some(name.as_str())
+            || self.analysis.is_none();
+        if !mine {
+            return;
+        }
+        let cause = self.analysis.as_ref().map(|a| crate::journey::post_mortem(a, self.area_level)).unwrap_or_default();
+        let d = crate::journey::DeathEntry {
+            at: now_ms(),
+            area: self.area.clone().unwrap_or_default(),
+            area_level: self.area_level,
+            level: self.analysis.as_ref().map(|a| a.level()).unwrap_or(self.st.level),
+            cause,
+        };
+        self.st.journal.add_death(d.clone());
+        self.st.save();
+        self.death = Some((d, Instant::now()));
+        cx.notify();
+    }
+
+    // ───────── loot filter ─────────
+
+    /// Rewrite the build-aware filter if it's on and the highlights changed (`force` = always).
+    pub fn refresh_filter(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.st.filter.enabled {
+            return;
+        }
+        let (Some(a), Some(gd)) = (self.analysis.clone(), self.svc.assistant.gd.read().unwrap().clone()) else { return };
+        let sig: String = crate::filter::blocks(&a, &gd, self.st.filter.hide_clutter).lines().skip(1).collect::<Vec<_>>().join("\n") + &format!("{:?}", self.st.filter.base);
+        if !force && self.filter_sig.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        match crate::filter::write(&a, &gd, self.st.filter.base.as_deref(), self.st.filter.hide_clutter) {
+            Ok(_) => {
+                self.filter_sig = Some(sig);
+                self.filter_error = None;
+                self.st.filter.last_written = Some(now_ms());
+                self.st.save();
+                if force {
+                    self.toast("Loot filter written — pick \"PoE2 Assistant\" in the game's options (Game → Item Filter)", Tone::Green, cx);
+                }
+            }
+            Err(e) => {
+                crate::logfile::log(format!("filter: {e:#}"));
+                self.filter_error = Some(format!("{e:#}"));
+            }
+        }
+        cx.notify();
+    }
+    pub fn set_filter(&mut self, f: impl FnOnce(&mut crate::config::FilterSettings), cx: &mut Context<Self>) {
+        f(&mut self.st.filter);
+        self.st.save();
+        self.refresh_filter(true, cx);
+        cx.notify();
+    }
+
+    // ───────── trade ─────────
+
+    /// League of the synced character; None = look up the current league.
+    pub fn league(&self) -> Option<String> {
+        config::stored_character()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.json).ok())
+            .and_then(|v| v["character"]["league"].as_str().or(v["league"].as_str()).map(String::from))
+    }
+    pub fn open_trade(&mut self, slot: String, cx: &mut Context<Self>) {
+        let Some(e) = self.analysis.as_ref().and_then(|a| a.items.as_ref()?.slots.get(&slot).cloned()) else { return };
+        let level = self.analysis.as_ref().map(|a| a.level()).unwrap_or(1.0);
+        let league = self.league();
+        self.trade_busy = Some(slot);
+        cx.notify();
+        let rx = bg(move || {
+            let league = league.unwrap_or_else(crate::trade::current_league);
+            crate::trade::stat_ids().map(|ids| crate::trade::search_url(&e, level, &league, &ids))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.trade_busy = None;
+                match r {
+                    Ok(Ok(Some(url))) => cx.open_url(&url),
+                    Ok(Ok(None)) => s.toast("No suggestion for that slot yet.", Tone::Gray, cx),
+                    Ok(Err(e)) => s.toast(format!("{e:#}"), Tone::Red, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ───────── Path of Building updates ─────────
+
+    pub fn check_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.checking || !crate::paths::pob_installed() {
+            return;
+        }
+        self.update.checking = true;
+        let rx = bg(crate::update::check);
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.update.checking = false;
+                if let Ok(r) = r {
+                    if let Err(e) = &r {
+                        crate::logfile::log(format!("update check: {e:#}"));
+                    }
+                    if matches!(&r, Ok(st) if st.available) {
+                        s.toast("A Path of Building update is available (game data changes) — Setup → Engine", Tone::Blue, cx);
+                    }
+                    s.update.status = Some(r.map_err(|e| format!("{e:#}")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.applying {
+            return;
+        }
+        self.update.applying = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.update_pob());
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.update.applying = false;
+                match r {
+                    Ok(Ok(v)) => {
+                        s.update.status = Some(Ok(crate::update::Status { current: v.clone(), latest: v, available: false }));
+                        s.tree = None;
+                        s.toast("Path of Building updated and item data rebuilt", Tone::Green, cx);
+                        s.analyze(cx);
+                    }
+                    Ok(Err(e)) => s.toast(format!("{e:#}"), Tone::Red, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ───────── chat coach ─────────
+
+    pub fn chat_send(&mut self, question: String, cx: &mut Context<Self>) {
+        let question = question.trim().to_string();
+        if question.is_empty() || self.chat_busy {
+            return;
+        }
+        let (Some(key), Some(a)) = (config::api_key(), self.analysis.clone()) else {
+            self.toast("Add an Anthropic API key in Setup, and set up your character first.", Tone::Orange, cx);
+            return;
+        };
+        if a.you.is_none() {
+            return;
+        }
+        let history: Vec<(String, String)> = self.st.coach_chat.iter().rev().take(12).rev().map(|l| (l.role.clone(), l.text.clone())).collect();
+        self.st.coach_chat.push(crate::config::ChatLine { role: "user".into(), text: question.clone() });
+        self.chat_busy = true;
+        self.save(cx);
+        let svc = self.svc.clone();
+        let req = self.request();
+        let ctx = ai::analysis_context(&a);
+        let rx = bg(move || ai::chat(&key, &ctx, &history, &question, &|name, input| crate::coach::run_tool(&svc, &req, name, input)).map_err(|e| e.to_string()));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                s.chat_busy = false;
+                match r {
+                    Ok(t) => s.st.coach_chat.push(crate::config::ChatLine { role: "assistant".into(), text: t }),
+                    Err(e) => s.toast(e, Tone::Red, cx),
+                }
+                s.save(cx);
+            });
+        })
+        .detach();
+    }
+    pub fn chat_clear(&mut self, cx: &mut Context<Self>) {
+        self.st.coach_chat.clear();
+        self.save(cx);
+    }
+
+    // ───────── campaign checklist ─────────
+
+    pub fn toggle_reward(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.st.campaign_done.remove(id) {
+            self.st.campaign_done.insert(id.to_string());
+        }
+        self.save(cx);
+    }
+
+    // ───────── profiles ─────────
+
+    pub fn save_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        let name = if name.is_empty() {
+            self.analysis.as_ref().and_then(|a| a.plan.as_ref().map(|p| p.name.clone())).unwrap_or_else(|| format!("Setup {}", self.st.profiles.len() + 1))
+        } else {
+            name
+        };
+        let p = self.st.to_profile(&name, self.svc.account.poe().character);
+        match self.st.profiles.iter_mut().find(|x| x.name == name) {
+            Some(x) => *x = p,
+            None => self.st.profiles.push(p),
+        }
+        self.st.active_profile = name.clone();
+        self.save(cx);
+        self.toast(format!("Saved setup \"{name}\""), Tone::Green, cx);
+    }
+    pub fn switch_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        // keep the current setup's latest state under its name first
+        if !self.st.active_profile.is_empty() {
+            let cur = self.st.active_profile.clone();
+            let p = self.st.to_profile(&cur, self.svc.account.poe().character);
+            if let Some(x) = self.st.profiles.iter_mut().find(|x| x.name == cur) {
+                *x = p;
+            }
+        }
+        let Some(p) = self.st.profiles.iter().find(|x| x.name == name).cloned() else { return };
+        self.st.apply_profile(&p);
+        if p.use_account {
+            if let Some(c) = &p.character {
+                self.svc.account.set_poe(serde_json::json!({ "character": c }));
+            }
+        }
+        self.check = None;
+        self.save(cx);
+        if p.use_account {
+            self.sync_now(cx);
+        }
+        self.analyze(cx);
+    }
+    pub fn delete_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.st.profiles.retain(|x| x.name != name);
+        if self.st.active_profile == name {
+            self.st.active_profile.clear();
+        }
+        self.save(cx);
+    }
+}

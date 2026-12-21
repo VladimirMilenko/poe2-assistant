@@ -1,0 +1,667 @@
+//! Orchestrates Path of Building (PoE2) calls: plan vs. your character, slot values, divergence, "what if" impacts and
+//! new-drop comparisons. All game math comes from PoB; this file only sequences calls.
+use anyhow::{anyhow, bail, Result};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::buildfile::{is_build_file, parse_build_file};
+use crate::combat::{preset_for, probe_lines, probe_weights, value_of};
+use crate::engine::{self, GameData};
+use crate::model::*;
+use crate::pob::PobEngine;
+
+pub const SLOTS: [&str; 10] = engine::SLOTS;
+
+/// Support tiers: "Ice Bite I" and "Ice Bite II" are the same support at different tiers.
+fn family(name: &str) -> &str {
+    for t in [" V", " IV", " III", " II", " I"] {
+        if let Some(s) = name.strip_suffix(t) {
+            return s.trim_end();
+        }
+    }
+    name
+}
+fn tier_of(name: &str) -> usize {
+    for (i, t) in [" I", " II", " III", " IV", " V"].iter().enumerate().rev() {
+        if name.ends_with(t) {
+            return i + 1;
+        }
+    }
+    0
+}
+
+/// Support sockets per skill gem from the account character JSON (each skill gem lists its sockets).
+fn sockets_from_account(json: Option<&str>) -> HashMap<String, usize> {
+    let mut out = HashMap::new();
+    let Some(Ok(c)) = json.map(serde_json::from_str::<Value>) else { return out };
+    let ch = if c["character"].is_object() { &c["character"] } else { &c };
+    for g in ch["skills"].as_array().into_iter().flatten() {
+        if g["support"].as_bool() != Some(true) {
+            if let Some(t) = g["typeLine"].as_str() {
+                out.insert(t.to_string(), g["sockets"].as_array().map_or(0, |s| s.len()));
+            }
+        }
+    }
+    out
+}
+
+pub fn act_penalty(act: &str) -> f64 {
+    match act {
+        "2" => -10.0,
+        "3" => -20.0,
+        "4" => -30.0,
+        "5" => -40.0,
+        "6" => -50.0,
+        "endgame" => -60.0,
+        _ => 0.0,
+    }
+}
+
+pub fn decode_pob(input: &str) -> Result<String> {
+    let t = input.trim();
+    if t.starts_with('<') {
+        return Ok(t.to_string());
+    }
+    let b64: String = t.chars().filter(|c| !c.is_whitespace()).map(|c| match c {
+        '-' => '+',
+        '_' => '/',
+        c => c,
+    }).collect();
+    let b64 = b64.trim_end_matches('=').to_string();
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(b64.as_bytes())
+        .map_err(|_| anyhow!("Not a valid Path of Building code."))?;
+    let mut out = String::new();
+    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut out).map_err(|_| anyhow!("Not a valid Path of Building code."))?;
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub enum Source {
+    Build(String),
+    Pob(String),
+    Account(String),
+    New { class_name: String, ascendancy: String, skills: Vec<String> },
+}
+pub fn detect_source(text: &str) -> Option<Source> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(if is_build_file(text) { Source::Build(text.to_string()) } else { Source::Pob(text.trim().to_string()) })
+}
+
+struct Loaded {
+    st: PobState,
+    notes: BTreeMap<String, String>,
+    extra: Vec<ExtraItem>,
+    name: Option<String>,
+}
+fn load_source(pob: &PobEngine, src: &Source, level: f64) -> Result<Loaded> {
+    Ok(match src {
+        Source::Build(text) => {
+            let plan = parse_build_file(text)?;
+            let st = pob.call("importBuildFile", json!({ "json": plan.json, "items": plan.items }))?;
+            Loaded { st, notes: plan.notes, extra: plan.extra, name: Some(plan.name) }
+        }
+        Source::New { class_name, ascendancy, skills } => Loaded {
+            st: pob.call("newBuild", json!({ "className": class_name, "ascendancy": ascendancy, "skills": skills, "level": level }))?,
+            notes: BTreeMap::new(),
+            extra: vec![],
+            name: Some("New character".into()),
+        },
+        Source::Account(j) => Loaded { st: pob.call("loadCharacter", json!({ "json": j }))?, notes: BTreeMap::new(), extra: vec![], name: None },
+        Source::Pob(code) => Loaded { st: pob.call("load", json!({ "xml": decode_pob(code)? }))?, notes: BTreeMap::new(), extra: vec![], name: None },
+    })
+}
+
+fn pick_stage(list: &[IdTitle], level: f64, fallback: Option<f64>) -> Option<i64> {
+    let re_l = regex::Regex::new(r"(?i)(?:lv?l|level)\s*\.?\s*(\d+)").unwrap();
+    let re_a = regex::Regex::new(r"(?i)act\s*(\d)").unwrap();
+    let re_n = regex::Regex::new(r"\b(\d{1,2})\b").unwrap();
+    let acts = [0.0, 8.0, 20.0, 33.0, 45.0, 55.0, 62.0];
+    let scored: Vec<(i64, f64)> = list
+        .iter()
+        .filter_map(|s| {
+            let t = &s.title;
+            let lv = if let Some(c) = re_l.captures(t) {
+                c[1].parse().ok()
+            } else if let Some(c) = re_a.captures(t) {
+                c[1].parse::<usize>().ok().and_then(|i| acts.get(i).copied()).filter(|v| *v > 0.0)
+            } else {
+                re_n.captures(t).and_then(|c| c[1].parse().ok())
+            };
+            lv.map(|lv| (s.id, lv))
+        })
+        .collect();
+    if scored.is_empty() || level <= 0.0 {
+        return fallback.map(|f| f as i64);
+    }
+    let mut ok: Vec<&(i64, f64)> = scored.iter().filter(|x| x.1 <= level + 5.0).collect();
+    ok.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    if let Some(x) = ok.first() {
+        return Some(x.0);
+    }
+    let mut all = scored.clone();
+    all.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    Some(all[0].0)
+}
+
+/// Each PoB-probed stat, scaled to a good roll (80% of the best tier) at your level, with the slots it rolls on.
+fn stat_values(gd: &GameData, lines: &[String], level: f64, layer: Option<&ItemLayer>) -> Vec<StatValue> {
+    let num = regex::Regex::new(r"\d+(?:\.\d+)?").unwrap();
+    let lvl = level.max(1.0);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let t = engine::templ(l);
+            let probe = if t.value != 0.0 { t.value } else { 1.0 };
+            let whole = !l.contains('.');
+            let roll = gd.max_at(&t.key, None, lvl).map(|b| (b * 0.8).max(1.0)).map(|r| if r >= 3.0 || whole { r.round().max(1.0) } else { (r * 10.0).round() / 10.0 }).unwrap_or(probe);
+            let scale = roll / probe;
+            let roll_text = num
+                .replace_all(l, |c: &regex::Captures| {
+                    let v: f64 = c[0].parse().unwrap_or(0.0) * scale;
+                    if v >= 3.0 || v == v.round() { format!("{}", v.round()) } else { format!("{v:.1}") }
+                })
+                .into_owned();
+            let slots = layer
+                .map(|ly| {
+                    ly.slots
+                        .iter()
+                        .filter(|(_, e)| e.best_base.as_ref().and_then(|b| gd.find_base(&b.n)).map_or(false, |bi| gd.max_at(&t.key, Some(&gd.bases[bi].tag_set), lvl).is_some()))
+                        .map(|(s, _)| s.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            StatValue { probe: i, line: l.clone(), key: t.key, roll, roll_text, scale, slots }
+        })
+        .collect()
+}
+
+pub fn group_text(gems: &[Gem], level_cap: Option<f64>) -> String {
+    gems.iter()
+        .map(|g| {
+            let lvl = if g.support { g.level.max(1.0) } else { g.level.min(level_cap.unwrap_or(g.level)).max(1.0) };
+            format!("{} {}/{}  1", g.name, lvl as i64, g.quality.unwrap_or(0.0) as i64)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CombatReq {
+    pub mode: String,
+    pub overrides: BTreeMap<String, bool>,
+}
+/// What to analyze. `character_json` = synced account character (PoE API JSON).
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Request {
+    pub plan: String,
+    pub character: String,
+    pub character_json: Option<String>,
+    pub gear: BTreeMap<String, String>,
+    pub level: f64,
+    pub act: String,
+    pub combat: CombatReq,
+}
+impl Request {
+    pub fn key(&self) -> String {
+        use sha1::Digest;
+        let mut h = sha1::Sha1::new();
+        h.update(serde_json::to_string(self).unwrap_or_default());
+        hex::encode(&h.finalize()[..8])
+    }
+    pub fn is_empty(&self) -> bool {
+        self.plan.trim().is_empty() && self.character.trim().is_empty() && self.character_json.is_none()
+    }
+}
+
+pub struct Assistant {
+    pub pob: Arc<PobEngine>,
+    pub gd: RwLock<Option<Arc<GameData>>>,
+    /// PoB holds ONE build at a time; an analysis loads the plan, then your character, then reads it. The app and the
+    /// overlay can ask at once, so whole analyses / item checks run one after another.
+    lock: Mutex<()>,
+    you_key: Mutex<Option<String>>,
+    pub last: Mutex<Option<Arc<Analysis>>>,
+    tree: Mutex<Option<Arc<TreeLayout>>>,
+}
+
+impl Assistant {
+    pub fn new(pob: Arc<PobEngine>) -> Self {
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None) }
+    }
+
+    /// Forget everything PoB-derived (after a PoB update/restart).
+    pub fn reset(&self) {
+        *self.last.lock().unwrap() = None;
+        *self.you_key.lock().unwrap() = None;
+        *self.tree.lock().unwrap() = None;
+    }
+
+    /// Same request as the analysis PoB currently holds → reuse it.
+    pub fn analyze(&self, p: &Request) -> Result<Arc<Analysis>> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let key = p.key();
+        if let Some(last) = self.last.lock().unwrap().clone() {
+            if self.you_key.lock().unwrap().as_deref() == Some(&key) {
+                return Ok(last);
+            }
+        }
+        let a = Arc::new(self.run_analysis(p)?);
+        Ok(a)
+    }
+
+    /// Compare a dropped item against the character currently loaded by analyze(). Err "stale" if PoB holds another build.
+    pub fn compare(&self, key: &str, raw: &str) -> Result<CompareResult> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.you_key.lock().unwrap().as_deref() != Some(key) {
+            bail!("stale");
+        }
+        self.pob.call("compare", json!({ "raw": raw }))
+    }
+
+    /// Passive tree layout (from PoB's tree data), cached.
+    pub fn tree_layout(&self) -> Result<Arc<TreeLayout>> {
+        if let Some(t) = self.tree.lock().unwrap().clone() {
+            return Ok(t);
+        }
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut raw: TreeLayout = self.pob.call("treeLayout", json!({}))?;
+        // the bridge sends one-letter kinds to keep the payload small
+        for n in &mut raw.nodes {
+            n.t = match n.t.as_str() {
+                "N" => "notable",
+                "K" => "keystone",
+                "M" => "mastery",
+                "C" => "classstart",
+                "A" => "ascendstart",
+                "S" => "jewel",
+                other => if other.is_empty() || other == "n" { "normal" } else { continue },
+            }
+            .to_string();
+        }
+        let t: Arc<TreeLayout> = Arc::new(raw);
+        *self.tree.lock().unwrap() = Some(t.clone());
+        Ok(t)
+    }
+
+    /// Craft / vendor advice for a dropped item (needs game data).
+    pub fn drop_craft(&self, raw: &str, level: f64, slot: &str, worth_it: bool) -> Vec<String> {
+        let Some(gd) = self.gd.read().unwrap().clone() else { return vec![] };
+        let Some(item) = engine::parse_item(raw, &gd) else { return vec![] };
+        let best = self.last.lock().unwrap().as_ref().and_then(|a| a.items.as_ref()?.slots.get(slot)?.best_base.as_ref().map(|b| b.n.clone())).and_then(|n| gd.find_base(&n));
+        let mut v = crate::craft::advice(&gd, &item, level, best, true);
+        if !worth_it && v.is_empty() {
+            v.push(crate::craft::not_for_you(&item));
+        }
+        v
+    }
+
+    /// Run a PoB bridge call on the character analysed under `key` (Err "stale" if PoB holds something else).
+    pub fn call_on(&self, key: &str, f: &str, args: Value) -> Result<Value> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.you_key.lock().unwrap().as_deref() != Some(key) {
+            bail!("stale");
+        }
+        self.pob.call_value(f, args)
+    }
+
+    pub fn classes(&self) -> Result<Vec<ClassInfo>> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.pob.call("classes", json!({}))
+    }
+
+    /// Item data exported from the installed PoB (used when data/gamedata.json is missing or being rebuilt).
+    pub fn export_game_data(&self) -> Result<Value> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.pob.call_value("gameData", json!({}))
+    }
+
+    fn item_layer(&self, you: &Details, plan: Option<&Details>, level: f64, penalty: f64, weights: &HashMap<String, f64>) -> Option<(ItemLayer, BTreeMap<String, String>)> {
+        let gd = self.gd.read().unwrap().clone()?;
+        let parse = |items: &BTreeMap<String, DetailItem>| -> BTreeMap<String, engine::Item> {
+            items.iter().filter_map(|(s, it)| engine::parse_item(&it.raw, &gd).map(|x| (s.clone(), x))).collect()
+        };
+        let gear = parse(&you.items);
+        let targets = plan.map(|p| parse(&p.items)).unwrap_or_default();
+        let main = you.groups.iter().find(|g| g.main).or(you.groups.first());
+        let gem_names: Vec<String> = you.groups.iter().flat_map(|g| g.gems.iter().filter(|x| !x.support).map(|x| x.name.clone())).collect();
+        Some(engine::analyze(
+            &gd,
+            &gear,
+            &targets,
+            &engine::Options {
+                level,
+                res_penalty: -penalty,
+                main_skill: main.and_then(|m| m.active()).map(|g| g.name.clone()).unwrap_or_default(),
+                gem_names,
+                ai_weights: Some(weights),
+            },
+        ))
+    }
+
+    fn run_analysis(&self, p: &Request) -> Result<Analysis> {
+        let pob = &*self.pob;
+        let plan_src = detect_source(&p.plan);
+        let char_src = p.character_json.clone().map(Source::Account).or_else(|| detect_source(&p.character));
+        let penalty = act_penalty(&p.act);
+        let mode = if p.combat.mode.is_empty() { "clear".to_string() } else { p.combat.mode.clone() };
+        let overrides = &p.combat.overrides;
+        let mut out = Analysis::default();
+
+        // ── plan (target build) ──
+        let mut plan_details: Option<Details> = None;
+        let mut plan_stage = (None, None);
+        if let Some(ps) = &plan_src {
+            let l = load_source(pob, ps, p.level)?;
+            let spec = pick_stage(&l.st.specs, p.level, l.st.active_spec);
+            let set = pick_stage(&l.st.item_sets, p.level, l.st.active_item_set);
+            plan_stage = (spec, set);
+            let lvl = if matches!(ps, Source::Build(_)) { 90.0 } else if l.st.level > 0.0 { l.st.level } else { 90.0 };
+            let st: PobState = pob.call("configure", json!({ "spec": spec, "itemSet": set, "level": lvl }))?;
+            // the plan in the same kind of fight as you (its own skills decide what it applies), endgame resistance penalty
+            let cp: CombatProfile = pob.call("combat", json!({}))?;
+            let mut values = preset_for(&cp, &mode, &BTreeMap::new()).values;
+            values.insert("resistancePenalty".into(), json!(-60));
+            let st2: PobState = pob.call("setConfig", json!({ "values": values }))?;
+            let d: Details = pob.call("details", json!({}))?;
+            out.plan = Some(Plan {
+                name: l.name.unwrap_or_else(|| format!("{} plan", st.who())),
+                state: st2,
+                details: d.clone(),
+                notes: l.notes,
+                extra: l.extra,
+            });
+            plan_details = Some(d);
+        }
+
+        // ── you ──
+        let mut you_st: PobState;
+        if let Some(cs) = &char_src {
+            you_st = load_source(pob, cs, p.level)?.st;
+            if !p.gear.is_empty() {
+                you_st = pob.call("equip", json!({ "items": p.gear }))?;
+            }
+            out.mode = "character".into();
+        } else if let Some(ps) = &plan_src {
+            // No character: assume you follow the plan's skills/tree stage, with your pasted gear.
+            load_source(pob, ps, p.level)?;
+            pob.call_value("configure", json!({ "spec": plan_stage.0, "itemSet": plan_stage.1, "level": p.level.max(1.0) }))?;
+            you_st = pob.call("equip", json!({ "items": p.gear, "clear": true }))?;
+            out.mode = "plan+gear".into();
+        } else {
+            out.mode = "none".into();
+            *self.you_key.lock().unwrap() = None;
+            return Ok(out);
+        }
+
+        // ── combat: what your build does to enemies → realistic fight conditions for every calculation ──
+        let c0: CombatProfile = pob.call("combat", json!({}))?;
+        let preset = preset_for(&c0, &mode, overrides);
+        let mut values = preset.values.clone();
+        values.insert("resistancePenalty".into(), json!(penalty));
+        you_st = pob.call("setConfig", json!({ "values": values }))?;
+        let c1: CombatProfile = pob.call("combat", json!({}))?;
+        let mut sets = vec![
+            json!({ "name": "__clear", "values": preset_for(&c0, "clear", overrides).values }),
+            json!({ "name": "__boss", "values": preset_for(&c0, "boss", overrides).values }),
+        ];
+        for s in &preset.situations {
+            sets.push(json!({ "name": s.var, "values": { s.var.clone(): !s.on } }));
+        }
+        let sc: Scenarios = pob.call("scenarios", json!({ "sets": sets }))?;
+        let lines = probe_lines(&c1, &you_st.stats);
+        let pr: Probes = pob.call("probeStats", json!({ "lines": lines }))?;
+        let level = if you_st.level > 0.0 { you_st.level } else { p.level.max(1.0) };
+        let gd = self.gd.read().unwrap().clone();
+        let weights = probe_weights(&lines, &pr, gd.as_deref(), level);
+        let mut situations = preset.situations.clone();
+        for s in situations.iter_mut() {
+            s.flipped = sc.sets.iter().find(|x| x.name == s.var).map(|x| x.stats.clone());
+        }
+        out.combat = Some(Combat {
+            mode: mode.clone(),
+            capabilities: preset.capabilities.clone(),
+            base: sc.base.clone(),
+            clear: sc.sets.first().map(|x| x.stats.clone()).unwrap_or_default(),
+            boss: sc.sets.get(1).map(|x| x.stats.clone()).unwrap_or_default(),
+            situations,
+            probes: lines.iter().zip(pr.lines.iter()).map(|(l, s)| Probe { line: l.clone(), stats: s.clone() }).collect(),
+            probe_base: pr.base.clone(),
+            profile: c1,
+        });
+        let you_details: Details = pob.call("details", json!({}))?;
+        // best notables within reach (only without a target build — with one, suggestions come from the build's notables)
+        out.nearby = if plan_details.is_none() { Some(pob.call("nearbyNotables", json!({ "maxDist": 7, "limit": 45 }))?) } else { None };
+
+        // ── per-slot values: current vs empty vs realistic rare (rare built from real mod tiers, valued by PoB) ──
+        let layer = self.item_layer(&you_details, plan_details.as_ref(), level, penalty, &weights);
+        let mut slot_req = serde_json::Map::new();
+        for s in SLOTS {
+            slot_req.insert(s.to_string(), json!({ "ideal": layer.as_ref().and_then(|l| l.1.get(s)) }));
+        }
+        if let Some(gd) = &gd {
+            out.stat_values = stat_values(gd, &lines, level, layer.as_ref().map(|l| &l.0));
+        }
+        out.items = layer.map(|l| l.0);
+        out.slots = Some(pob.call("evaluateSlots", json!({ "slots": slot_req }))?);
+
+        // ── gem levels: what leveling gems would give ──
+        if let Some(main) = you_details.groups.iter().find(|g| g.main).or(you_details.groups.first()) {
+            if main.gems.iter().any(|g| g.can_level()) {
+                let cap = main.gems.iter().filter(|g| !g.support).map(|g| g.max_level.unwrap_or(g.level)).fold(1.0, f64::max);
+                let leveled: Vec<Gem> = main.gems.iter().map(|g| Gem { level: if g.support { g.level } else { g.max_level.unwrap_or(g.level) }, ..g.clone() }).collect();
+                out.gem_level_impact = pob.call("skillImpact", json!({ "text": group_text(&leveled, Some(cap)) })).ok();
+            }
+        }
+
+        // ── divergence from plan ──
+        if let Some(pd) = &plan_details {
+            out.divergence = Some(self.divergence(p, pd, &you_details, &you_st, out.plan.as_ref().unwrap())?);
+        }
+        out.you = Some(You { state: you_st, details: you_details });
+        let key = p.key();
+        *self.you_key.lock().unwrap() = Some(key.clone());
+        out.key = Some(key);
+        out.at = chrono::Utc::now().timestamp_millis();
+        let out2 = out.clone();
+        *self.last.lock().unwrap() = Some(Arc::new(out2));
+        Ok(out)
+    }
+
+    fn divergence(&self, p: &Request, plan: &Details, you: &Details, you_st: &PobState, plan_out: &Plan) -> Result<Divergence> {
+        let pob = &*self.pob;
+        let plan_ids: HashSet<i64> = plan.node_ids.iter().copied().collect();
+        let you_ids: HashSet<i64> = you.node_ids.iter().copied().collect();
+        let missing: Vec<&PassiveNode> = plan.nodes.iter().filter(|n| !you_ids.contains(&n.id)).collect();
+        let off_plan: Vec<&PassiveNode> = you.nodes.iter().filter(|n| !plan_ids.contains(&n.id)).collect();
+        let impact: NodeImpact = pob.call("nodeImpact", json!({ "add": missing.iter().map(|n| n.id).collect::<Vec<_>>(), "remove": off_plan.iter().map(|n| n.id).collect::<Vec<_>>() }))?;
+        let off_plan_small = you.node_ids.iter().filter(|id| !plan_ids.contains(id)).count().saturating_sub(off_plan.len());
+        // every off-build passive: refundable branch (with measured loss) or connector to build passives
+        let refunds: Option<Refunds> = pob.call("refundCandidates", json!({ "planIds": plan.node_ids })).ok();
+
+        // skills: match groups by active gem; item-granted skills and empty groups are not gem choices
+        let actives = |d: &Details| -> Vec<(Group, Gem)> { d.groups.iter().filter(|g| !g.from_item).filter_map(|g| g.active().map(|a| (g.clone(), a.clone()))).collect() };
+        let yours = actives(you);
+        let plans = actives(plan);
+        // Support sockets per skill: from your account data; otherwise what you use now (min. 2).
+        let sockets = sockets_from_account(p.character_json.as_deref());
+        let lvl_now = if you_st.level > 0.0 { you_st.level } else { 1.0 };
+        let slots_for = |name: &str, used: usize| sockets.get(name).copied().unwrap_or(used.max(2));
+        let supports = |g: &Group| -> Vec<Gem> { g.gems.iter().filter(|x| x.support && !x.name.is_empty()).cloned().collect() };
+
+        let skill_diff: Vec<SkillDiff> = plans
+            .iter()
+            .map(|(g, active)| {
+                let mine = yours.iter().find(|(_, a)| a.name == active.name);
+                let plan_sup = supports(g);
+                let usable: Vec<String> = plan_sup.iter().filter(|x| x.req_level.unwrap_or(0.0) <= lvl_now).map(|x| x.name.clone()).collect();
+                let later: Vec<LaterSupport> = plan_sup.iter().filter(|x| x.req_level.unwrap_or(0.0) > lvl_now).map(|x| LaterSupport { name: x.name.clone(), level: x.req_level.unwrap_or(0.0) }).collect();
+                let my_sup: Vec<String> = mine.map(|(mg, _)| supports(mg).into_iter().map(|x| x.name).collect()).unwrap_or_default();
+                let (mut tier_ups, mut miss) = (vec![], vec![]);
+                for s in &usable {
+                    if my_sup.contains(s) {
+                        continue;
+                    }
+                    match my_sup.iter().find(|m| family(m) == family(s)) {
+                        Some(have) if tier_of(have) < tier_of(s) => tier_ups.push(TierUp { from: have.clone(), to: s.clone() }),
+                        Some(_) => {}
+                        None => miss.push(s.clone()),
+                    }
+                }
+                let extra: Vec<String> = my_sup.iter().filter(|m| !plan_sup.iter().any(|s| &s.name == *m || family(&s.name) == family(m))).cloned().collect();
+                SkillDiff {
+                    skill: active.name.clone(),
+                    in_plan_main: g.main,
+                    have: mine.is_some(),
+                    your_main: mine.map_or(false, |(mg, _)| mg.main),
+                    missing_supports: miss,
+                    tier_upgrades: tier_ups,
+                    extra_supports: extra,
+                    later_supports: later,
+                    slots: mine.map(|_| slots_for(&active.name, my_sup.len())),
+                    used: my_sup.len(),
+                    plan_support_count: plan_sup.len(),
+                    sockets_known: sockets.contains_key(&active.name),
+                    your_level: mine.map(|(_, a)| a.level),
+                    max_level: mine.and_then(|(_, a)| a.max_level),
+                    plan_level: active.level,
+                }
+            })
+            .collect();
+        let off_plan_skills: Vec<String> = yours.iter().filter(|(_, a)| !plans.iter().any(|(_, pa)| pa.name == a.name)).map(|(_, a)| a.name.clone()).collect();
+
+        // Main skill: the best supports that fit YOUR sockets, from what you have + the build's supports usable at your
+        // level. PoB measures each candidate against your current setup; the top ones (as many as you have sockets) win.
+        let mut support_plan = None;
+        let plan_main = plans.iter().find(|(g, _)| g.main).or(plans.first());
+        if let Some((pg, pa)) = plan_main {
+            if let Some((mg, ma)) = yours.iter().find(|(_, a)| a.name == pa.name) {
+                let d = skill_diff.iter().find(|x| x.skill == pa.name).unwrap();
+                let current = supports(mg);
+                let usable_plan: Vec<Gem> = supports(pg).into_iter().filter(|x| x.req_level.unwrap_or(0.0) <= lvl_now).collect();
+                let mut by_family: Vec<(String, Gem)> = vec![];
+                for x in current.iter().chain(usable_plan.iter()) {
+                    let f = family(&x.name).to_string();
+                    match by_family.iter_mut().find(|(k, _)| *k == f) {
+                        Some(cur) => {
+                            if tier_of(&x.name) > tier_of(&cur.1.name) {
+                                cur.1 = x.clone()
+                            }
+                        }
+                        None => by_family.push((f, x.clone())),
+                    }
+                }
+                let candidates: Vec<Gem> = by_family.into_iter().map(|x| x.1).collect();
+                let txt = |sups: &[Gem]| {
+                    let mut v = vec![ma.clone()];
+                    v.extend(sups.iter().cloned());
+                    group_text(&v, None)
+                };
+                let mut texts = vec![txt(&current)];
+                for c in &candidates {
+                    if current.iter().any(|x| x.name == c.name) {
+                        texts.push(txt(&current.iter().filter(|x| x.name != c.name).cloned().collect::<Vec<_>>()));
+                    } else {
+                        let mut v: Vec<Gem> = current.iter().filter(|x| family(&x.name) != family(&c.name)).cloned().collect();
+                        v.push(c.clone());
+                        texts.push(txt(&v));
+                    }
+                }
+                let ev: EvalGroups = pob.call("evalGroups", json!({ "texts": texts }))?;
+                if let Some(Some(base)) = ev.results.first() {
+                    let mut marg: Vec<(Gem, f64)> = candidates
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let in_cur = current.iter().any(|x| x.name == c.name);
+                            let v = match ev.results.get(i + 1) {
+                                Some(Some(r)) => {
+                                    if in_cur {
+                                        value_of(base, r)
+                                    } else {
+                                        value_of(r, base)
+                                    }
+                                }
+                                _ => 0.0,
+                            };
+                            (c.clone(), v)
+                        })
+                        .collect();
+                    marg.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    let slots = d.slots.unwrap_or(2);
+                    let mut chosen: Vec<Gem> = marg.iter().filter(|m| m.1 > 0.001).take(slots).map(|m| m.0.clone()).collect();
+                    let after = if chosen.is_empty() {
+                        base.clone()
+                    } else {
+                        let r: EvalGroups = pob.call("evalGroups", json!({ "texts": [txt(&chosen)] }))?;
+                        r.results.into_iter().next().flatten().unwrap_or_else(|| base.clone())
+                    };
+                    let mut fin = after.clone();
+                    if chosen.is_empty() || value_of(&after, base) <= 0.002 {
+                        chosen = current.clone(); // keep what you have if it's as good
+                        fin = base.clone();
+                    }
+                    let names = |xs: &[Gem]| xs.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+                    support_plan = Some(SupportPlan {
+                        skill: pa.name.clone(),
+                        slots,
+                        sockets_known: d.sockets_known,
+                        used: current.len(),
+                        current: names(&current),
+                        recommended: names(&chosen),
+                        add: chosen.iter().filter(|x| !current.iter().any(|y| y.name == x.name)).map(|x| x.name.clone()).collect(),
+                        remove: current.iter().filter(|x| !chosen.iter().any(|y| y.name == x.name)).map(|x| x.name.clone()).collect(),
+                        values: marg.iter().map(|m| (m.0.name.clone(), m.1)).collect(),
+                        later: d.later_supports.clone(),
+                        plan_support_count: d.plan_support_count,
+                        before: base.clone(),
+                        after: fin,
+                    });
+                }
+            }
+        }
+
+        // plan items on you
+        let mut plan_items = BTreeMap::new();
+        for (slot, it) in &plan.items {
+            let c: CompareResult = match pob.call("compare", json!({ "raw": it.raw, "slot": slot })) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if let Some(r) = c.results.first() {
+                plan_items.insert(slot.clone(), PlanItem { item: c.item.clone(), base: c.base.clone(), stats: r.stats.clone() });
+            }
+        }
+        let key = |id: i64| id.to_string();
+        Ok(Divergence {
+            missing_nodes: missing
+                .iter()
+                .map(|n| MissingNode {
+                    node: (*n).clone(),
+                    stats1: impact.add.get(&key(n.id)).cloned(),
+                    path_len: impact.path.get(&key(n.id)).copied(),
+                    path_stats: impact.path_stats.get(&key(n.id)).cloned(),
+                    path_ids: impact.path_ids.get(&key(n.id)).map(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64))).collect()).unwrap_or_default()),
+                })
+                .collect(),
+            off_plan_nodes: off_plan.iter().map(|n| OffPlanNode { node: (*n).clone(), without: impact.remove.get(&key(n.id)).cloned() }).collect(),
+            off_plan_small,
+            base: impact.base,
+            shared_nodes: you.node_ids.iter().filter(|id| plan_ids.contains(id)).count(),
+            skills: skill_diff,
+            off_plan_skills,
+            support_plan,
+            plan_items,
+            refunds,
+            ascendancy_match: plan_out.state.ascendancy == you_st.ascendancy,
+            class_match: plan_out.state.class_name == you_st.class_name,
+        })
+    }
+}

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+vendor/
+.cache/
+config.local.json
+test/fixtures/user-build.*
+test/fixtures/target.build
+dist-native/
+rust/target/
+*.log
