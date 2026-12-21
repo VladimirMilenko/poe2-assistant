@@ -547,9 +547,9 @@ mod tests {
             ideal: Some(IdealItem {
                 base: BaseInfo { n: "Iron Cap".into(), ty: "Helmet".into(), ..Default::default() },
                 affixes: vec![
-                    Affix { ty: "Prefix".into(), affix: "P".into(), tier_level: 20.0, text: "+(40-59) to maximum Life".into() },
-                    Affix { ty: "Suffix".into(), affix: "S".into(), tier_level: 20.0, text: "+(21-25)% to Fire Resistance".into() },
-                    Affix { ty: "Suffix".into(), affix: "S".into(), tier_level: 20.0, text: "(10-15)% increased Movement Speed".into() },
+                    Affix { ty: "Prefix".into(), affix: "P".into(), tier_level: 20.0, text: "+(40-59) to maximum Life".into(), weights: vec![0.05] },
+                    Affix { ty: "Suffix".into(), affix: "S".into(), tier_level: 20.0, text: "+(21-25)% to Fire Resistance".into(), weights: vec![0.3] },
+                    Affix { ty: "Suffix".into(), affix: "S".into(), tier_level: 20.0, text: "(10-15)% increased Movement Speed".into(), weights: vec![0.2] },
                 ],
             }),
             ..Default::default()
@@ -565,6 +565,11 @@ mod tests {
         assert_eq!(f[1]["id"], "pseudo.pseudo_total_fire_resistance");
         assert_eq!(f[2]["id"], "explicit.stat_ms");
         assert_eq!(q["query"]["stats"][0]["value"]["min"], 1);
+        // ranked: same filters, sorted by the explicit stat worth most (fire res 0.3×25 = 7.5 > life 0.05×59 ≈ 3)
+        let r = ranked_query(&slot, 32.0, &ids, 7.0).unwrap();
+        assert_eq!(r["sort"]["stat.explicit.stat_fire"], "desc");
+        assert_eq!(r["query"]["filters"]["trade_filters"]["filters"]["price"]["max"], 7.0);
+        assert_eq!(r["query"]["stats"][0]["filters"].as_array().unwrap().len(), 3);
     }
 }
 
