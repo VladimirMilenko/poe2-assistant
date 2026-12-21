@@ -230,11 +230,12 @@ pub struct Assistant {
     you_key: Mutex<Option<String>>,
     pub last: Mutex<Option<Arc<Analysis>>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
+    misc: Mutex<Option<Arc<crate::extras::Misc>>>,
 }
 
 impl Assistant {
     pub fn new(pob: Arc<PobEngine>) -> Self {
-        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None) }
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None) }
     }
 
     /// Forget everything PoB-derived (after a PoB update/restart).
@@ -242,6 +243,18 @@ impl Assistant {
         *self.last.lock().unwrap() = None;
         *self.you_key.lock().unwrap() = None;
         *self.tree.lock().unwrap() = None;
+        *self.misc.lock().unwrap() = None;
+    }
+
+    /// Respec gold prices and charm / flask bases from PoB's game data (read once).
+    pub fn misc(&self) -> Result<Arc<crate::extras::Misc>> {
+        if let Some(m) = self.misc.lock().unwrap().clone() {
+            return Ok(m);
+        }
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let m: Arc<crate::extras::Misc> = Arc::new(self.pob.call("misc", json!({}))?);
+        *self.misc.lock().unwrap() = Some(m.clone());
+        Ok(m)
     }
 
     /// Same request as the analysis PoB currently holds → reuse it.

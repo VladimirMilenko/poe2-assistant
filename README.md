@@ -89,6 +89,43 @@ Then open the page:
 - Passive nodes use Path of Building's own icon sheets (BC1 textures, decoded once).
 - The tree draws PoB's real arcs, with framed node art and a glow on your path and on the next wins.
 
+**Batch checks and kept items (Check an item).**
+- Paste several items (one Ctrl+C each) to rank them all. *Scan my backpack* checks the backpack from your last account sync. The account API only shares characters, not stash tabs, and it may leave the backpack out.
+- Items marked "keep for later" are re-checked when you level up. You get a note when one becomes an upgrade.
+
+**What to do with an item.**
+- Every check ends with one of: equip it, stash it until level N, sell it on trade, craft on it, or vendor it.
+- *Price check* searches the trade site for similar items (the same unique, or most of its mods at 85% of its rolls) and shows the cheapest listings.
+
+**Respec plan (Passive tree).**
+- Lists off-build branches that are cheap to lose, cheapest first.
+- Shows their gold cost at your level, from the game's own respec price table via PoB (ascendancy points cost 5×).
+- Shows which build notables to spend the points on.
+
+**Charms and flasks (Gear).**
+- Shows what you have equipped, and your charm slots (belt plus the Act 2 reward).
+- Suggests charms against what threatens you (your lowest resistance, freeze, stun, shock).
+- Suggests bigger flask bases you can use now. Charm and flask data comes from PoB.
+
+**Weapon swap (Gear).**
+- Shows your second weapon set, and what the build puts there.
+
+**Pace (Journey).**
+- The act comes from the game log's area ids ("G3_…" means Act 3). It is also used to keep the resistance penalty right as you progress.
+- Shows time per act next to your other characters' times, experience per hour (from account syncs), levels per hour, and a warning when you're under- or over-levelled for the area.
+
+**Boss prep (Journey).**
+- Before the act's boss: resistances with the act penalty, your weakest damage type (PoB's maximum hit), life, life flask, stun and freeze charms, and damage.
+- *Ask the coach about the act boss* gets the boss's mechanics from the coach.
+
+**App and Windows (Setup → App).**
+- **Self-update:** set the update source to a GitHub `owner/repo` (latest release .zip) or a folder with a newer packaged build (its `version.txt`). The app updates and restarts; your settings and PoB stay.
+- **Start with Windows:** starts hidden in the tray (`--tray`). The overlay shows while the game runs and hides when it closes.
+- **Close to tray:** closing the window keeps the app running.
+- **Start-menu entry, Copy diagnostics and Open log folder:** *Copy diagnostics* copies the version, status and log tail, with API keys redacted.
+- PoB and app updates are checked at start and every 6 hours. A PoB update shows on Home with *Update & recalculate*.
+- With two or more saved setups, the sidebar switches between them.
+
 **Log file:** `.cache/poe2-helper.log` (errors, panics).
 
 ### Testing and packaging
@@ -97,6 +134,8 @@ Then open the page:
 - `poe2-helper.exe --selftest --regress`: the full pipeline plus every feature above, on the fixture character.
   - It compares key numbers (±3%) and decisions (verdicts, advice, bases, top stats) with `test/fixtures/native-regress.json`.
   - Add `--update` to accept intended changes.
+  - Add `--net` for the trade API (searches and a real price check) and the coach request shape.
+- `poe2-helper.exe --self-update`: headless update check and apply from the configured source.
 - `powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1`: builds a release and packs `dist-native\PoE2-Assistant.zip`. The zip holds the exe, the item data and a readme; PoB is downloaded on first start.
 
 ## Combat: how your damage actually works

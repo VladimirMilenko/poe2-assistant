@@ -35,7 +35,8 @@ pub const R_CTRL: f32 = 6.;
 gpui_kit::assets::icon_assets!(pub AppIcons, [
     House, ScanSearch, Shield, Gem, Waypoints, Swords, Map, MessageCircle, ChartColumn, Settings, Skull, Heart, Zap, RefreshCw,
     Eye, EyeOff, Gauge, Sparkles, Crosshair, Footprints, TrendingUp, CircleAlert, CircleCheck, ArrowRight, Hammer, ShoppingCart, Flame,
-    HardHat, Shirt, Hand, Ribbon, CircleDot, FlaskConical, Crown, Star, Hexagon, Diamond
+    HardHat, Shirt, Hand, Ribbon, CircleDot, FlaskConical, Crown, Star, Hexagon, Diamond, Backpack, Clock, Coins, ExternalLink,
+    Timer, Trophy, ArrowLeftRight, Download, Power, Monitor, ClipboardCopy, FolderOpen, Users, RotateCcw
 ]);
 
 /// Our icons first, then the component library's own.
@@ -219,12 +220,30 @@ pub fn run() {
             ..Default::default()
         };
         let s2 = store.clone();
+        let start_hidden = std::env::args().any(|a| a == "--tray");
         gpui_kit::open_window(opts, cx, move |window, cx| {
-            window.on_window_should_close(cx, |_, cx| {
-                cx.quit();
-                true
+            let s3 = s2.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                // "close to tray": keep running for the overlay and item checks
+                let (to_tray, hwnd) = s3.read(cx).close_target();
+                match (to_tray, hwnd) {
+                    (true, Some(h)) => {
+                        crate::winsys::show_window(h, false);
+                        false
+                    }
+                    _ => {
+                        cx.quit();
+                        true
+                    }
+                }
             });
-            dark_titlebar(window);
+            let hwnd = dark_titlebar(window);
+            s2.update(cx, |s, _| s.hwnd = hwnd);
+            if start_hidden {
+                if let Some(h) = hwnd {
+                    crate::winsys::show_window(h, false);
+                }
+            }
             cx.new(|cx| view::MainView::new(s2, window, cx))
         })
         .detach_and_log_err(cx);
@@ -292,7 +311,8 @@ pub(crate) fn apply_theme(cx: &mut App) {
 }
 
 /// Dark window caption to match the app (Windows 11 / 10 20H1+), with the caption tinted to the sidebar colour.
-fn dark_titlebar(window: &Window) {
+/// Returns the window handle.
+fn dark_titlebar(window: &Window) -> Option<isize> {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -308,10 +328,12 @@ fn dark_titlebar(window: &Window) {
                 DwmSetWindowAttribute(h, 35, &caption as *const u32 as _, 4); // DWMWA_CAPTION_COLOR
                 DwmSetWindowAttribute(h, 36, &text as *const u32 as _, 4); // DWMWA_TEXT_COLOR
             }
+            return Some(h as isize);
         }
     }
     #[cfg(not(windows))]
     let _ = window;
+    None
 }
 
 pub(crate) fn system_scale() -> f32 {
@@ -373,6 +395,7 @@ fn system_integration(store: Entity<Store>, cx: &mut App) {
         }
     }
 
+    let store2 = store.clone();
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(Duration::from_millis(120)).await;
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -400,13 +423,26 @@ fn system_integration(store: Entity<Store>, cx: &mut App) {
             } else if ev.id == ov_id {
                 let _ = store.update(cx, |s, cx| s.toggle_overlay(cx));
             } else if ev.id == show_id {
-                let _ = cx.update(|cx| {
-                    if let Some(w) = cx.windows().first() {
-                        let _ = w.update(cx, |_, window, _| window.activate_window());
-                    }
-                    cx.activate(true);
-                });
+                if let Some(h) = store.read_with(cx, |s, _| s.hwnd) {
+                    crate::winsys::show_window(h, true);
+                }
+                let _ = cx.update(|cx| cx.activate(true));
             }
+        }
+    })
+    .detach();
+
+    // notice the game starting / quitting (overlay follows it when that's switched on)
+    cx.spawn(async move |cx| {
+        let mut was = None;
+        loop {
+            let rx = crate::ui::store::bg(crate::winsys::game_running);
+            let now = rx.recv_async().await.unwrap_or(false);
+            if was != Some(now) {
+                was = Some(now);
+                store2.update(cx, |s, cx| s.set_game_running(now, cx));
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
         }
     })
     .detach();

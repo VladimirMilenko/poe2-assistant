@@ -98,6 +98,15 @@ impl MainView {
         if let Some(pc) = crate::journey::points_check(&a, &s.st.act, &s.st.campaign_done).filter(|p| p.unspent > 0) {
             alerts = alerts.child(accent_card(Tone::Orange).child(row().justify_between().child(row().gap_3().child(icon(Ico::CircleAlert, 18., tone(Tone::Orange))).child(title("You probably have passive points to spend")).child(pill(format!("{} point{}", pc.unspent, if pc.unspent > 1 { "s" } else { "" }), Tone::Orange))).child(Button::new("al-pts").xsmall().ghost().label("Passive tree →").on_click(on(&store, |s, cx| s.set_tab(Tab::Passives, cx))))));
         }
+        if let Some((t, tn)) = s.area_level.and_then(|al| crate::extras::level_gap(a.level(), al)) {
+            alerts = alerts.child(accent_card(tn).child(row().gap_3().child(icon(Ico::Gauge, 18., tone(tn))).child(div().flex_1().text_sm().text_color(c(TEXT)).child(t))));
+        }
+        if let Some(Ok(u)) = s.update.status.as_ref().filter(|u| matches!(u, Ok(x) if x.available)) {
+            alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(col().gap_0p5().child(title("Path of Building has an update")).child(muted(format!("Usually game data after a patch ({} → {}). Updating recalculates everything.", u.current, u.latest))))).child(Button::new("al-pob").small().primary().label("Update & recalculate").loading(s.update.applying).on_click(on(&store, |s, cx| s.apply_update(cx))))));
+        }
+        if let Some(r) = &s.app_update {
+            alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(title(format!("PoE2 Assistant {} is available", r.version)))).child(Button::new("al-app").small().label("Update and restart").loading(s.app_update_busy).on_click(on(&store, |s, cx| s.apply_app_update(cx))))));
+        }
         if let Some(d) = s.st.journal.deaths.first().filter(|d| crate::account::now_ms() - d.at < 30 * 60_000) {
             alerts = alerts.child(
                 accent_card(Tone::Red)
@@ -220,13 +229,21 @@ impl MainView {
         let s = self.store.read(cx);
         let store = self.store.clone();
         let input = self.item_input.clone();
-        let check_btn = Button::new("check").primary().label("Check this item").loading(s.checking).on_click({
+        let check_btn = Button::new("check").primary().label("Check").loading(s.checking || s.bulk_busy).on_click({
             let store = store.clone();
             move |_, _, cx| {
                 let t = input.read(cx).value().to_string();
-                store.update(cx, |s, cx| s.check_item(t, false, cx));
+                store.update(cx, |s, cx| s.check_pasted(t, cx));
             }
         });
+        let kept = s.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").count();
+        let mut extra_btns = row().gap_2();
+        if s.st.use_account {
+            extra_btns = extra_btns.child(Button::new("scan-bag").small().outline().icon(Ico::Backpack).label("Scan my backpack").disabled(s.bulk_busy).tooltip("Checks every item in your character's backpack (from your last account sync)").on_click(on(&store, |s, cx| s.scan_backpack(cx))));
+        }
+        if kept > 0 {
+            extra_btns = extra_btns.child(Button::new("recheck-kept").small().ghost().icon(Ico::RefreshCw).label(format!("Re-check {kept} kept item{}", if kept > 1 { "s" } else { "" })).disabled(s.bulk_busy).on_click(on(&store, |s, cx| s.recheck_all_kept(cx))));
+        }
         let watch = Switch::new("watch").checked(s.st.watch).label("Check items I copy in game (Ctrl+C) automatically").on_click(on(&store, |s, cx| {
             let v = !s.st.watch;
             s.set_watch(v, cx)
@@ -235,10 +252,16 @@ impl MainView {
         let mut out = col().gap_4().child(
             card()
                 .child(title("Is this item better than what I wear?"))
-                .child(muted("Hover the item in game and press Ctrl+C. With the switch on, it's checked by itself (Ctrl+Shift+X re-checks the clipboard)."))
+                .child(muted("Hover the item in game and press Ctrl+C. With the switch on, it's checked by itself (Ctrl+Shift+X re-checks the clipboard). Paste several items to rank them all."))
                 .child(Textarea::new(&self.item_input).h(px(150.)))
-                .child(row().justify_between().child(watch).child(check_btn)),
+                .child(row().justify_between().child(watch).child(row().gap_2().child(extra_btns).child(check_btn))),
         );
+        if s.bulk_busy {
+            out = out.child(card().child(row().child(Spinner::new()).child(muted("Checking the items one by one in Path of Building…"))));
+        }
+        if let Some(b) = &s.bulk {
+            out = out.child(bulk_card(b, s, &store));
+        }
         if let Some(e) = &s.check_error {
             out = out.child(card().child(text(e.clone()).text_color(tone(Tone::Red))));
         }
@@ -520,7 +543,71 @@ impl MainView {
                 out = out.child(card().child(title("Other items the guide mentions")).children(p.extra.iter().map(|x| row().child(div().text_sm().text_color(c(rarity_hex(&x.rarity))).child(x.name.clone())).children(x.note.clone().map(muted)))));
             }
         }
+        out = out.child(self.utility_card(&a, cx)).child(self.swap_card(&a, cx));
         out.into_any_element()
+    }
+
+    /// Charms and flasks: what you run, the charm slots you have, charms against what threatens you, bigger flasks.
+    fn utility_card(&self, a: &Analysis, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let Some(misc) = s.misc.clone() else {
+            return div().into_any_element();
+        };
+        let Some(u) = crate::extras::utility_advice(a, &misc, s.st.campaign_done.contains("a2-relics") as usize) else {
+            return card().child(h2("Charms and flasks")).child(muted("Connect your PoE account (Setup) to see the charms and flasks you have equipped.")).into_any_element();
+        };
+        let tile = |e: &crate::extras::Equipped| {
+            row()
+                .items_start()
+                .gap_3()
+                .w(px(340.))
+                .child(art_tile(s.art_for(&[e.name.as_str(), e.base.as_str()]), Ico::FlaskConical, 34.))
+                .child(col().flex_1().min_w_0().gap_0p5().child(div().text_sm().text_color(c(TEXT)).child(e.name.clone())).children(e.mods.iter().take(3).map(|m| div().text_xs().text_color(c(MUTED)).child(m.clone()))))
+        };
+        let used = u.charms.len();
+        let slots_txt = match (u.charm_slots, u.belt_slots) {
+            (Some(n), Some(b)) if n > b => format!("{used} of {n} charm slots used ({b} from your belt, {} from the campaign)", n - b),
+            (Some(n), _) => format!("{used} of {n} charm slot{} used (your belt)", if n == 1 { "" } else { "s" }),
+            _ => format!("{used} charm{} equipped", if used == 1 { "" } else { "s" }),
+        };
+        let mut d = card()
+            .child(col().gap_0p5().child(h2("Charms and flasks")).child(muted("Charms fire by themselves when something bad happens to you; flasks are your emergency heal.")))
+            .child(div().flex().flex_row().flex_wrap().gap_4().children(u.flasks.iter().map(tile)).children(u.charms.iter().map(tile)))
+            .child(row().child(icon(Ico::Hexagon, 14., c(FAINT))).child(muted(slots_txt)));
+        if u.charm_slots.map_or(false, |n| used < n) {
+            d = d.child(row().child(icon(Ico::CircleAlert, 14., tone(Tone::Orange))).child(text(format!("{} empty charm slot{} — a charm there is free protection.", u.charm_slots.unwrap() - used, if u.charm_slots.unwrap() - used == 1 { "" } else { "s" }))));
+        }
+        if !u.suggest.is_empty() {
+            d = d.child(col().gap_2().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Charms worth running")).children(u.suggest.iter().map(|(n, what, why)| {
+                row().items_start().gap_3().child(div().w(px(150.)).flex_none().text_sm().text_color(c(TEXT)).child(n.clone())).child(col().flex_1().min_w_0().gap_0p5().child(div().text_sm().text_color(c(MUTED)).child(crate::assess::cap(why))).child(div().text_xs().text_color(c(FAINT)).child(what.clone())))
+            })));
+        }
+        if !u.flask_upgrades.is_empty() {
+            d = d.child(col().gap_2().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Bigger flasks you can use")).children(u.flask_upgrades.iter().map(|(have, better, why)| {
+                row().gap_2().child(div().text_sm().text_color(c(MUTED)).child(have.clone())).child(icon(Ico::ArrowRight, 13., c(FAINT))).child(div().text_sm().text_color(tone(Tone::Green)).child(better.clone())).child(muted(format!("— {why}")))
+            })));
+        }
+        d.into_any_element()
+    }
+
+    /// The second weapon set (switch with X in game).
+    fn swap_card(&self, a: &Analysis, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let sw = crate::extras::swap_set(a);
+        if sw.items.is_empty() && sw.plan.is_empty() {
+            return div().into_any_element();
+        }
+        let mut d = card().child(col().gap_0p5().child(h2("Weapon swap")).child(muted("Your second weapon set — skills set to use it switch to it automatically.")));
+        if sw.items.is_empty() {
+            d = d.child(row().child(icon(Ico::CircleAlert, 14., tone(Tone::Orange))).child(text("Your second weapon set is empty.")));
+        }
+        for (slot, name, base) in &sw.items {
+            d = d.child(row().gap_3().child(art_tile(s.art_for(&[name.as_str(), base.as_str()]), Ico::ArrowLeftRight, 34.)).child(col().gap_0p5().child(div().text_sm().text_color(c(TEXT)).child(name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{slot} · {base}")))));
+        }
+        if !sw.plan.is_empty() {
+            d = d.child(col().gap_1().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("The build's swap set")).children(sw.plan.iter().map(|(slot, name)| row().child(div().w(px(90.)).text_xs().text_color(c(FAINT)).child(slot.clone())).child(text(name.clone())))));
+        }
+        d.into_any_element()
     }
 
     // ───────── Skills ─────────
@@ -744,6 +831,42 @@ impl MainView {
                     rf = rf.child(muted(format!("{} — path to {}", c_.name, list(&c_.keeps))));
                 }
                 side = side.child(rf);
+            }
+            if let Some(rp) = s.misc.as_ref().and_then(|m| crate::extras::respec_plan(&a, m)) {
+                let mut card_ = card()
+                    .child(title("Respec plan"))
+                    .child(muted(format!("Refund these in the passive tree, cheapest loss first — {} gold per point at your level.", gold(rp.gold_per_point))));
+                let mut total = 0.0;
+                for (i, st) in rp.steps.iter().enumerate() {
+                    total += st.gold;
+                    let id = st.id;
+                    let tv = tree_view.clone();
+                    card_ = card_.child(
+                        row()
+                            .id(("rsp", id as usize))
+                            .items_start()
+                            .gap_3()
+                            .p_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(c(PANEL2)))
+                            .child(div().size(px(20.)).flex_none().rounded_full().bg(c(PANEL2)).flex().items_center().justify_center().text_xs().text_color(c(MUTED)).child(format!("{}", i + 1)))
+                            .child(col().flex_1().min_w_0().gap_0p5().child(text(st.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!(
+                                "{} point{}{} · {} gold · {} so far",
+                                st.points,
+                                if st.points == 1 { "" } else { "s" },
+                                if st.ascendancy_points > 0 { format!(" + {} ascendancy", st.ascendancy_points) } else { String::new() },
+                                gold(st.gold),
+                                gold(total)
+                            ))))
+                            .on_click(move |_, _, cx| tv.update(cx, |t, cx| t.focus(id, cx))),
+                    );
+                }
+                card_ = card_.child(row().pt_1().border_t_1().border_color(c(BORDER)).justify_between().child(text(format!("{} points back", rp.points))).child(div().text_sm().text_color(c(GOLD)).child(format!("{} gold", gold(rp.gold)))));
+                if !rp.spend.is_empty() {
+                    card_ = card_.child(eyebrow("Then spend them on")).children(rp.spend.iter().map(|w| row().justify_between().child(text(w.name.clone())).child(div().text_xs().text_color(tone(Tone::Green)).child(format!("{} pts · {}", w.points, impact_text(&w.gain))))));
+                }
+                side = side.child(card_);
             }
         } else if let Some(nb) = &a.nearby {
             let mut list_ = card().child(title("Best notables nearby")).child(muted("No target build — these are the strongest notables close to your tree."));
@@ -996,13 +1119,102 @@ impl MainView {
         let extras = extras.child(self.update_row(cx));
         let profiles = self.profiles_card(cx);
         let filter = self.filter_card(cx);
-        col().gap_4().child(plan_card).child(char_card).child(filter).child(profiles).child(extras).into_any_element()
+        let app = self.app_card(cx);
+        col().gap_4().child(plan_card).child(char_card).child(filter).child(profiles).child(extras).child(app).into_any_element()
     }
 }
 
 /// "Rare Two-Stone Ring (req 30)"
 pub fn item_line(it: &ItemSummary) -> Div {
     row().child(div().text_sm().text_color(c(rarity_hex(&it.rarity))).child(it.display_name())).when(it.base_name != it.display_name() && !it.base_name.is_empty(), |r| r.child(muted(it.base_name.clone())))
+}
+
+/// Ranked results of a batch check.
+fn bulk_card(b: &super::store::Bulk, s: &Store, store: &Entity<Store>) -> Div {
+    let src = match b.source.as_str() {
+        "backpack" => "Your backpack",
+        "kept" => "Items you kept for later",
+        _ => "Pasted items",
+    };
+    let ups = b.rows.iter().filter(|r| r.kind.map_or(false, |k| k.is_upgrade())).count();
+    let mut d = card()
+        .gap_0()
+        .child(row().justify_between().pb_2().child(col().gap_0p5().child(h2(src)).child(muted(format!("{} item{} checked · {} upgrade{}{}", b.rows.len(), if b.rows.len() == 1 { "" } else { "s" }, ups, if ups == 1 { "" } else { "s" }, if b.failed > 0 { format!(" · {} couldn't be read", b.failed) } else { String::new() })))).child(Button::new("bulk-x").xsmall().ghost().label("Clear").on_click(on(store, |s, cx| {
+            s.bulk = None;
+            cx.notify();
+        }))));
+    for (i, r) in b.rows.iter().enumerate() {
+        let raw = r.raw.clone();
+        let (label, tn) = match r.kind {
+            Some(k) => (k.code().to_string(), k.text("", 0.0).1),
+            None => ("?".into(), Tone::Gray),
+        };
+        d = d.child(
+            row()
+                .id(("bulk", i))
+                .gap_3()
+                .py_2()
+                .px_1()
+                .border_t_1()
+                .border_color(c(BORDER))
+                .cursor_pointer()
+                .hover(|d| d.bg(c(PANEL2)))
+                .child(art_tile(s.art_for(&[r.name.as_str()]), slot_icon(&r.slot), 30.))
+                .child(div().w(px(130.)).flex_none().child(pill(label, tn)))
+                .child(col().flex_1().min_w_0().gap_0p5().child(div().text_sm().text_color(c(rarity_hex(&r.rarity))).child(r.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{}{}", if r.slot.is_empty() { String::new() } else { slot_name(&r.slot) }, if r.req_level > 0.0 { format!(" · level {}", r.req_level) } else { String::new() }))))
+                .child(div().w(px(330.)).flex_none().text_xs().text_color(if r.value > 0.0 { tone(Tone::Green) } else { c(MUTED) }).child(r.impact.clone()))
+                .on_click(on(store, move |s, cx| s.check_item(raw.clone(), false, cx))),
+        );
+    }
+    d
+}
+
+/// "Sell it to a vendor…" / "Salvage it…" — shown under "What to do with it" instead of under Crafting.
+fn is_vendor_line(l: &str) -> bool {
+    l.starts_with("Sell") || l.starts_with("Salvage")
+}
+
+/// What to do with a checked item: equip, keep, sell, craft on it or vendor it.
+fn decision(ch: &super::store::Check, v: &DropVerdict) -> (String, Tone, Ico, String) {
+    let rarity = ch.compare.item.rarity.as_str();
+    let price = ch.price.as_ref().and_then(|p| p.as_ref().ok());
+    // the 3rd-cheapest listing is a fairer price than the cheapest (often a typo or bait)
+    let typical = price.and_then(|p| p.prices.get(2.min(p.prices.len().saturating_sub(1))).cloned());
+    match v.kind {
+        VerdictKind::BigUpgrade | VerdictKind::Upgrade => return ("Equip it".into(), Tone::Green, Ico::Shield, "It makes your character stronger right now.".into()),
+        VerdictKind::KeepForLater => return (format!("Stash it until level {}", v.req_level), Tone::Blue, Ico::Clock, "The assistant re-checks it when you reach that level.".into()),
+        _ => {}
+    }
+    if let Some((amt, cur)) = &typical {
+        if crate::trade::worth_trading(*amt, cur) {
+            return ("Sell it on trade".into(), Tone::Gold, Ico::ShoppingCart, format!("Similar items list for about {} {}.", trim_num(*amt), crate::trade::currency_name(cur)));
+        }
+    }
+    let craft_tip = ch.craft.iter().find(|c| !is_vendor_line(c));
+    if let Some(t) = craft_tip {
+        return ("Craft on it".into(), Tone::Violet, Ico::Hammer, t.clone());
+    }
+    if price.is_none() && matches!(rarity, "RARE" | "UNIQUE") {
+        return ("Not for you — price check it before vendoring".into(), Tone::Yellow, Ico::ShoppingCart, "Rares and uniques sometimes sell well to other builds.".into());
+    }
+    let tail = ch.craft.first().cloned().unwrap_or_else(|| "Sell it to a vendor for gold.".into());
+    ("Vendor it".into(), Tone::Gray, Ico::Coins, tail)
+}
+/// 12345 → "12,345"
+pub fn gold(x: f64) -> String {
+    let n = x.round() as i64;
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+fn trim_num(x: f64) -> String {
+    if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x:.1}") }
 }
 
 /// Verdict for a checked item (main window; the overlay has a compact version).
@@ -1025,8 +1237,8 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
         )
         .child(impact_pills(&v.delta))
         .children(v.reasons.iter().map(|r| muted(r.clone())))
-        .when(!ch.craft.is_empty(), |d| {
-            d.child(col().gap_1().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Crafting")).children(ch.craft.iter().map(|r| row().items_start().gap_2().child(icon(Ico::Hammer, 13., c(FAINT))).child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(r.clone())))))
+        .when(ch.craft.iter().any(|l| !full || !is_vendor_line(l)), |d| {
+            d.child(col().gap_1().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Crafting")).children(ch.craft.iter().filter(|l| !full || !is_vendor_line(l)).map(|r| row().items_start().gap_2().child(icon(Ico::Hammer, 13., c(FAINT))).child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(r.clone())))))
         });
     if !full {
         return d;
@@ -1040,6 +1252,37 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
     for (slot, alt) in &v.alternatives {
         d = d.child(row().child(muted(format!("In your {} instead:", slot_name(slot)))).child(muted(impact_text(alt))));
     }
+    // what to do with it
+    let (dt, dtn, dico, dwhy) = decision(ch, v);
+    let price: AnyElement = match (&ch.price, ch.price_busy) {
+        (_, true) => row().child(Spinner::new()).child(muted("Looking up prices on the trade site…")).into_any_element(),
+        (Some(Ok(p)), _) => {
+            let url = p.url.clone();
+            let listed = if p.prices.is_empty() {
+                "nothing listed".to_string()
+            } else {
+                p.prices.iter().take(5).map(|(a, cur)| format!("{} {}", trim_num(*a), crate::trade::currency_name(cur))).collect::<Vec<_>>().join(" · ")
+            };
+            col()
+                .gap_1()
+                .child(row().child(div().text_sm().text_color(c(TEXT)).child(format!("{} listed", p.total))).child(muted(format!("— {}", p.basis))))
+                .child(row().child(muted(format!("Cheapest: {listed}"))).child(Button::new("trade-open").xsmall().ghost().icon(Ico::ExternalLink).label("Open on trade").on_click(move |_, _, cx| cx.open_url(&url))))
+                .into_any_element()
+        }
+        (Some(Err(e)), _) => row().child(muted(e.clone())).child(Button::new("price-retry").xsmall().ghost().label("Try again").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
+        (None, _) if matches!(ch.compare.item.rarity.as_str(), "RARE" | "UNIQUE" | "MAGIC") => row().child(Button::new("price").small().outline().icon(Ico::ShoppingCart).label("Price check").tooltip("Search the trade site for similar items (2 requests)").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
+        _ => div().into_any_element(),
+    };
+    d = d.child(
+        col()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(c(BORDER))
+            .child(eyebrow("What to do with it"))
+            .child(row().gap_3().items_start().child(icon(dico, 18., tone(dtn))).child(col().flex_1().min_w_0().gap_0p5().child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(tone(dtn)).child(dt)).child(muted(dwhy))))
+            .child(price),
+    );
     let ai: AnyElement = match (&ch.ai, ch.ai_busy) {
         (_, true) => row().child(Spinner::new()).child(muted("Asking the coach…")).into_any_element(),
         (Some(Ok(o)), _) => col()

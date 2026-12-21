@@ -26,6 +26,7 @@ pub struct MainView {
     pub tree_view: Entity<TreeView>,
     pub chat_input: Entity<TextareaState>,
     pub profile_input: Entity<InputState>,
+    pub update_input: Entity<InputState>,
     pub expanded: std::collections::HashSet<String>,
 }
 
@@ -85,7 +86,8 @@ impl MainView {
         let tree_view = cx.new(|cx| TreeView::new(store.clone(), cx));
         let chat_input = ta("Ask anything about your character, gear, skills or the build — or paste an item and ask about it", "", window, cx);
         let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name for this setup"));
-        MainView { store, plan_input, char_input, item_input, key_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, expanded: Default::default() }
+        let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo on GitHub, or a folder with a newer build").default_value(crate::selfupdate::source().unwrap_or_default()));
+        MainView { store, plan_input, char_input, item_input, key_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default() }
     }
 
     /// Left navigation: brand, character card, grouped pages, status + overlay toggle at the bottom.
@@ -122,6 +124,34 @@ impl MainView {
             }
             None => div().px_2().child(muted("No character yet")).into_any_element(),
         };
+        // quick switch between saved setups
+        let profiles: Option<AnyElement> = (s.st.profiles.len() >= 2).then(|| {
+            let mut r = col().gap_0p5().child(div().px_2().pb_1().child(eyebrow("Setups")));
+            for p in &s.st.profiles {
+                let active = s.st.active_profile == p.name;
+                let n = p.name.clone();
+                let st2 = store.clone();
+                r = r.child(
+                    div()
+                        .id(SharedString::from(format!("sb-pf-{}", p.name)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(R_CTRL))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if active { c(TEXT) } else { c(MUTED) })
+                        .when(!active, |d| d.hover(|d| d.bg(c(PANEL))))
+                        .child(icon(Ico::Users, 12., if active { c(GOLD) } else { c(FAINT) }))
+                        .child(div().flex_1().truncate().child(p.name.clone()))
+                        .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.switch_profile(&n, cx))),
+                );
+            }
+            r.into_any_element()
+        });
 
         let mut nav = col().gap_0p5();
         for (group, tabs) in NAV {
@@ -203,6 +233,7 @@ impl MainView {
             .gap_4()
             .child(brand)
             .child(who)
+            .children(profiles)
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(col().gap_2().pt_3().border_t_1().border_color(c(BORDER)).child(overlay).child(div().px_2p5().child(status)))
     }

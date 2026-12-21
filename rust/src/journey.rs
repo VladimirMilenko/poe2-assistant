@@ -164,6 +164,10 @@ pub struct Journal {
     /// (time ms, level)
     pub levels: Vec<(i64, u32)>,
     pub deaths: Vec<DeathEntry>,
+    /// first entry into each act, per character (from the game log's area ids)
+    pub acts: Vec<crate::extras::ActMark>,
+    /// (time ms, total experience) from account syncs
+    pub xp: Vec<(i64, f64)>,
 }
 impl Journal {
     pub fn add_level(&mut self, at: i64, level: u32) {
@@ -171,6 +175,24 @@ impl Journal {
             self.levels.push((at, level));
             if self.levels.len() > 200 {
                 self.levels.remove(0);
+            }
+        }
+    }
+    pub fn add_act(&mut self, character: &str, act: u32, at: i64, level: u32) -> bool {
+        if character.is_empty() || self.acts.iter().any(|m| m.character == character && m.act == act) {
+            return false;
+        }
+        self.acts.push(crate::extras::ActMark { character: character.into(), act, at, level });
+        if self.acts.len() > 300 {
+            self.acts.remove(0);
+        }
+        true
+    }
+    pub fn add_xp(&mut self, at: i64, xp: f64) {
+        if self.xp.last().map_or(true, |l| l.1 != xp) {
+            self.xp.push((at, xp));
+            if self.xp.len() > 400 {
+                self.xp.remove(0);
             }
         }
     }

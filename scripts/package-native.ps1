@@ -15,6 +15,9 @@ $out = Join-Path $root "dist-native\PoE2 Assistant"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force (Join-Path $out "data") | Out-Null
 Copy-Item (Join-Path $root "rust\target\release\poe2-helper.exe") (Join-Path $out "PoE2 Assistant.exe")
+# version.txt: the app's self-update compares it (folder update source)
+$ver = (Select-String -Path (Join-Path $root "rust\Cargo.toml") -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+[System.IO.File]::WriteAllText((Join-Path $out "version.txt"), $ver)
 $data = Join-Path $root "data\gamedata.json"
 if (Test-Path $data) { Copy-Item $data (Join-Path $out "data\gamedata.json") }
 else { Set-Content -Encoding utf8 (Join-Path $out "data\README.txt") "Item data is built from Path of Building on first start." }

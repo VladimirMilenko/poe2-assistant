@@ -22,6 +22,9 @@ mod logfile;
 mod trade;
 mod update;
 mod engine;
+mod extras;
+mod selfupdate;
+mod winsys;
 mod model;
 mod paths;
 mod pob;
@@ -49,6 +52,27 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if args.iter().any(|a| a == "--self-update") {
+        // headless: check the configured update source, apply if newer (the helper restarts the app)
+        match selfupdate::check() {
+            Ok(Some(r)) => {
+                println!("update {} → {}", selfupdate::VERSION, r.version);
+                match selfupdate::apply(&r) {
+                    Ok(()) => println!("applying after exit"),
+                    Err(e) => {
+                        println!("apply failed: {e:#}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(None) => println!("up to date ({})", selfupdate::VERSION),
+            Err(e) => {
+                println!("check failed: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        std::process::exit(0);
     }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest::run());
@@ -174,8 +198,48 @@ mod selftest {
                 fails += 1;
             }
         }
+        // respec prices / charm & flask data from PoB, respec plan, batch parsing
+        match s.assistant.misc() {
+            Ok(m) => {
+                let charms = m.utility.iter().filter(|u| u.ty == "Charm").count();
+                println!("misc: {} respec prices (level {} → {} gold/point), {} charms, {} flasks", m.respec.len(), a.level(), m.gold_per_point(a.level()), charms, m.utility.len() - charms);
+                if m.respec.len() < 90 || charms < 10 {
+                    println!("FAIL misc data incomplete");
+                    fails += 1;
+                }
+                match crate::extras::respec_plan(&a, &m) {
+                    Some(p) => println!("respec: {} steps, {} points, {} gold; spend on {}", p.steps.len(), p.points, p.gold, p.spend.iter().map(|w| format!("{} ({} pts, {})", w.name, w.points, impact_text(&w.gain))).collect::<Vec<_>>().join(", ")),
+                    None => println!("respec: nothing cheap to refund"),
+                }
+                if let Some(u) = crate::extras::utility_advice(&a, &m, 0) {
+                    println!("utility: {} flasks, {} charms, slots {:?}; suggest {:?}; flask upgrades {:?}", u.flasks.len(), u.charms.len(), u.charm_slots, u.suggest.iter().map(|x| &x.0).collect::<Vec<_>>(), u.flask_upgrades);
+                    for c in crate::extras::boss_prep(&a, Some(&u)) {
+                        println!("  prep {} {}: {}", if c.ok { "ok " } else { "!! " }, c.label, c.text);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("FAIL misc: {e:#}");
+                fails += 1;
+            }
+        }
+        if let Some(p) = &a.plan {
+            let pasted: String = p.details.items.values().take(3).map(|i| i.raw.clone()).collect::<Vec<_>>().join("\n\n");
+            let n = crate::extras::split_items(&pasted).len();
+            println!("batch split: {n} items from 3 pasted");
+        }
         if std::env::args().any(|x| x == "--net") {
             fails += net_checks(&a);
+            if let (Some(gd), Some((_, it))) = (s.assistant.gd.read().unwrap().clone(), a.you().details.items.iter().find(|(_, i)| i.summary.rarity == "RARE")) {
+                let league = std::env::var("POE2_LEAGUE").unwrap_or_else(|_| crate::trade::current_league());
+                match crate::trade::price_check(&it.raw, &gd, &league) {
+                    Ok(p) => println!("price check ({league}): {} listed ({}), cheapest {:?}", p.total, p.basis, p.prices.iter().take(5).collect::<Vec<_>>()),
+                    Err(e) => {
+                        println!("FAIL price check: {e:#}");
+                        fails += 1;
+                    }
+                }
+            }
         }
         if std::env::args().any(|x| x == "--regress") {
             fails += regress(&s, &a, std::env::args().any(|x| x == "--update"));

@@ -132,6 +132,115 @@ pub fn search_url(slot: &EngineSlot, level: f64, league: &str, ids: &HashMap<Str
     ))
 }
 
+/// What similar items are listed for on the trade site right now.
+#[derive(Clone, Debug)]
+pub struct PriceInfo {
+    /// listings matching the search
+    pub total: u64,
+    /// cheapest listings: (amount, currency)
+    pub prices: Vec<(f64, String)>,
+    /// the same search on the trade site
+    pub url: String,
+    /// how the search was built: "same unique" / "N of its M mods"
+    pub basis: String,
+}
+
+/// Trade query for items like this one: a unique by name; a rare / magic by item category and most of its explicit
+/// mods at 85% of its rolls.
+pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, ids: &HashMap<String, String>) -> (Value, String) {
+    let status = json!({ "option": "online" });
+    if item.rarity == "UNIQUE" && !item.name.is_empty() {
+        return (json!({ "query": { "status": status, "name": item.name, "type": item.base }, "sort": { "price": "asc" } }), "the same unique".into());
+    }
+    let mut filters: Vec<Value> = vec![];
+    for m in item.mods.iter().filter(|m| m.kind == "explicit" && !m.key.is_empty()) {
+        let Some(id) = pseudo(&m.key).or_else(|| ids.get(&norm(&m.key)).cloned()) else { continue };
+        if filters.iter().any(|f| f["id"] == *id) {
+            continue;
+        }
+        let v = m.value;
+        let f = if v > 0.0 { json!({ "id": id, "value": { "min": (v * 0.85).floor() } }) } else { json!({ "id": id }) };
+        filters.push(f);
+    }
+    let n = filters.len();
+    let need = if n <= 2 { n } else { n - 1 };
+    let mut type_filters = json!({ "rarity": { "option": "nonunique" } });
+    let b = item.base_data.map(|b| &gd.bases[b]);
+    match b.and_then(|b| category(&b.ty, &b.st)) {
+        Some(c) => type_filters["category"] = json!({ "option": c }),
+        None => {}
+    }
+    let mut q = json!({
+        "query": { "status": status, "filters": { "type_filters": { "filters": type_filters } },
+                   "stats": [ { "type": "count", "value": { "min": need }, "filters": filters } ] },
+        "sort": { "price": "asc" },
+    });
+    if b.and_then(|b| category(&b.ty, &b.st)).is_none() && !item.base.is_empty() {
+        q["query"]["type"] = json!(item.base);
+    }
+    (q, format!("{need} of its {n} mods at similar rolls"))
+}
+
+fn trade_call(req: ureq::Request) -> ureq::Request {
+    req.set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(20))
+}
+
+/// Search the trade site for items like `raw` and read the cheapest listings (2 requests).
+pub fn price_check(raw: &str, gd: &crate::engine::GameData, league: &str) -> Result<PriceInfo> {
+    let item = crate::engine::parse_item(raw, gd).ok_or_else(|| anyhow::anyhow!("Couldn't read that item."))?;
+    let ids = stat_ids()?;
+    let (q, basis) = similar_query(&item, gd, &ids);
+    let league = if league.is_empty() { "Standard" } else { league };
+    let lg = urlencoding::encode(league).to_string();
+    let r: Value = match trade_call(ureq::post(&format!("https://www.pathofexile.com/api/trade2/search/poe2/{lg}"))).set("Content-Type", "application/json").send_string(&q.to_string()) {
+        Ok(r) => r.into_json()?,
+        Err(ureq::Error::Status(429, _)) => anyhow::bail!("The trade site is busy (rate limit) — try again in a minute."),
+        Err(ureq::Error::Status(c, r)) => anyhow::bail!("Trade site said {c}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
+        Err(e) => anyhow::bail!("Couldn't reach the trade site: {e}"),
+    };
+    let id = r["id"].as_str().unwrap_or("").to_string();
+    let total = r["total"].as_u64().unwrap_or(0);
+    let hashes: Vec<&str> = r["result"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).take(10).collect();
+    let mut prices = vec![];
+    if !hashes.is_empty() {
+        let f: Value = trade_call(ureq::get(&format!("https://www.pathofexile.com/api/trade2/fetch/{}?query={id}&realm=poe2", hashes.join(",")))).call()?.into_json()?;
+        for l in f["result"].as_array().into_iter().flatten() {
+            let p = &l["listing"]["price"];
+            if let (Some(a), Some(c)) = (p["amount"].as_f64(), p["currency"].as_str()) {
+                prices.push((a, c.to_string()));
+            }
+        }
+    }
+    Ok(PriceInfo { total, prices, url: format!("https://www.pathofexile.com/trade2/search/poe2/{lg}/{id}"), basis })
+}
+
+/// Currency name for display ("exalted" → "Exalted Orb").
+pub fn currency_name(c: &str) -> String {
+    match c {
+        "exalted" => "Exalted Orb".into(),
+        "divine" => "Divine Orb".into(),
+        "chaos" => "Chaos Orb".into(),
+        "regal" => "Regal Orb".into(),
+        "alch" => "Orb of Alchemy".into(),
+        "aug" => "Orb of Augmentation".into(),
+        "transmute" => "Orb of Transmutation".into(),
+        "vaal" => "Vaal Orb".into(),
+        "annul" => "Orb of Annulment".into(),
+        "gcp" => "Gemcutter's Prism".into(),
+        "mirror" => "Mirror of Kalandra".into(),
+        other => other.to_string(),
+    }
+}
+/// Is a listing price worth the trouble of trading (vs. vendoring)? An Exalted Orb or more, or any of the rarer orbs.
+pub fn worth_trading(amount: f64, c: &str) -> bool {
+    match c {
+        "exalted" | "chaos" | "annul" | "vaal" | "gcp" => amount >= 1.0,
+        "divine" | "mirror" => true,
+        "regal" | "alch" => amount >= 5.0,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

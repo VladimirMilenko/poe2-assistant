@@ -64,6 +64,10 @@ pub struct AppState {
     pub active_profile: String,
     pub filter: FilterSettings,
     pub coach_chat: Vec<ChatLine>,
+    /// closing the window keeps the app running in the tray
+    pub close_to_tray: bool,
+    /// show the overlay while the game runs, hide it when it closes
+    pub overlay_with_game: bool,
 }
 /// A saved setup: which build you follow with which character.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -125,6 +129,8 @@ impl Default for AppState {
             active_profile: String::new(),
             filter: FilterSettings::default(),
             coach_chat: vec![],
+            close_to_tray: false,
+            overlay_with_game: true,
         }
     }
 }

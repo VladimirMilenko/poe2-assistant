@@ -41,6 +41,27 @@ pub struct Check {
     pub from_game: bool,
     /// craft / vendor advice for the dropped item
     pub craft: Vec<String>,
+    /// trade site prices for similar items (on demand)
+    pub price: Option<Result<crate::trade::PriceInfo, String>>,
+    pub price_busy: bool,
+}
+
+/// One item of a batch check (pasted items, the backpack, or kept items re-checked after a level-up).
+#[derive(Clone)]
+pub struct BulkRow {
+    pub raw: String,
+    pub name: String,
+    pub rarity: String,
+    pub slot: String,
+    pub kind: Option<crate::assess::VerdictKind>,
+    pub value: f64,
+    pub impact: String,
+    pub req_level: f64,
+}
+pub struct Bulk {
+    pub source: String,
+    pub rows: Vec<BulkRow>,
+    pub failed: usize,
 }
 
 pub struct UpdateState {
@@ -87,6 +108,16 @@ pub struct Store {
     pub update: UpdateState,
     pub chat_busy: bool,
     pub trade_busy: Option<String>,
+    pub bulk: Option<Bulk>,
+    pub bulk_busy: bool,
+    /// respec prices and charm / flask bases from PoB
+    pub misc: Option<Arc<crate::extras::Misc>>,
+    misc_loading: bool,
+    /// main window handle (tray: hide / show)
+    pub hwnd: Option<isize>,
+    pub app_update: Option<crate::selfupdate::Release>,
+    pub app_update_busy: bool,
+    pub game_running: bool,
 }
 
 impl Store {
@@ -167,7 +198,24 @@ impl Store {
             update: UpdateState { checking: false, applying: false, status: None },
             chat_busy: false,
             trade_busy: None,
+            bulk: None,
+            bulk_busy: false,
+            misc: None,
+            misc_loading: false,
+            hwnd: None,
+            app_update: None,
+            app_update_busy: false,
+            game_running: false,
         };
+        // Path of Building and app updates: at start, then every 6 hours
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
+            if this.update(cx, |s, cx| { s.check_update(cx); s.check_app_update(false, cx); }).is_err() {
+                break;
+            }
+        })
+        .detach();
+        s.check_app_update(false, cx);
         s.check_update(cx);
         if configured {
             s.analyze(cx);
@@ -202,6 +250,10 @@ impl Store {
         match ev {
             Event::Character { changed, level, name } => {
                 self.syncing = false;
+                if let Some(xp) = crate::extras::character_json().and_then(|c| c["experience"].as_f64()) {
+                    self.st.journal.add_xp(now_ms(), xp);
+                    self.st.save();
+                }
                 if changed {
                     self.toast(format!("{name} updated from your account{}", level.map(|l| format!(" (level {l})")).unwrap_or_default()), Tone::Green, cx);
                     if self.st.use_account {
@@ -221,13 +273,15 @@ impl Store {
                 Err(e) => self.toast(e, Tone::Red, cx),
             },
             Event::Death(name) => self.on_death(name, cx),
-            Event::AreaLevel(l) => {
+            Event::AreaLevel(l, code) => {
                 self.area_level = Some(l);
+                self.on_area_code(&code, l, cx);
                 cx.notify();
             }
             Event::Level { character, level } => {
                 self.st.journal.add_level(now_ms(), level);
                 self.st.save();
+                self.recheck_kept(level as f64, cx);
                 if !self.st.use_account {
                     self.st.level = level as f64;
                     self.st.save();
@@ -299,6 +353,7 @@ impl Store {
                         s.coach = None;
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
+                        s.load_misc(cx);
                     }
                     Ok(Err(e)) => s.error = Some(format!("{e:#}")),
                     Err(_) => s.error = Some("analysis thread failed".into()),
@@ -380,7 +435,7 @@ impl Store {
                         }
                         let craft = v.as_ref().map(|v| s.svc.assistant.drop_craft(&raw, a.level(), &v.slot, v.kind.is_upgrade() || v.kind == crate::assess::VerdictKind::KeepForLater)).unwrap_or_default();
                         s.analysis = Some(a);
-                        s.check = Some(Check { raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, craft });
+                        s.check = Some(Check { raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, craft, price: None, price_busy: false });
                         s.st.save();
                     }
                     Ok(Err(e)) => s.check_error = Some(format!("{e:#}")),
@@ -699,6 +754,295 @@ impl Store {
             self.st.hud = true; // bring the HUD back if it was closed with ✕
         }
         self.save(cx);
+    }
+
+    // ───────── Windows: tray, game, app updates ─────────
+
+    /// (close to tray?, main window handle)
+    pub fn close_target(&self) -> (bool, Option<isize>) {
+        (self.st.close_to_tray, self.hwnd)
+    }
+    pub fn set_game_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        self.game_running = running;
+        if self.st.overlay_with_game && self.st.overlay {
+            self.overlay_visible = running;
+        }
+        cx.notify();
+    }
+    pub fn check_app_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.app_update_busy || crate::selfupdate::source().is_none() {
+            if manual {
+                self.toast("Set an update source first.", Tone::Gray, cx);
+            }
+            return;
+        }
+        self.app_update_busy = true;
+        cx.notify();
+        let rx = bg(crate::selfupdate::check);
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.app_update_busy = false;
+                match r {
+                    Ok(Ok(Some(rel))) => {
+                        s.toast(format!("PoE2 Assistant {} is available — Setup → App", rel.version), Tone::Blue, cx);
+                        s.app_update = Some(rel);
+                    }
+                    Ok(Ok(None)) if manual => s.toast(format!("You have the latest version ({})", crate::selfupdate::VERSION), Tone::Green, cx),
+                    Ok(Err(e)) => {
+                        crate::logfile::log(format!("app update check: {e:#}"));
+                        if manual {
+                            s.toast(format!("{e:#}"), Tone::Red, cx);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub fn apply_app_update(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.app_update.clone() else { return };
+        self.app_update_busy = true;
+        cx.notify();
+        let rx = bg(move || crate::selfupdate::apply(&rel));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.app_update_busy = false;
+                match r {
+                    Ok(Ok(())) => {
+                        s.st.save();
+                        cx.quit(); // the update helper copies the new files and starts the app again
+                    }
+                    Ok(Err(e)) => s.toast(format!("Update failed: {e:#}"), Tone::Red, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Log tail + versions + status, for a bug report.
+    pub fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let log = std::fs::read_to_string(crate::paths::state_dir().join("poe2-helper.log")).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(150).collect::<Vec<_>>().into_iter().rev().collect();
+        let st = self.svc.log.status.lock().unwrap().clone();
+        let text = format!(
+            "PoE2 Assistant {}\nPath of Building: {} (installed: {})\nGame data ready: {}\nAnalysis: {}\nGame log: {} (watching: {})\nAccount connected: {}\nAI key: {}\n\n--- log (last {} lines) ---\n{}",
+            crate::selfupdate::VERSION,
+            crate::paths::pob_version().unwrap_or_else(|| "?".into()),
+            crate::paths::pob_installed(),
+            self.data_ready,
+            match (&self.analysis, &self.error) {
+                (_, Some(e)) => format!("error: {e}"),
+                (Some(a), _) => format!("ok (level {})", a.level()),
+                _ => "none".into(),
+            },
+            st.file.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "not found".into()),
+            st.watching,
+            self.svc.account.connected(),
+            if self.key_present { "set" } else { "not set" },
+            tail.len(),
+            tail.join("\n")
+        );
+        // never put secrets in a bug report
+        let text = regex::Regex::new(r"(sk-ant-[A-Za-z0-9_-]{6})[A-Za-z0-9_-]+").unwrap().replace_all(&text, "$1…").to_string();
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            Ok(()) => self.toast("Diagnostics copied — paste them into your bug report", Tone::Green, cx),
+            Err(e) => self.toast(format!("Couldn't copy: {e}"), Tone::Red, cx),
+        }
+    }
+
+    // ───────── acts (from the game log) ─────────
+
+    fn on_area_code(&mut self, code: &str, _area_level: u32, cx: &mut Context<Self>) {
+        let act = if code.starts_with("Map") { Some(7) } else { crate::extras::act_of_area(code) };
+        let Some(act) = act else { return };
+        let who = self.svc.log.status.lock().unwrap().character.clone().or_else(|| self.svc.account.poe().character).unwrap_or_default();
+        let level = self.analysis.as_ref().map(|a| a.level()).unwrap_or(self.st.level) as u32;
+        if self.st.journal.add_act(&who, act, now_ms(), level) {
+            self.st.save();
+        }
+        // resistance penalties come with act progress: follow it forward (never back when you revisit a town)
+        let cur = crate::journey::act_num(&self.st.act);
+        if act > cur {
+            self.st.act = if act >= 7 { "endgame".into() } else { act.to_string() };
+            self.save(cx);
+            self.toast(if act >= 7 { "Endgame — resistances now use the full penalty".to_string() } else { format!("Act {act} — the assistant now accounts for this act's resistance penalty") }, Tone::Blue, cx);
+            self.analyze(cx);
+        }
+    }
+
+    // ───────── batch checks ─────────
+
+    /// Check several items at once (pasted, the backpack, kept items) and rank them.
+    pub fn check_many(&mut self, raws: Vec<String>, source: String, cx: &mut Context<Self>) {
+        if raws.is_empty() {
+            self.toast(if source == "backpack" { "No backpack items in your synced character (the account API may leave them out)." } else { "No items found in that text — paste items copied with Ctrl+C." }, Tone::Gray, cx);
+            return;
+        }
+        if self.bulk_busy || !self.st.configured() {
+            return;
+        }
+        self.bulk_busy = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let req = self.request();
+        let rx = bg(move || -> anyhow::Result<(Vec<BulkRow>, usize)> {
+            let mut rows = vec![];
+            let mut failed = 0;
+            for raw in raws {
+                let mut done = false;
+                for _ in 0..2 {
+                    let a = svc.assistant.analyze(&req)?;
+                    match svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw) {
+                        Ok(c) if c.error.is_none() => {
+                            let v = drop_verdict(&c, &a);
+                            rows.push(BulkRow {
+                                name: c.item.display_name(),
+                                rarity: c.item.rarity.clone(),
+                                slot: v.as_ref().map(|v| v.slot.clone()).unwrap_or_default(),
+                                kind: v.as_ref().map(|v| v.kind),
+                                value: v.as_ref().map(|v| v.delta.value).unwrap_or(-1.0),
+                                impact: v.as_ref().map(|v| impact_text(&v.delta)).unwrap_or_default(),
+                                req_level: c.item.req.level,
+                                raw: raw.clone(),
+                            });
+                            done = true;
+                            break;
+                        }
+                        Err(e) if e.to_string() == "stale" => {
+                            *svc.assistant.last.lock().unwrap() = None;
+                        }
+                        _ => break,
+                    }
+                }
+                if !done {
+                    failed += 1;
+                }
+            }
+            let rank = |k: Option<crate::assess::VerdictKind>| match k {
+                Some(crate::assess::VerdictKind::BigUpgrade) => 0,
+                Some(crate::assess::VerdictKind::Upgrade) => 1,
+                Some(crate::assess::VerdictKind::KeepForLater) => 2,
+                Some(crate::assess::VerdictKind::Sidegrade) => 3,
+                Some(crate::assess::VerdictKind::Downgrade) => 4,
+                _ => 5,
+            };
+            rows.sort_by(|x, y| rank(x.kind).cmp(&rank(y.kind)).then(y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal)));
+            Ok((rows, failed))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.bulk_busy = false;
+                match r {
+                    Ok(Ok((rows, failed))) => {
+                        if source == "kept" {
+                            let ups: Vec<&BulkRow> = rows.iter().filter(|r| r.kind.map_or(false, |k| k.is_upgrade())).collect();
+                            if let Some(best) = ups.first() {
+                                s.toast(format!("Your kept {} is now usable — {} ({})", best.name, if best.kind == Some(crate::assess::VerdictKind::BigUpgrade) { "big upgrade" } else { "upgrade" }, best.impact), Tone::Teal, cx);
+                            }
+                            // they're no longer "for later"
+                            for r in &rows {
+                                if let Some(h) = s.st.history.iter_mut().find(|h| h.raw == r.raw) {
+                                    if let Some(k) = r.kind {
+                                        h.verdict = k.code().into();
+                                        h.impact = r.impact.clone();
+                                    }
+                                }
+                            }
+                            s.st.save();
+                        }
+                        s.bulk = Some(Bulk { source, rows, failed });
+                    }
+                    Ok(Err(e)) => s.toast(format!("{e:#}"), Tone::Red, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub fn check_pasted(&mut self, text: String, cx: &mut Context<Self>) {
+        let items = crate::extras::split_items(&text);
+        if items.len() == 1 {
+            self.check_item(items[0].clone(), false, cx);
+        } else {
+            self.check_many(items, "pasted".into(), cx);
+        }
+    }
+    pub fn scan_backpack(&mut self, cx: &mut Context<Self>) {
+        let items = crate::extras::backpack_items();
+        self.check_many(items, "backpack".into(), cx);
+    }
+    /// After a level-up: items you kept "for later" that you can now wear.
+    fn recheck_kept(&mut self, level: f64, cx: &mut Context<Self>) {
+        let raws: Vec<String> = self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").filter(|h| {
+            self.svc.assistant.gd.read().unwrap().as_ref().and_then(|gd| crate::engine::parse_item(&h.raw, gd)).and_then(|i| i.req_level).map_or(false, |r| r <= level)
+        }).map(|h| h.raw.clone()).collect();
+        if !raws.is_empty() {
+            self.check_many(raws, "kept".into(), cx);
+        }
+    }
+    /// All items you kept for later, re-checked now.
+    pub fn recheck_all_kept(&mut self, cx: &mut Context<Self>) {
+        let raws: Vec<String> = self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").map(|h| h.raw.clone()).collect();
+        self.check_many(raws, "kept".into(), cx);
+    }
+
+    // ───────── price check ─────────
+
+    pub fn price_check(&mut self, cx: &mut Context<Self>) {
+        let (Some(c), Some(gd)) = (self.check.as_mut(), self.svc.assistant.gd.read().unwrap().clone()) else { return };
+        if c.price_busy {
+            return;
+        }
+        c.price_busy = true;
+        let raw = c.raw.clone();
+        let league = self.league();
+        cx.notify();
+        let rx = bg(move || {
+            let league = league.unwrap_or_else(crate::trade::current_league);
+            crate::trade::price_check(&raw, &gd, &league).map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                if let Some(c) = s.check.as_mut() {
+                    c.price_busy = false;
+                    c.price = Some(r);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ───────── PoB game data extras ─────────
+
+    pub fn load_misc(&mut self, cx: &mut Context<Self>) {
+        if self.misc.is_some() || self.misc_loading {
+            return;
+        }
+        self.misc_loading = true;
+        let svc = self.svc.clone();
+        let rx = bg(move || svc.assistant.misc());
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| {
+                s.misc_loading = false;
+                match r {
+                    Ok(Ok(m)) => s.misc = Some(m),
+                    Ok(Err(e)) => crate::logfile::log(format!("misc data: {e:#}")),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ───────── deaths ─────────

@@ -143,8 +143,8 @@ pub enum LogEvent {
     Area(String),
     /// "X has been slain." — any player in your instance; the service checks the name
     Death(String),
-    /// monster level of the area just generated
-    AreaLevel(u32),
+    /// monster level and area id ("G1_4") of the area just generated
+    AreaLevel(u32, String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -161,7 +161,7 @@ pub struct LogStatus {
 static LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] : (.+?) \(([^)]+)\) is now level (\d+)").unwrap());
 static AREA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] : You have entered (.+?)\.?\s*$").unwrap());
 static DEATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] : (.+?) has been slain\.?\s*$").unwrap());
-static GEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"Generating level (\d+) area ""#).unwrap());
+static GEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"Generating level (\d+) area "([^"]*)""#).unwrap());
 static SCENE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[SCENE\] Set Source \[(.+?)\]").unwrap());
 
 pub struct ClientLogWatcher {
@@ -232,7 +232,7 @@ pub(crate) fn parse(line: &str, status: &Mutex<LogStatus>) -> Option<LogEvent> {
     if let Some(c) = GEN_RE.captures(line) {
         let l: u32 = c[1].parse().ok()?;
         status.lock().unwrap().area_level = Some(l);
-        return Some(LogEvent::AreaLevel(l));
+        return Some(LogEvent::AreaLevel(l, c[2].to_string()));
     }
     if let Some(c) = LEVEL_RE.captures(line) {
         let level: u32 = c[3].parse().ok()?;
@@ -259,7 +259,7 @@ mod tests {
         let ev = |l: &str| parse(l, &st);
         assert!(matches!(ev("2026/12/21 10:00:00 123 abc [INFO Client 1] : AsTex (Mercenary) is now level 33"), Some(LogEvent::Level { level: 33, .. })));
         assert!(matches!(ev("2026/12/21 10:00:01 123 abc [INFO Client 1] : AsTex has been slain."), Some(LogEvent::Death(n)) if n == "AsTex"));
-        assert!(matches!(ev("2026/12/21 10:00:02 123 abc [DEBUG Client 1] Generating level 23 area \"G1_4\" with seed 1"), Some(LogEvent::AreaLevel(23))));
+        assert!(matches!(ev("2026/12/21 10:00:02 123 abc [DEBUG Client 1] Generating level 23 area \"G1_4\" with seed 1"), Some(LogEvent::AreaLevel(23, ref code)) if code == "G1_4"));
         assert!(matches!(ev("2026/12/21 10:00:03 123 abc [INFO Client 1] : You have entered Clearfell."), Some(LogEvent::Area(a)) if a == "Clearfell"));
         assert!(ev("2026/12/21 10:00:04 123 abc [INFO Client 1] : You have entered Clearfell.").is_none());
         assert_eq!(st.lock().unwrap().area_level, Some(23));

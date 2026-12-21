@@ -48,6 +48,80 @@ impl MainView {
             out = out.child(col().gap_3().child(h2("Passive points")).child(bx));
         }
 
+        // pace: time per act (vs your other characters), XP per hour, your level against the area
+        {
+            let now = crate::account::now_ms();
+            let who = s.svc.log.status.lock().unwrap().character.clone().or_else(|| s.svc.account.poe().character).unwrap_or_default();
+            let j = &s.st.journal;
+            let times = crate::extras::act_times(&j.acts, &who, now);
+            let xph = crate::extras::xp_per_hour(&j.xp, now, 2 * 3_600_000);
+            let lph = j.pace(now, 3 * 3_600_000);
+            let gap = match (a.as_ref(), s.area_level) {
+                (Some(a), Some(al)) => crate::extras::level_gap(a.level(), al),
+                _ => None,
+            };
+            if !times.is_empty() || xph.is_some() || lph.is_some() || gap.is_some() {
+                let num = |label: &str, v: String| col().gap_0p5().child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v)).child(div().text_xs().text_color(c(FAINT)).child(label.to_string()));
+                let mut bx = card().gap_4();
+                let mut nums = row().gap_10();
+                if let Some(x) = xph {
+                    nums = nums.child(num("experience per hour", crate::assess::fmt_num(Some(x), 0)));
+                }
+                if let Some(l) = lph {
+                    nums = nums.child(num("levels per hour", format!("{l:.1}")));
+                }
+                if let Some(al) = s.area_level {
+                    nums = nums.child(num("this area's level", al.to_string()));
+                }
+                bx = bx.child(nums);
+                if let Some((t, tn)) = gap {
+                    bx = bx.child(div().px_3().py_2().rounded(px(R_CTRL)).bg(ca(tone_hex(tn), 0.08)).child(row().child(icon(Ico::CircleAlert, 16., tone(tn))).child(text(t))));
+                }
+                if !times.is_empty() {
+                    let mut tl = col().gap_0();
+                    for (i, t) in times.iter().enumerate() {
+                        let name = if t.act >= 7 { "Endgame".to_string() } else { format!("Act {}", t.act) };
+                        let cur = i + 1 == times.len();
+                        let fmt = |m: f64| if m >= 60.0 { format!("{}h {:02}m", (m / 60.0).floor(), (m % 60.0).round()) } else { format!("{}m", m.round()) };
+                        tl = tl.child(
+                            row()
+                                .gap_4()
+                                .py_1p5()
+                                .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
+                                .child(div().w(px(90.)).text_sm().text_color(c(TEXT)).child(name))
+                                .child(div().w(px(110.)).text_sm().text_color(if cur { tone(Tone::Gold) } else { c(MUTED) }).child(if cur { format!("{} so far", fmt(t.minutes)) } else { fmt(t.minutes) }))
+                                .child(div().w(px(110.)).text_xs().text_color(c(FAINT)).child(format!("entered at level {}", t.level_in)))
+                                .children(t.best_other.as_ref().map(|(o, m)| {
+                                    let faster = t.minutes <= *m;
+                                    div().text_xs().text_color(if faster || cur { c(FAINT) } else { tone(Tone::Yellow) }).child(format!("{o}: {}", fmt(*m)))
+                                })),
+                        );
+                    }
+                    bx = bx.child(col().gap_1().child(eyebrow("Time per act")).child(tl));
+                }
+                out = out.child(col().gap_3().child(col().gap_1().child(h2("Pace")).child(muted("From the game log and your account syncs. Other characters' times appear next to yours."))).child(bx));
+            }
+        }
+
+        // boss prep for the act you're in
+        if let Some(a) = &a {
+            let act = act_num(&s.st.act);
+            if (1..=6).contains(&act) {
+                let util = s.misc.as_ref().and_then(|m| crate::extras::utility_advice(a, m, s.st.campaign_done.contains("a2-relics") as usize));
+                let checks = crate::extras::boss_prep(a, util.as_ref());
+                let mut bx = card().gap_2();
+                for ch in &checks {
+                    bx = bx.child(row().items_start().gap_3().child(icon(if ch.ok { Ico::CircleCheck } else { Ico::CircleAlert }, 16., if ch.ok { tone(Tone::Green) } else { tone(Tone::Orange) })).child(div().w(px(110.)).flex_none().text_sm().text_color(c(TEXT)).child(ch.label)).child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(ch.text.clone())));
+                }
+                let q = format!("I'm about to fight the main boss of act {act}. Which boss is it, what are its dangerous attacks and damage types, and is my character ready? Use my numbers.");
+                bx = bx.child(row().pt_2().border_t_1().border_color(c(BORDER)).child(Button::new("boss-coach").small().outline().icon(Ico::MessageCircle).label(format!("Ask the coach about the act {act} boss")).on_click(on(&store, move |s, cx| {
+                    s.set_tab(Tab::Coach, cx);
+                    s.chat_send(q.clone(), cx);
+                }))));
+                out = out.child(col().gap_3().child(col().gap_1().child(h2(format!("Before the act {act} boss"))).child(muted("Measured on your character by Path of Building, with this act's resistance penalty."))).child(bx));
+            }
+        }
+
         // what's next for the build
         if let Some(a) = &a {
             let ups = upcoming(a);
@@ -148,11 +222,9 @@ impl MainView {
 
         // journal
         let j = &s.st.journal;
-        let pace = j.pace(crate::account::now_ms(), 3 * 3_600_000);
         let mut jc = card();
-        jc = jc.child(muted(match (pace, j.levels.last()) {
-            (Some(p), _) => format!("Levelling pace: about {p:.1} levels per hour (last 3 hours)."),
-            (None, Some((t, l))) => format!("Last level-up: {l} ({}).", ago(*t)),
+        jc = jc.child(muted(match j.levels.last() {
+            Some((t, l)) => format!("Last level-up: {l} ({}).", ago(*t)),
             _ => "Level-ups and deaths from the game log show up here.".into(),
         }));
         if j.deaths.is_empty() {
@@ -300,6 +372,71 @@ impl MainView {
                     .children(s.filter_error.clone().map(|e| text(e).text_color(tone(Tone::Red))))
                     .child(Button::new("filter-now").xsmall().label("Write it now").on_click(on(&store, |s, cx| s.refresh_filter(true, cx))))
             })
+    }
+
+    /// The app itself: updates, Windows integration, diagnostics.
+    pub fn app_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let s = self.store.read(cx);
+        let store = self.store.clone();
+        let input = self.update_input.clone();
+        let autostart = crate::winsys::autostart_enabled();
+        let menu = crate::winsys::start_menu_exists();
+        let update_status: AnyElement = match (&s.app_update, s.app_update_busy) {
+            (_, true) => row().child(Spinner::new()).child(muted("Working…")).into_any_element(),
+            (Some(r), _) => row()
+                .child(pill(format!("{} available", r.version), Tone::Blue))
+                .child(Button::new("app-up").small().primary().label("Update and restart").on_click(on(&store, |s, cx| s.apply_app_update(cx))))
+                .into_any_element(),
+            (None, _) => muted(if crate::selfupdate::source().is_some() { "No newer version found." } else { "Set where updates come from to get them automatically." }).into_any_element(),
+        };
+        card()
+            .child(h2("App"))
+            .child(row().child(icon(Ico::Gem, 14., c(GOLD))).child(text(format!("PoE2 Assistant {}", crate::selfupdate::VERSION))))
+            .child(title("Updates"))
+            .child(row().child(div().w(px(420.)).child(gpui_kit::component::input::Input::new(&self.update_input))).child(Button::new("app-src").small().label("Save & check").on_click({
+                let store = store.clone();
+                move |_, _, cx| {
+                    let v = input.read(cx).value().to_string();
+                    crate::selfupdate::set_source(&v);
+                    store.update(cx, |s, cx| s.check_app_update(true, cx));
+                }
+            })))
+            .child(update_status)
+            .child(muted("Your settings, the downloaded Path of Building and your history are kept when the app updates."))
+            .child(title("Windows"))
+            .child(gpui_kit::component::switch::Switch::new("autostart").checked(autostart).label("Start with Windows (in the tray)").on_click(on(&store, move |s, cx| {
+                match crate::winsys::set_autostart(!autostart) {
+                    Ok(()) => s.toast(if autostart { "Won't start with Windows" } else { "Starts with Windows, in the tray" }, Tone::Green, cx),
+                    Err(e) => s.toast(format!("{e:#}"), Tone::Red, cx),
+                }
+                cx.notify();
+            })))
+            .child(gpui_kit::component::switch::Switch::new("game-ov").checked(s.st.overlay_with_game).label("Show the overlay while the game runs, hide it when it closes").on_click(on(&store, |s, cx| {
+                s.st.overlay_with_game = !s.st.overlay_with_game;
+                s.save(cx);
+            })))
+            .child(gpui_kit::component::switch::Switch::new("to-tray").checked(s.st.close_to_tray).label("Closing the window keeps the app running in the tray").on_click(on(&store, |s, cx| {
+                s.st.close_to_tray = !s.st.close_to_tray;
+                s.save(cx);
+            })))
+            .child(row().child(dot(if s.game_running { Tone::Green } else { Tone::Gray })).child(muted(if s.game_running { "Path of Exile 2 is running" } else { "Path of Exile 2 isn't running" })))
+            .child(
+                row()
+                    .child(Button::new("startmenu").small().outline().icon(Ico::Monitor).label(if menu { "Start-menu entry ✓" } else { "Add to Start menu" }).on_click(on(&store, move |s, cx| {
+                        if menu {
+                            crate::winsys::remove_start_menu();
+                            s.toast("Removed from the Start menu", Tone::Gray, cx);
+                        } else {
+                            match crate::winsys::add_start_menu() {
+                                Ok(()) => s.toast("Added to the Start menu", Tone::Green, cx),
+                                Err(e) => s.toast(format!("{e:#}"), Tone::Red, cx),
+                            }
+                        }
+                        cx.notify();
+                    })))
+                    .child(Button::new("diag").small().outline().icon(Ico::ClipboardCopy).label("Copy diagnostics").tooltip("Version, status and the last log lines — for a bug report (no keys)").on_click(on(&store, |s, cx| s.copy_diagnostics(cx))))
+                    .child(Button::new("logdir").small().ghost().icon(Ico::FolderOpen).label("Open log folder").on_click(|_, _, cx| cx.open_url(&format!("file:///{}", crate::paths::state_dir().display().to_string().replace('\\', "/"))))),
+            )
     }
 
     pub fn update_row(&mut self, cx: &mut Context<Self>) -> Div {

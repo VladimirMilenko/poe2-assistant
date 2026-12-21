@@ -700,6 +700,24 @@ function Bridge.gameData()
 	return { mods = mods, bases = bases, runes = runes }
 end
 
+-- Game data the app needs besides items: gold cost of a passive refund by character level, and every charm and
+-- flask base (what it does, when it triggers, the level it needs).
+function Bridge.misc()
+	local utility = {}
+	for _, b in pairs(data.itemBases) do
+		if b.type == "Charm" or b.type == "Flask" then
+			utility[#utility + 1] = {
+				name = b.name, type = b.type, sub = b.subType, implicit = b.implicit, req = b.req and b.req.level or 1,
+				buff = b.charm and b.charm.buff or (b.flask and b.flask.buff) or nil,
+				duration = (b.charm and b.charm.duration) or (b.flask and b.flask.duration) or nil,
+				life = b.flask and b.flask.life or nil, mana = b.flask and b.flask.mana or nil,
+			}
+		end
+	end
+	table.sort(utility, function(x, y) return x.req < y.req end)
+	return { respec = data.goldRespecPrices, utility = utility }
+end
+
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
 function Bridge.call(name, json)
 	local args = dkjson.decode(json) or {}

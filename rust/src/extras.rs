@@ -1,0 +1,511 @@
+//! Levelling helpers beyond gear: respec plan (gold cost from the game's own price table), charms and flasks, the
+//! weapon swap set, pace (acts and XP), boss prep, and reading items out of the synced character (backpack).
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::LazyLock;
+
+use crate::assess::{delta, refund_plan, Delta};
+use crate::model::Analysis;
+
+// ───────── PoB game data (bridge `misc`) ─────────
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UtilityBase {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub ty: String,
+    #[serde(default)]
+    pub implicit: Option<String>,
+    #[serde(default)]
+    pub req: f64,
+    #[serde(default)]
+    pub buff: Value,
+    #[serde(default)]
+    pub life: Option<f64>,
+    #[serde(default)]
+    pub mana: Option<f64>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+impl UtilityBase {
+    pub fn buff_text(&self) -> String {
+        match &self.buff {
+            Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "),
+            Value::String(s) => s.clone(),
+            _ => String::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Misc {
+    /// gold per refunded passive, by character level (index 0 = level 1)
+    #[serde(default)]
+    pub respec: Vec<f64>,
+    #[serde(default)]
+    pub utility: Vec<UtilityBase>,
+}
+impl Misc {
+    pub fn gold_per_point(&self, level: f64) -> f64 {
+        let i = (level.max(1.0) as usize).saturating_sub(1);
+        self.respec.get(i).or(self.respec.last()).copied().unwrap_or(0.0)
+    }
+    fn base(&self, name: &str) -> Option<&UtilityBase> {
+        self.utility.iter().find(|b| b.name == name)
+    }
+}
+
+// ───────── respec plan ─────────
+
+pub struct RespecStep {
+    pub id: i64,
+    pub name: String,
+    pub points: usize,
+    pub ascendancy_points: usize,
+    pub gold: f64,
+    pub loss: Delta,
+}
+pub struct SpendOn {
+    pub id: i64,
+    pub name: String,
+    pub points: f64,
+    pub gain: Delta,
+}
+pub struct RespecPlan {
+    pub steps: Vec<RespecStep>,
+    pub points: usize,
+    pub gold: f64,
+    pub gold_per_point: f64,
+    pub spend: Vec<SpendOn>,
+}
+
+/// Off-build branches that are cheap to lose (least value first), what refunding them costs in gold at your level
+/// (ascendancy points cost 5×, as in game), and the build notables to put the points into.
+pub fn respec_plan(a: &Analysis, misc: &Misc) -> Option<RespecPlan> {
+    let dv = a.divergence.as_ref()?;
+    let asc: std::collections::HashSet<i64> = dv.refunds.as_ref()?.nodes.iter().filter(|n| n.ascendancy.is_some()).map(|n| n.id).collect();
+    let per = misc.gold_per_point(a.level());
+    let (branches, _) = refund_plan(a);
+    let steps: Vec<RespecStep> = branches
+        .into_iter()
+        .filter(|b| b.loss.value < 0.02)
+        .map(|b| {
+            let na = b.ids.iter().filter(|i| asc.contains(i)).count();
+            let n = b.points - na;
+            RespecStep { id: b.id, name: b.name, points: n, ascendancy_points: na, gold: per * (n as f64 + 5.0 * na as f64), loss: b.loss }
+        })
+        .collect();
+    let points: usize = steps.iter().map(|s| s.points).sum();
+    let gold = steps.iter().map(|s| s.gold).sum();
+    // spend: best value per point first, until the refunded points run out
+    let mut wins: Vec<SpendOn> = dv
+        .missing_nodes
+        .iter()
+        .filter(|n| n.node.ascendancy.is_none() && n.path_len.unwrap_or(0.0) > 0.0)
+        .filter_map(|n| Some(SpendOn { id: n.node.id, name: n.node.name.clone(), points: n.path_len?, gain: delta(n.path_stats.as_ref()?, &dv.base) }))
+        .collect();
+    wins.sort_by(|x, y| (y.gain.value / y.points).partial_cmp(&(x.gain.value / x.points)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut left = points as f64;
+    let spend = wins
+        .into_iter()
+        .filter(|w| {
+            let ok = w.points <= left && w.gain.value > 0.0;
+            if ok {
+                left -= w.points;
+            }
+            ok
+        })
+        .collect();
+    (!steps.is_empty()).then_some(RespecPlan { steps, points, gold, gold_per_point: per, spend })
+}
+
+// ───────── synced character (account JSON) ─────────
+
+pub fn character_json() -> Option<Value> {
+    let c = crate::config::stored_character()?;
+    let v: Value = serde_json::from_str(&c.json).ok()?;
+    Some(if v["character"].is_object() { v["character"].clone() } else { v })
+}
+
+fn clean(s: &str) -> String {
+    // "[Charges|Frenzy Charge]" → "Frenzy Charge"; "[Guard]" → "Guard"
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[(?:[^|\]]*\|)?([^\]]*)\]").unwrap());
+    TAG.replace_all(s, "$1").to_string()
+}
+fn mods(it: &Value, key: &str) -> Vec<String> {
+    it[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(String::from).or_else(|| m["description"].as_str().map(String::from)))
+        .map(|m| clean(&m))
+        .collect()
+}
+
+/// Game-style item text (what Ctrl+C copies) from an account API item, so it can go through the normal item check.
+pub fn api_item_text(it: &Value) -> Option<String> {
+    let base = it["baseType"].as_str().or(it["typeLine"].as_str())?.to_string();
+    let rarity = match it["frameType"].as_i64().unwrap_or(0) {
+        1 => "Magic",
+        2 => "Rare",
+        3 => "Unique",
+        _ => "Normal",
+    };
+    let name = it["name"].as_str().unwrap_or("");
+    let type_line = it["typeLine"].as_str().unwrap_or(&base);
+    let mut t = format!("Rarity: {rarity}\n");
+    if !name.is_empty() {
+        t += &format!("{}\n", clean(name));
+    }
+    t += &format!("{}\n--------\n", clean(type_line));
+    for p in it["properties"].as_array().into_iter().flatten() {
+        let n = clean(p["name"].as_str().unwrap_or(""));
+        let vals: Vec<&str> = p["values"].as_array().into_iter().flatten().filter_map(|v| v[0].as_str()).collect();
+        if n.is_empty() || n.contains('{') {
+            continue;
+        }
+        if vals.is_empty() {
+            t += &format!("{n}\n");
+        } else {
+            t += &format!("{n}: {}\n", vals.join(", "));
+        }
+    }
+    if let Some(l) = it["requirements"].as_array().and_then(|r| r.iter().find(|x| x["name"].as_str().map_or(false, |n| n.contains("Level")))) {
+        if let Some(v) = l["values"][0][0].as_str() {
+            t += &format!("--------\nRequires: Level {v}\n");
+        }
+    }
+    if let Some(il) = it["ilvl"].as_i64() {
+        t += &format!("--------\nItem Level: {il}\n");
+    }
+    for (key, tag) in [("enchantMods", " (enchant)"), ("runeMods", " (rune)"), ("implicitMods", " (implicit)")] {
+        let m = mods(it, key);
+        if !m.is_empty() {
+            t += "--------\n";
+            for l in m {
+                t += &format!("{l}{tag}\n");
+            }
+        }
+    }
+    let ex: Vec<String> = mods(it, "explicitMods").into_iter().chain(mods(it, "desecratedMods")).chain(mods(it, "fracturedMods")).collect();
+    if !ex.is_empty() {
+        t += "--------\n";
+        for l in ex {
+            t += &format!("{l}\n");
+        }
+    }
+    if it["corrupted"].as_bool() == Some(true) {
+        t += "--------\nCorrupted\n";
+    }
+    Some(t)
+}
+
+/// Items in the character's backpack, when the account API includes it.
+pub fn backpack_items() -> Vec<String> {
+    let Some(ch) = character_json() else { return vec![] };
+    ["inventory", "rucksack"].iter().flat_map(|k| ch[*k].as_array().cloned().unwrap_or_default()).filter(|it| it["inventoryId"].as_str().map_or(true, |i| i == "MainInventory" || i == "Rucksack" || i.is_empty())).filter_map(|it| api_item_text(&it)).collect()
+}
+
+/// Several pasted items → one text each (each Ctrl+C copy starts with "Item Class:" or "Rarity:").
+pub fn split_items(text: &str) -> Vec<String> {
+    let text = text.replace('\r', "");
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut prev_header = false;
+    for line in text.lines() {
+        let header = line.starts_with("Item Class:") || (line.starts_with("Rarity:") && !prev_header);
+        if header && !cur.trim().is_empty() {
+            out.push(std::mem::take(&mut cur).trim().to_string());
+        }
+        prev_header = line.starts_with("Item Class:");
+        cur += line;
+        cur.push('\n');
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out.retain(|t| crate::service::looks_like_item(t));
+    out
+}
+
+// ───────── charms and flasks ─────────
+
+pub struct Equipped {
+    pub name: String,
+    pub base: String,
+    pub kind: &'static str,
+    pub mods: Vec<String>,
+}
+pub struct UtilityAdvice {
+    pub flasks: Vec<Equipped>,
+    pub charms: Vec<Equipped>,
+    /// charm slots: belt + campaign bonus (at least the charms you have equipped)
+    pub charm_slots: Option<usize>,
+    /// slots the belt gives
+    pub belt_slots: Option<usize>,
+    /// (charm, what it does, why you want it)
+    pub suggest: Vec<(String, String, String)>,
+    /// better flask bases you can use now: (have, better, why)
+    pub flask_upgrades: Vec<(String, String, String)>,
+}
+
+/// `campaign_slots` = charm slots from campaign rewards you've ticked (Act 2 relics).
+pub fn utility_advice(a: &Analysis, misc: &Misc, campaign_slots: usize) -> Option<UtilityAdvice> {
+    let ch = character_json()?;
+    let level = a.level();
+    let eq = ch["equipment"].as_array()?;
+    let mut flasks = vec![];
+    let mut charms = vec![];
+    for it in eq.iter().filter(|i| i["inventoryId"] == "Flask") {
+        let base = it["baseType"].as_str().unwrap_or("").to_string();
+        let is_charm = base.ends_with("Charm");
+        let e = Equipped { name: clean(it["name"].as_str().filter(|n| !n.is_empty()).or(it["typeLine"].as_str()).unwrap_or(&base)), base: base.clone(), kind: if is_charm { "charm" } else { "flask" }, mods: mods(it, "explicitMods") };
+        if is_charm {
+            charms.push(e);
+        } else {
+            flasks.push(e);
+        }
+    }
+    static SLOTS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"Has (\d+) Charm Slot").unwrap());
+    let belt_slots = eq.iter().find(|i| i["inventoryId"] == "Belt").and_then(|b| mods(b, "implicitMods").iter().chain(mods(b, "explicitMods").iter()).find_map(|m| SLOTS.captures(m).and_then(|c| c[1].parse::<usize>().ok())));
+    let charm_slots = belt_slots.map(|b| (b + campaign_slots).max(charms.len()));
+
+    // charms: counter what threatens you most
+    let s = &a.you().state.stats;
+    let mut want: Vec<(&str, String)> = vec![];
+    let mut res: Vec<(&str, f64)> = [("Fire", "Ruby Charm"), ("Cold", "Sapphire Charm"), ("Lightning", "Topaz Charm")].iter().map(|(e, _)| (*e, s.g(&format!("{e}Resist")))).collect();
+    res.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+    let charm_for = |e: &str| match e {
+        "Fire" => "Ruby Charm",
+        "Cold" => "Sapphire Charm",
+        _ => "Topaz Charm",
+    };
+    if res[0].1 < 75.0 {
+        want.push((charm_for(res[0].0), format!("your {} resistance is your lowest ({}%)", res[0].0.to_lowercase(), res[0].1.round())));
+    }
+    want.push(("Thawing Charm", "being frozen is the most common levelling death".into()));
+    want.push(("Stone Charm", "stuns interrupt your attacks and kill you in boss fights".into()));
+    if s.g("ChaosResist") < 0.0 {
+        want.push(("Amethyst Charm", format!("your chaos resistance is {}%", s.g("ChaosResist").round())));
+    }
+    want.push(("Grounding Charm", "shock makes you take more damage".into()));
+    let have: Vec<&str> = charms.iter().map(|c| c.base.as_str()).collect();
+    let suggest = want
+        .into_iter()
+        .filter(|(n, _)| !have.contains(n))
+        .filter_map(|(n, why)| {
+            let b = misc.base(n)?;
+            (b.req <= level).then(|| (n.to_string(), format!("{} — {}", b.buff_text(), b.implicit.clone().unwrap_or_default().to_lowercase()), why))
+        })
+        .take(3)
+        .collect();
+
+    // flasks: the biggest base you can use
+    let mut flask_upgrades = vec![];
+    for f in &flasks {
+        let Some(cur) = misc.base(&f.base) else { continue };
+        let (amount, kind) = match (cur.life, cur.mana) {
+            (Some(l), _) => (l, "life"),
+            (_, Some(m)) => (m, "mana"),
+            _ => continue,
+        };
+        let best = misc.utility.iter().filter(|b| b.ty == "Flask" && b.req <= level).filter_map(|b| Some((b, if kind == "life" { b.life? } else { b.mana? }))).max_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+        if let Some((b, v)) = best {
+            if v > amount * 1.15 {
+                flask_upgrades.push((f.base.clone(), b.name.clone(), format!("recovers {} {kind} instead of {}", v.round(), amount.round())));
+            }
+        }
+    }
+    Some(UtilityAdvice { flasks, charms, charm_slots, belt_slots, suggest, flask_upgrades })
+}
+
+// ───────── weapon swap ─────────
+
+pub struct SwapSet {
+    /// (slot label, item name, base)
+    pub items: Vec<(String, String, String)>,
+    /// what the build puts in its second weapon set
+    pub plan: Vec<(String, String)>,
+}
+pub fn swap_set(a: &Analysis) -> SwapSet {
+    let mut items = vec![];
+    if let Some(ch) = character_json() {
+        for it in ch["equipment"].as_array().into_iter().flatten() {
+            let slot = match it["inventoryId"].as_str().unwrap_or("") {
+                "Weapon2" => "Weapon",
+                "Offhand2" => "Off hand",
+                _ => continue,
+            };
+            let base = it["baseType"].as_str().unwrap_or("").to_string();
+            items.push((slot.to_string(), clean(it["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&base)), base));
+        }
+    }
+    let plan = a
+        .plan
+        .as_ref()
+        .map(|p| p.details.items.iter().filter(|(k, _)| k.contains("Swap")).map(|(k, v)| (k.replace("Weapon 1 Swap", "Weapon").replace("Weapon 2 Swap", "Off hand"), v.summary.display_name())).collect())
+        .unwrap_or_default();
+    SwapSet { items, plan }
+}
+
+// ───────── pace ─────────
+
+/// Campaign act from the game's area id ("G1_4" → 1, "G3_town" → 3); maps and hideouts → None.
+pub fn act_of_area(code: &str) -> Option<u32> {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(?:C_)?G(\d+)_").unwrap());
+    RE.captures(code).and_then(|c| c[1].parse().ok()).filter(|a| (1..=10).contains(a))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ActMark {
+    pub character: String,
+    pub act: u32,
+    pub at: i64,
+    pub level: u32,
+}
+
+pub struct ActTime {
+    pub act: u32,
+    pub minutes: f64,
+    pub level_in: u32,
+    pub best_other: Option<(String, f64)>,
+}
+/// Minutes spent per act for `character` (from first entering an act to first entering the next), and your fastest
+/// other character's time for the same act.
+pub fn act_times(marks: &[ActMark], character: &str, now: i64) -> Vec<ActTime> {
+    let per = |who: &str| -> Vec<(u32, f64, u32)> {
+        let mut m: Vec<&ActMark> = marks.iter().filter(|m| m.character == who).collect();
+        m.sort_by_key(|m| m.at);
+        let mut firsts: Vec<&ActMark> = vec![];
+        for x in m {
+            if !firsts.iter().any(|f| f.act == x.act) {
+                firsts.push(x);
+            }
+        }
+        firsts.iter().enumerate().map(|(i, f)| {
+            let end = firsts.get(i + 1).map(|n| n.at).unwrap_or(if who == character { now } else { f.at });
+            (f.act, (end - f.at) as f64 / 60_000.0, f.level)
+        }).filter(|x| x.1 > 0.0).collect()
+    };
+    let mine = per(character);
+    let others: Vec<String> = marks.iter().map(|m| m.character.clone()).filter(|c| c != character).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let other_times: Vec<(String, Vec<(u32, f64, u32)>)> = others.into_iter().map(|o| { let t = per(&o); (o, t) }).collect();
+    mine.into_iter()
+        .map(|(act, minutes, level_in)| {
+            let best_other = other_times.iter().filter_map(|(o, t)| t.iter().find(|x| x.0 == act).map(|x| (o.clone(), x.1))).min_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+            ActTime { act, minutes, level_in, best_other }
+        })
+        .collect()
+}
+
+/// XP per hour from account syncs (character experience) over the last `window_ms`, ignoring breaks.
+pub fn xp_per_hour(samples: &[(i64, f64)], now: i64, window_ms: i64) -> Option<f64> {
+    let s: Vec<&(i64, f64)> = samples.iter().filter(|x| now - x.0 <= window_ms).collect();
+    if s.len() < 2 {
+        return None;
+    }
+    let (mut xp, mut ms) = (0.0, 0i64);
+    for w in s.windows(2) {
+        let dt = w[1].0 - w[0].0;
+        if dt > 25 * 60_000 || w[1].1 < w[0].1 {
+            continue; // a break, or another character
+        }
+        xp += w[1].1 - w[0].1;
+        ms += dt;
+    }
+    (ms > 5 * 60_000).then(|| xp / (ms as f64 / 3_600_000.0))
+}
+
+/// Your level against the area's monster level.
+pub fn level_gap(level: f64, area_level: u32) -> Option<(String, crate::assess::Tone)> {
+    let gap = area_level as f64 - level;
+    if gap >= 3.0 {
+        Some((format!("You're {} levels under this area — monsters hit harder and are harder to hit. Level up a little before pushing on.", gap.round()), crate::assess::Tone::Orange))
+    } else if gap <= -(3.0 + (level / 16.0).floor()) {
+        Some((format!("You're {} levels over this area — experience drops off; move on to the next zone.", (-gap).round()), crate::assess::Tone::Yellow))
+    } else {
+        None
+    }
+}
+
+// ───────── boss prep ─────────
+
+pub struct PrepCheck {
+    pub ok: bool,
+    pub label: &'static str,
+    pub text: String,
+}
+/// Before an act boss: resistances (with the act's penalty applied), your weakest damage type, flasks and the
+/// stun / freeze guards, and damage. Measured on your character by PoB.
+pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
+    let mut out = vec![];
+    let s = &a.you().state.stats;
+    let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().filter(|e| s.g(&format!("{e}Resist")) < 75.0).map(|e| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
+    out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { "Capped at 75% for this act.".into() } else { format!("Below 75%: {} — boss hits of that element hurt most.", low.join(", ")) } });
+    let hits: Vec<(&str, f64)> = [("physical", "PhysicalMaximumHitTaken"), ("fire", "FireMaximumHitTaken"), ("cold", "ColdMaximumHitTaken"), ("lightning", "LightningMaximumHitTaken"), ("chaos", "ChaosMaximumHitTaken")]
+        .iter()
+        .map(|(n, k)| (*n, s.g(k)))
+        .filter(|x| x.1 > 0.0)
+        .collect();
+    if let Some(min) = hits.iter().min_by(|x, y| x.1.partial_cmp(&y.1).unwrap()) {
+        let max = hits.iter().map(|x| x.1).fold(0.0, f64::max);
+        let ok = min.1 >= max * 0.6;
+        out.push(PrepCheck { ok, label: "Biggest hit", text: format!("You survive a {} hit of up to {}{}.", min.0, min.1.round(), if ok { "" } else { " — your weak spot; dodge-roll the big telegraphed slams" }) });
+    }
+    let life = s.g("Life");
+    out.push(PrepCheck { ok: life >= 8.0 * a.level() + 100.0, label: "Life", text: format!("{} life{}", life.round(), if life < 8.0 * a.level() + 100.0 { " — low for your level; life on gear and the tree first" } else { "" }) });
+    if let Some(u) = util {
+        let has = |n: &str| u.charms.iter().any(|c| c.base == n);
+        let life_flask = u.flasks.iter().any(|f| f.base.contains("Life"));
+        out.push(PrepCheck { ok: life_flask, label: "Life flask", text: if life_flask { "Equipped — refill at a checkpoint before the fight.".into() } else { "No life flask equipped.".into() } });
+        let guards: Vec<&str> = ["Stone Charm", "Thawing Charm"].into_iter().filter(|n| !has(n)).collect();
+        out.push(PrepCheck { ok: guards.is_empty(), label: "Stun / freeze", text: if guards.is_empty() { "Protected by charms.".into() } else { format!("Consider {} — bosses stun and freeze.", crate::assess::list(&guards.iter().map(|g| g.to_string()).collect::<Vec<_>>())) } });
+    }
+    let dps = crate::combat::dps_of(s);
+    if dps > 0.0 {
+        out.push(PrepCheck { ok: true, label: "Damage", text: format!("{} DPS on your main skill — the Combat tab shows boss damage.", crate::assess::fmt_num(Some(dps), 0)) });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn act_from_area_code() {
+        assert_eq!(act_of_area("G1_4"), Some(1));
+        assert_eq!(act_of_area("G3_town"), Some(3));
+        assert_eq!(act_of_area("C_G2_1"), Some(2));
+        assert_eq!(act_of_area("MapCemetery"), None);
+        assert_eq!(act_of_area("HideoutFelled"), None);
+    }
+    #[test]
+    fn splits_pasted_items() {
+        let t = "Item Class: Boots\nRarity: Rare\nStorm Track\nThreaded Shoes\n--------\nEvasion Rating: 62\n\nItem Class: Rings\nRarity: Magic\nRuby Ring of Fire\n--------\n+20% to Fire Resistance\n";
+        let v = split_items(t);
+        assert_eq!(v.len(), 2);
+        assert!(v[1].starts_with("Item Class: Rings"));
+    }
+    #[test]
+    fn act_times_and_xp() {
+        let m = |c: &str, act, at, level| ActMark { character: c.into(), act, at, level };
+        let marks = vec![m("A", 1, 0, 1), m("A", 2, 60 * 60_000, 15), m("B", 1, 0, 1), m("B", 2, 45 * 60_000, 14), m("B", 1, 50 * 60_000, 15)];
+        let t = act_times(&marks, "A", 90 * 60_000);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].minutes, 60.0);
+        assert_eq!(t[0].best_other.as_ref().unwrap().1, 45.0);
+        assert_eq!(t[1].minutes, 30.0);
+        let xp = xp_per_hour(&[(0, 1000.0), (10 * 60_000, 2000.0), (60 * 60_000, 2500.0)], 60 * 60_000, 2 * 3_600_000).unwrap();
+        assert_eq!(xp.round(), 6000.0); // the 50-minute gap is a break
+    }
+    #[test]
+    fn api_item_to_text() {
+        let it = serde_json::json!({"frameType": 2, "name": "Storm Track", "typeLine": "Threaded Shoes", "baseType": "Threaded Shoes", "ilvl": 30,
+            "properties": [{"name": "Evasion Rating", "values": [["62", 1]]}], "requirements": [{"name": "Level", "values": [["28", 0]]}],
+            "implicitMods": [], "explicitMods": ["+20% to [Fire|Fire] Resistance", "15% increased Movement Speed"]});
+        let t = api_item_text(&it).unwrap();
+        assert!(t.starts_with("Rarity: Rare\nStorm Track\nThreaded Shoes\n"));
+        assert!(t.contains("Requires: Level 28") && t.contains("+20% to Fire Resistance\n15% increased Movement Speed"));
+    }
+}

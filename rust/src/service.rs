@@ -26,7 +26,7 @@ pub enum Event {
     Area(String),
     /// a player died (name from the log) — the store checks it's you
     Death(String),
-    AreaLevel(u32),
+    AreaLevel(u32, String),
     LogFound(String),
     /// item-looking text copied in the game (Ctrl+C)
     Clipboard(String),
@@ -212,7 +212,7 @@ impl Services {
                 self.sync_soon(5_000);
             }
             LogEvent::Death(n) => self.emit(Event::Death(n)),
-            LogEvent::AreaLevel(l) => self.emit(Event::AreaLevel(l)),
+            LogEvent::AreaLevel(l, code) => self.emit(Event::AreaLevel(l, code)),
         }
     }
 
