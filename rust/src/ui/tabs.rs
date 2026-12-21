@@ -38,7 +38,7 @@ fn impact_pills(d: &Delta) -> Div {
     let n = parts.len();
     let mut r = div().flex().flex_row().flex_wrap().items_center().gap_x_1p5().gap_y_0p5();
     for (i, (t, tn)) in parts.into_iter().enumerate() {
-        r = r.child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(tn)).child(t));
+        r = r.child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(tn)).child(t));
         if i + 1 < n {
             r = r.child(div().text_sm().text_color(c(FAINT)).child("·"));
         }
@@ -99,7 +99,7 @@ impl MainView {
             alerts = alerts.child(accent_card(Tone::Orange).child(row().justify_between().child(row().gap_3().child(icon(Ico::CircleAlert, 18., tone(Tone::Orange))).child(title("You probably have passive points to spend")).child(pill(format!("{} point{}", pc.unspent, if pc.unspent > 1 { "s" } else { "" }), Tone::Orange))).child(Button::new("al-pts").xsmall().ghost().label("Passive tree →").on_click(on(&store, |s, cx| s.set_tab(Tab::Passives, cx))))));
         }
         if let Some((t, tn)) = s.area_level.and_then(|al| crate::extras::level_gap(a.level(), al)) {
-            alerts = alerts.child(accent_card(tn).child(row().gap_3().child(icon(Ico::Gauge, 18., tone(tn))).child(div().flex_1().text_sm().text_color(c(TEXT)).child(t))));
+            alerts = alerts.child(accent_card(tn).child(row().gap_3().child(icon(Ico::Gauge, 18., tone(tn))).child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).child(t))));
         }
         if let Some(Ok(u)) = s.update.status.as_ref().filter(|u| matches!(u, Ok(x) if x.available)) {
             alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(col().gap_0p5().child(title("Path of Building has an update")).child(muted(format!("Usually game data after a patch ({} → {}). Updating recalculates everything.", u.current, u.latest))))).child(Button::new("al-pob").small().primary().label("Update & recalculate").loading(s.update.applying).on_click(on(&store, |s, cx| s.apply_update(cx))))));
@@ -150,8 +150,8 @@ impl MainView {
                     .hover(|d| d.bg(c(PANEL2)))
                     .child(icon(if h.ok { Ico::CircleCheck } else { Ico::CircleAlert }, 16., tone(if h.ok { Tone::Green } else { Tone::Orange })))
                     .child(div().w(px(170.)).flex_none().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(h.label))
-                    .child(div().flex_1().text_sm().text_color(c(MUTED)).child(h.text))
-                    .child(div().text_xs().text_color(c(FAINT)).child(tab.label()))
+                    .child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(h.text))
+                    .child(div().flex_none().text_xs().text_color(c(FAINT)).child(tab.label()))
                     .child(icon(Ico::ArrowRight, 14., c(FAINT)))
                     .when_some(glossary(h.key), |d, g| d.tooltip(move |_, cx| cx.new(|_| TipView(g.into())).into()))
                     .on_click(on(&store, move |s, cx| s.set_tab(tab, cx))),
@@ -173,13 +173,13 @@ impl MainView {
                             row()
                                 .justify_between()
                                 .items_start()
-                                .child(title(ad.title.clone()).flex_1())
+                                .child(title(ad.title.clone()).flex_1().min_w_0())
                                 .child(row().flex_none().child(pill(lvl, tn)).child(Button::new(SharedString::from(format!("adv-{}", ad.id))).xsmall().ghost().label(tab.label()).icon(Ico::ArrowRight).on_click(on(&store, move |s, cx| s.set_tab(tab, cx))))),
                         )
                         .children(ad.why.clone().map(|w| muted(w)))
                         .children(ad.how.clone().map(|h| div().px_3().py_2().rounded(px(R_CTRL)).bg(c(PANEL2)).child(row().items_start().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(GOLD)).flex_none().child("How")).child(text(h)))))
-                        .children(ad.detail.clone().map(|d| div().text_xs().text_color(c(FAINT)).child(d)))
-                        .children(ad.impact.as_ref().map(|d| row().flex_wrap().child(div().text_xs().text_color(c(FAINT)).child("Path of Building:")).child(impact_pills(d)).children(ad.impact_note.clone().map(|n| div().text_xs().text_color(c(FAINT)).child(format!("({n})"))))))),
+                        .children(ad.detail.clone().map(|d| div().min_w_0().text_xs().text_color(c(FAINT)).child(d)))
+                        .children(ad.impact.as_ref().map(|d| row().flex_wrap().child(div().text_xs().text_color(c(FAINT)).child("Path of Building:")).child(impact_pills(d)).children(ad.impact_note.clone().map(|n| div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("({n})"))))))),
             );
         }
 
@@ -190,7 +190,7 @@ impl MainView {
                 .w(px(250.))
                 .gap_3()
                 .child(art_tile(art, slot_icon(&slot), 36.))
-                .child(col().gap_0().min_w_0().child(div().text_sm().text_color(c(TEXT)).child(cap(&slot_name(&slot)))).child(div().text_xs().text_color(tone(t)).child(l)))
+                .child(col().gap_0().min_w_0().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(cap(&slot_name(&slot)))).child(div().min_w_0().text_xs().text_color(tone(t)).child(l)))
         }));
 
         let coach: AnyElement = match (&s.coach, s.coach_busy, s.key_present) {
@@ -254,7 +254,7 @@ impl MainView {
                 .child(title("Is this item better than what I wear?"))
                 .child(muted("Hover the item in game and press Ctrl+C. With the switch on, it's checked by itself (Ctrl+Shift+X re-checks the clipboard). Paste several items to rank them all."))
                 .child(Textarea::new(&self.item_input).h(px(150.)))
-                .child(row().justify_between().child(watch).child(row().gap_2().child(extra_btns).child(check_btn))),
+                .child(row().flex_wrap().gap_y_2().justify_between().child(watch).child(row().flex_none().flex_wrap().gap_2().child(extra_btns.flex_none()).child(check_btn))),
         );
         if s.bulk_busy {
             out = out.child(card().child(row().child(Spinner::new()).child(muted("Checking the items one by one in Path of Building…"))));
@@ -284,7 +284,7 @@ impl MainView {
                         .py_1()
                         .cursor_pointer()
                         .hover(|d| d.bg(c(PANEL2)))
-                        .child(row().child(pill(e.verdict.clone(), tn)).child(div().text_sm().text_color(c(rarity_hex(&e.rarity))).child(e.name.clone())).child(muted(slot_name(&e.slot))))
+                        .child(row().child(pill(e.verdict.clone(), tn)).child(div().min_w_0().text_sm().text_color(c(rarity_hex(&e.rarity))).child(e.name.clone())).child(muted(slot_name(&e.slot))))
                         .child(row().child(muted(e.impact.clone())).child(muted(ago(e.at))))
                         .on_click(on(&store, move |s, cx| s.check_item(raw.clone(), false, cx))),
                 );
@@ -405,7 +405,7 @@ impl MainView {
                     .gap_4()
                     .py_2p5()
                     .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
-                    .child(col().gap_0p5().flex_1().min_w_0().child(text(v.roll_text.clone())).when(!slots.is_empty(), |c_| c_.child(div().text_xs().text_color(c(FAINT)).child(format!("Rolls on {}", list(&slots))))))
+                    .child(col().gap_0p5().flex_1().min_w_0().child(text(v.roll_text.clone())).when(!slots.is_empty(), |c_| c_.child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("Rolls on {}", list(&slots))))))
                     .child(value_bar((d.value / top) as f32, 140.))
                     .child(div().w(px(170.)).flex().justify_end().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Green)).child(phrases(d, true).0.join(", "))),
             );
@@ -433,13 +433,13 @@ impl MainView {
             let mut cardx = card().gap_4().child(
                 col()
                     .gap_1()
-                    .child(row().gap_3().child(art_tile(slot_art.get(slot).cloned().flatten(), slot_icon(slot), 40.)).child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(cap(&slot_name(slot)))).child(pill(rl, rt)))
+                    .child(row().gap_3().child(art_tile(slot_art.get(slot).cloned().flatten(), slot_icon(slot), 40.)).child(div().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(cap(&slot_name(slot)))).child(pill(rl, rt)))
                     .children(upgrade.map(|u| row().items_start().pl(px(52.)).child(div().flex_none().text_sm().text_color(c(FAINT)).child("A good rare would give")).child(impact_pills(&u).flex_1().min_w_0()))),
             );
 
             // two columns: what you wear | what to look for
             let wearing = col()
-                .flex_1()
+                .flex_1().min_w_0()
                 .min_w_0()
                 .gap_2()
                 .child(eyebrow("You wear"))
@@ -449,7 +449,7 @@ impl MainView {
                         .id(SharedString::from(format!("cur-{slot}")))
                         .cursor_pointer()
                         .child(item_line(&it.summary))
-                        .child(div().text_xs().text_color(c(FAINT)).child(if expanded { "Hide mods" } else { "Show mods" }))
+                        .child(div().min_w_0().text_xs().text_color(c(FAINT)).child(if expanded { "Hide mods" } else { "Show mods" }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.expanded.remove(&slot_s) {
                                 this.expanded.insert(slot_s.clone());
@@ -461,19 +461,19 @@ impl MainView {
                 })
                 .when(expanded, |c_| match cur {
                     Some(it) => c_.child(col().gap_1().children(it.summary.lines.iter().map(|l| {
-                        div().text_sm().text_color(if l.kind == "explicit" { c(MUTED) } else { c(FAINT) }).child(if l.kind == "explicit" { l.text.clone() } else { format!("{} ({})", l.text, l.kind) })
+                        div().min_w_0().text_sm().text_color(if l.kind == "explicit" { c(MUTED) } else { c(FAINT) }).child(if l.kind == "explicit" { l.text.clone() } else { format!("{} ({})", l.text, l.kind) })
                     }))),
                     None => c_,
                 });
             let look_for = eng.and_then(|e| e.ideal.as_ref()).map(|ideal| {
                 col()
-                    .flex_1()
+                    .flex_1().min_w_0()
                     .min_w_0()
                     .gap_2()
                     .child(eyebrow("Look for"))
-                    .child(row().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Yellow)).child(ideal.base.n.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("level {}", ideal.base.req_level))))
+                    .child(row().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Yellow)).child(ideal.base.n.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("level {}", ideal.base.req_level))))
                     .child(col().gap_1().children(ideal.affixes.iter().map(|x| {
-                        row().gap_3().child(div().w(px(46.)).flex_none().text_xs().text_color(c(FAINT)).child(if x.ty == "Prefix" || x.affix == "P" { "Prefix" } else { "Suffix" })).child(div().text_sm().text_color(c(MUTED)).child(tidy(&x.text)))
+                        row().gap_3().child(div().w(px(46.)).flex_none().text_xs().text_color(c(FAINT)).child(if x.ty == "Prefix" || x.affix == "P" { "Prefix" } else { "Suffix" })).child(div().min_w_0().text_sm().text_color(c(MUTED)).child(tidy(&x.text)))
                     })))
             });
             cardx = cardx.child(row().items_start().gap_8().child(wearing).children(look_for));
@@ -546,7 +546,7 @@ impl MainView {
         }
         if let Some(p) = &a.plan {
             if !p.extra.is_empty() {
-                out = out.child(card().child(title("Other items the guide mentions")).children(p.extra.iter().map(|x| row().child(div().text_sm().text_color(c(rarity_hex(&x.rarity))).child(x.name.clone())).children(x.note.clone().map(muted)))));
+                out = out.child(card().child(title("Other items the guide mentions")).children(p.extra.iter().map(|x| row().child(div().min_w_0().text_sm().text_color(c(rarity_hex(&x.rarity))).child(x.name.clone())).children(x.note.clone().map(muted)))));
             }
         }
         out = out.child(self.utility_card(&a, cx)).child(self.swap_card(&a, cx));
@@ -597,7 +597,7 @@ impl MainView {
             cardx = cardx.child(row().gap_2().child(Spinner::new().small()).child(muted("Searching the trade site slot by slot and testing listings with Path of Building — about a minute.")));
         }
         match &s.shop {
-            Some(Err(e)) => cardx = cardx.child(div().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
+            Some(Err(e)) => cardx = cardx.child(div().min_w_0().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
             Some(Ok(p)) => {
                 if p.best.is_empty() {
                     cardx = cardx.child(muted(format!("No upgrades under {:.0} Exalted in the {} slots searched. Try a bigger budget.", p.budget, p.searched.len())));
@@ -621,7 +621,7 @@ impl MainView {
                                 .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
                                 .child(div().w(px(18.)).flex_none().child(if picked { icon(Ico::CircleCheck, 15., tone(Tone::Green)).into_any_element() } else { div().into_any_element() }))
                                 .child(div().w(px(96.)).flex_none().text_xs().text_color(c(FAINT)).child(cap(&slot_name(&b.slot))))
-                                .child(col().gap_0p5().flex_1().min_w_0().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
+                                .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
                                 .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
                                 .child(
                                     Button::new(SharedString::from(format!("wh-{i}")))
@@ -639,7 +639,7 @@ impl MainView {
                     cardx = cardx.child(rows);
                 }
                 if !p.nothing.is_empty() {
-                    cardx = cardx.child(div().text_xs().text_color(c(FAINT)).child(format!("Nothing better under budget for: {}.", list(&p.nothing.iter().map(|x| slot_name(x)).collect::<Vec<_>>()))));
+                    cardx = cardx.child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("Nothing better under budget for: {}.", list(&p.nothing.iter().map(|x| slot_name(x)).collect::<Vec<_>>()))));
                 }
             }
             None => {}
@@ -663,7 +663,7 @@ impl MainView {
             cardx = cardx.child(row().gap_2().child(Spinner::new().small()).child(muted("Path of Building is trying each unique in your gear…")));
         }
         match &s.uniques {
-            Some(Err(e)) => cardx = cardx.child(div().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
+            Some(Err(e)) => cardx = cardx.child(div().min_w_0().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
             Some(Ok(list)) if list.is_empty() => cardx = cardx.child(muted("No unique you can wear yet beats your gear.")),
             Some(Ok(list)) => {
                 let mut rows = col().gap_0();
@@ -675,7 +675,7 @@ impl MainView {
                             .py_2p5()
                             .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
                             .child(div().w(px(96.)).flex_none().text_xs().text_color(c(FAINT)).child(cap(&slot_name(&u.slot))))
-                            .child(col().gap_0p5().flex_1().min_w_0().child(row().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Orange)).child(u.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(if u.req > 0.0 { format!("{} · level {}", u.base, u.req) } else { format!("{} · any level", u.base) }))).child(div().text_xs().text_color(tone(Tone::Green)).child(u.impact.clone())))
+                            .child(col().gap_0p5().flex_1().min_w_0().child(row().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Orange)).child(u.name.clone())).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(if u.req > 0.0 { format!("{} · level {}", u.base, u.req) } else { format!("{} · any level", u.base) }))).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(u.impact.clone())))
                             .when(!ssf, |r| {
                                 r.child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(match &u.price {
                                     Some((a, cur)) => format!("{} {}", trim_num(*a), crate::trade::currency_name(cur)),
@@ -707,7 +707,7 @@ impl MainView {
                 .gap_3()
                 .w(px(340.))
                 .child(art_tile(s.art_for(&[e.name.as_str(), e.base.as_str()]), Ico::FlaskConical, 34.))
-                .child(col().flex_1().min_w_0().gap_0p5().child(div().text_sm().text_color(c(TEXT)).child(e.name.clone())).children(e.mods.iter().take(3).map(|m| div().text_xs().text_color(c(MUTED)).child(m.clone()))))
+                .child(col().flex_1().min_w_0().gap_0p5().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(e.name.clone())).children(e.mods.iter().take(3).map(|m| div().min_w_0().text_xs().text_color(c(MUTED)).child(m.clone()))))
         };
         let used = u.charms.len();
         let slots_txt = match (u.charm_slots, u.belt_slots) {
@@ -724,12 +724,12 @@ impl MainView {
         }
         if !u.suggest.is_empty() {
             d = d.child(col().gap_2().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Charms worth running")).children(u.suggest.iter().map(|(n, what, why)| {
-                row().items_start().gap_3().child(div().w(px(150.)).flex_none().text_sm().text_color(c(TEXT)).child(n.clone())).child(col().flex_1().min_w_0().gap_0p5().child(div().text_sm().text_color(c(MUTED)).child(crate::assess::cap(why))).child(div().text_xs().text_color(c(FAINT)).child(what.clone())))
+                row().items_start().gap_3().child(div().w(px(150.)).flex_none().text_sm().text_color(c(TEXT)).child(n.clone())).child(col().flex_1().min_w_0().gap_0p5().child(div().min_w_0().text_sm().text_color(c(MUTED)).child(crate::assess::cap(why))).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(what.clone())))
             })));
         }
         if !u.flask_upgrades.is_empty() {
             d = d.child(col().gap_2().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Bigger flasks you can use")).children(u.flask_upgrades.iter().map(|(have, better, why)| {
-                row().gap_2().child(div().text_sm().text_color(c(MUTED)).child(have.clone())).child(icon(Ico::ArrowRight, 13., c(FAINT))).child(div().text_sm().text_color(tone(Tone::Green)).child(better.clone())).child(muted(format!("— {why}")))
+                row().gap_2().child(div().min_w_0().text_sm().text_color(c(MUTED)).child(have.clone())).child(icon(Ico::ArrowRight, 13., c(FAINT))).child(div().min_w_0().text_sm().text_color(tone(Tone::Green)).child(better.clone())).child(muted(format!("— {why}")))
             })));
         }
         d.into_any_element()
@@ -747,7 +747,7 @@ impl MainView {
             d = d.child(row().child(icon(Ico::CircleAlert, 14., tone(Tone::Orange))).child(text("Your second weapon set is empty.")));
         }
         for (slot, name, base) in &sw.items {
-            d = d.child(row().gap_3().child(art_tile(s.art_for(&[name.as_str(), base.as_str()]), Ico::ArrowLeftRight, 34.)).child(col().gap_0p5().child(div().text_sm().text_color(c(TEXT)).child(name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{slot} · {base}")))));
+            d = d.child(row().gap_3().child(art_tile(s.art_for(&[name.as_str(), base.as_str()]), Ico::ArrowLeftRight, 34.)).child(col().gap_0p5().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(name.clone())).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("{slot} · {base}")))));
         }
         if !sw.plan.is_empty() {
             d = d.child(col().gap_1().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("The build's swap set")).children(sw.plan.iter().map(|(slot, name)| row().child(div().w(px(90.)).text_xs().text_color(c(FAINT)).child(slot.clone())).child(text(name.clone())))));
@@ -785,28 +785,32 @@ impl MainView {
                     .child(
                         col()
                             .gap_0p5()
-                            .w(px(230.))
+                            .w(px(200.))
                             .flex_none()
-                            .child(row().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(active.name.clone())).when(g.main, |r| r.child(pill("Main", Tone::Gold))))
+                            .child(row().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(active.name.clone())).when(g.main, |r| r.child(pill("Main", Tone::Gold))))
                             .child(
                                 row()
                                     .gap_1p5()
-                                    .child(div().text_xs().text_color(c(FAINT)).child(format!("Level {}", active.level)))
-                                    .when(active.can_level(), |r| r.child(div().text_xs().text_color(tone(Tone::Yellow)).child(format!("→ {} available", active.max_level.unwrap_or(active.level)))))
+                                    .child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("Level {}", active.level)))
+                                    .when(active.can_level(), |r| r.child(div().min_w_0().text_xs().text_color(tone(Tone::Yellow)).child(format!("→ {} available", active.max_level.unwrap_or(active.level)))))
                                     .when(g.from_item, |r| r.child(div().text_xs().text_color(c(FAINT)).child("· from an item"))),
                             ),
                     )
                     .child(
-                        col().flex_1().min_w_0().gap_1().children(if supports.is_empty() {
-                            vec![div().text_sm().text_color(c(FAINT)).child("No supports")]
-                        } else {
-                            supports
-                                .iter()
-                                .map(|x| row().gap_2().child(art_tile(gem_art(&x.name), Ico::Hexagon, 22.)).child(div().text_sm().text_color(c(MUTED)).child(x.name.clone())))
-                                .collect()
-                        }),
-                    )
-                    .children(sock.map(|(u, n)| div().flex_none().text_xs().text_color(if u < n { tone(Tone::Orange) } else { c(FAINT) }).child(format!("{u} of {n} sockets used")))),
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .children(if supports.is_empty() {
+                                vec![div().text_sm().text_color(c(FAINT)).child("No supports")]
+                            } else {
+                                supports
+                                    .iter()
+                                    .map(|x| row().gap_2().child(art_tile(gem_art(&x.name), Ico::Hexagon, 22.)).child(div().min_w_0().text_sm().text_color(c(MUTED)).child(x.name.clone())))
+                                    .collect()
+                            })
+                            .children(sock.map(|(u, n)| div().text_xs().text_color(if u < n { tone(Tone::Orange) } else { c(FAINT) }).child(format!("{u} of {n} sockets used")))),
+                    ),
             );
         }
         out = out.child(col().gap_3().child(h2("Your skills")).child(card().py_1().child(rows)));
@@ -818,12 +822,12 @@ impl MainView {
             let mut vals: Vec<(&String, &f64)> = sp.values.iter().collect();
             vals.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
             let list_col = |label: &str, items: &[String], mark: &dyn Fn(&String) -> Option<(&'static str, Tone)>| {
-                col().flex_1().gap_1p5().child(eyebrow(label.to_string())).children(items.iter().map(|x| {
+                col().flex_1().min_w_0().gap_1p5().child(eyebrow(label.to_string())).children(items.iter().map(|x| {
                     let m = mark(x);
                     row()
                         .gap_2()
                         .child(div().w(px(14.)).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(m.map(|m| tone(m.1)).unwrap_or(c(FAINT))).child(m.map(|m| m.0).unwrap_or("·")))
-                        .child(div().text_sm().text_color(if m.is_some() { c(TEXT) } else { c(MUTED) }).child(x.clone()))
+                        .child(div().min_w_0().text_sm().text_color(if m.is_some() { c(TEXT) } else { c(MUTED) }).child(x.clone()))
                 }))
             };
             let top = vals.iter().map(|x| *x.1).fold(0.0_f64, f64::max).max(1e-9);
@@ -831,7 +835,7 @@ impl MainView {
                 let v = *v;
                 row()
                     .gap_4()
-                    .child(div().flex_1().text_sm().text_color(c(TEXT)).child(n.clone()))
+                    .child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).child(n.clone()))
                     .child(value_bar((v.max(0.0) / top) as f32, 180.))
                     .child(div().w(px(64.)).flex().justify_end().text_sm().text_color(if v > 0.0005 { tone(Tone::Green) } else { c(FAINT) }).child(format!("{:+.1}%", v * 100.0)))
             }));
@@ -853,7 +857,7 @@ impl MainView {
                         })
                         .child(div().h(px(1.)).bg(c(BORDER)))
                         .child(col().gap_3().child(eyebrow("What each support adds to this skill")).child(ranking))
-                        .when(!sp.later.is_empty(), |c_| c_.child(div().text_xs().text_color(c(FAINT)).child(format!("Unlocks later: {}", list(&sp.later.iter().map(|x| format!("{} (level {})", x.name, x.level)).collect::<Vec<_>>()))))),
+                        .when(!sp.later.is_empty(), |c_| c_.child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("Unlocks later: {}", list(&sp.later.iter().map(|x| format!("{} (level {})", x.name, x.level)).collect::<Vec<_>>()))))),
                 ),
             );
         }
@@ -865,7 +869,7 @@ impl MainView {
             if !under.is_empty() {
                 let mut grid = div().flex().flex_row().flex_wrap().gap_x_8().gap_y_2();
                 for (n, from, to) in under {
-                    grid = grid.child(row().w(px(300.)).justify_between().child(div().text_sm().text_color(c(TEXT)).child(n)).child(div().text_sm().text_color(c(MUTED)).child(format!("{from} → {to}"))));
+                    grid = grid.child(row().w(px(300.)).justify_between().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(n)).child(div().min_w_0().text_sm().text_color(c(MUTED)).child(format!("{from} → {to}"))));
                 }
                 out = out.child(
                     col().gap_3().child(h2("Gems you can level up")).child(
@@ -883,7 +887,7 @@ impl MainView {
             let mut rows = col().gap_0();
             for (i, sk) in dv.skills.iter().enumerate() {
                 let line = |label: &str, value: String, tn: Option<Tone>| {
-                    row().items_start().gap_3().child(div().w(px(200.)).flex_none().text_xs().text_color(c(FAINT)).pt(px(2.)).child(label.to_string())).child(div().flex_1().text_sm().text_color(tn.map(tone).unwrap_or(c(MUTED))).child(value))
+                    row().items_start().gap_3().child(div().w(px(200.)).flex_none().text_xs().text_color(c(FAINT)).pt(px(2.)).child(label.to_string())).child(div().flex_1().min_w_0().text_sm().text_color(tn.map(tone).unwrap_or(c(MUTED))).child(value))
                 };
                 let mut r = col()
                     .gap_1p5()
@@ -891,9 +895,9 @@ impl MainView {
                     .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
                     .child(
                         row()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(sk.skill.clone()))
+                            .child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(sk.skill.clone()))
                             .when(sk.in_plan_main, |r| r.child(pill("Build's main skill", Tone::Gold)))
-                            .child(div().text_xs().text_color(if sk.have { tone(Tone::Green) } else { tone(Tone::Orange) }).child(if sk.have { "You have it" } else { "Not yet" })),
+                            .child(div().min_w_0().text_xs().text_color(if sk.have { tone(Tone::Green) } else { tone(Tone::Orange) }).child(if sk.have { "You have it" } else { "Not yet" })),
                     );
                 if !sk.tier_upgrades.is_empty() {
                     r = r.child(line("Upgrade to", list(&sk.tier_upgrades.iter().map(|t| format!("{} → {}", t.from, t.to)).collect::<Vec<_>>()), Some(Tone::Green)));
@@ -911,7 +915,7 @@ impl MainView {
             }
             let mut c_ = card().py_1().child(rows);
             if !dv.off_plan_skills.is_empty() {
-                c_ = c_.child(div().py_3().border_t_1().border_color(c(BORDER)).text_sm().text_color(c(MUTED)).child(format!("You also use (not in the build): {}", list(&dv.off_plan_skills))));
+                c_ = c_.child(div().min_w_0().py_3().border_t_1().border_color(c(BORDER)).text_sm().text_color(c(MUTED)).child(format!("You also use (not in the build): {}", list(&dv.off_plan_skills))));
             }
             out = out.child(col().gap_3().child(h2("Compared with the build")).child(c_));
         }
@@ -948,7 +952,7 @@ impl MainView {
                         .rounded_sm()
                         .cursor_pointer()
                         .hover(|d| d.bg(c(PANEL2)))
-                        .child(row().items_start().gap_3().child(art_tile(nart(id), Ico::Star, 34.)).child(col().flex_1().min_w_0().gap_0p5().child(row().justify_between().child(text(n.node.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{} pts", n.path_len.unwrap())))).child(div().text_xs().text_color(tone(Tone::Green)).child(impact_text(d)))))
+                        .child(row().items_start().gap_3().child(art_tile(nart(id), Ico::Star, 34.)).child(col().flex_1().min_w_0().gap_0p5().child(row().justify_between().child(text(n.node.name.clone())).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("{} pts", n.path_len.unwrap())))).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(impact_text(d)))))
                         .on_click(move |_, _, cx| tv.update(cx, |t, cx| t.focus(id, cx))),
                 );
             }
@@ -968,7 +972,7 @@ impl MainView {
                             .rounded_sm()
                             .cursor_pointer()
                             .hover(|d| d.bg(c(PANEL2)))
-                            .child(row().items_start().gap_3().child(art_tile(nart(id), Ico::Star, 34.)).child(col().flex_1().min_w_0().gap_0p5().child(row().justify_between().child(text(b.name.clone())).child(div().text_xs().text_color(if cheap { tone(Tone::Red) } else { tone(Tone::Yellow) }).child(if cheap { "Refund" } else { "Keep for now" }))).child(div().text_xs().text_color(c(FAINT)).child(format!("{} point{} · losing it: {}", b.points, if b.points > 1 { "s" } else { "" }, impact_text(&b.loss))))))
+                            .child(row().items_start().gap_3().child(art_tile(nart(id), Ico::Star, 34.)).child(col().flex_1().min_w_0().gap_0p5().child(row().justify_between().child(text(b.name.clone())).child(div().min_w_0().text_xs().text_color(if cheap { tone(Tone::Red) } else { tone(Tone::Yellow) }).child(if cheap { "Refund" } else { "Keep for now" }))).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("{} point{} · losing it: {}", b.points, if b.points > 1 { "s" } else { "" }, impact_text(&b.loss))))))
                             .on_click(move |_, _, cx| tv.update(cx, |t, cx| t.focus(id, cx))),
                     );
                 }
@@ -1009,7 +1013,7 @@ impl MainView {
                 }
                 card_ = card_.child(row().pt_1().border_t_1().border_color(c(BORDER)).justify_between().child(text(format!("{} points back", rp.points))).child(div().text_sm().text_color(c(GOLD)).child(format!("{} gold", gold(rp.gold)))));
                 if !rp.spend.is_empty() {
-                    card_ = card_.child(eyebrow("Then spend them on")).children(rp.spend.iter().map(|w| row().justify_between().child(text(w.name.clone())).child(div().text_xs().text_color(tone(Tone::Green)).child(format!("{} pts · {}", w.points, impact_text(&w.gain))))));
+                    card_ = card_.child(eyebrow("Then spend them on")).children(rp.spend.iter().map(|w| row().justify_between().child(text(w.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(format!("{} pts · {}", w.points, impact_text(&w.gain))))));
                 }
                 side = side.child(card_);
             }
@@ -1027,7 +1031,7 @@ impl MainView {
                         .p_1()
                         .cursor_pointer()
                         .hover(|d| d.bg(c(PANEL2)))
-                        .child(row().items_start().gap_3().child(art_tile(nart(id), Ico::Star, 34.)).child(col().flex_1().min_w_0().gap_0p5().child(row().justify_between().child(text(n.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{} pts", n.path_len)))).child(div().text_xs().text_color(tone(Tone::Green)).child(impact_text(&d)))))
+                        .child(row().items_start().gap_3().child(art_tile(nart(id), Ico::Star, 34.)).child(col().flex_1().min_w_0().gap_0p5().child(row().justify_between().child(text(n.name.clone())).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("{} pts", n.path_len)))).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(impact_text(&d)))))
                         .on_click(move |_, _, cx| tv.update(cx, |t, cx| t.focus(id, cx))),
                 );
             }
@@ -1049,7 +1053,7 @@ impl MainView {
             .flex()
             .flex_row()
             .gap_3()
-            .child(col().flex_1().min_w_0().h_full().child(legend).child(div().flex_1().min_h_0().rounded_md().border_1().border_color(c(BORDER)).overflow_hidden().child(tree)))
+            .child(col().flex_1().min_w_0().h_full().child(legend).child(div().flex_1().min_w_0().min_h_0().rounded_md().border_1().border_color(c(BORDER)).overflow_hidden().child(tree)))
             .child(div().id("side").h_full().overflow_y_scroll().child(side))
             .into_any_element()
     }
@@ -1271,7 +1275,7 @@ impl MainView {
 
 /// "Rare Two-Stone Ring (req 30)"
 pub fn item_line(it: &ItemSummary) -> Div {
-    row().child(div().text_sm().text_color(c(rarity_hex(&it.rarity))).child(it.display_name())).when(it.base_name != it.display_name() && !it.base_name.is_empty(), |r| r.child(muted(it.base_name.clone())))
+    row().child(div().min_w_0().text_sm().text_color(c(rarity_hex(&it.rarity))).child(it.display_name())).when(it.base_name != it.display_name() && !it.base_name.is_empty(), |r| r.child(muted(it.base_name.clone())))
 }
 
 /// Ranked results of a batch check.
@@ -1306,7 +1310,7 @@ fn bulk_card(b: &super::store::Bulk, s: &Store, store: &Entity<Store>) -> Div {
                 .hover(|d| d.bg(c(PANEL2)))
                 .child(art_tile(s.art_for(&[r.name.as_str()]), slot_icon(&r.slot), 30.))
                 .child(div().w(px(130.)).flex_none().child(pill(label, tn)))
-                .child(col().flex_1().min_w_0().gap_0p5().child(div().text_sm().text_color(c(rarity_hex(&r.rarity))).child(r.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{}{}", if r.slot.is_empty() { String::new() } else { slot_name(&r.slot) }, if r.req_level > 0.0 { format!(" · level {}", r.req_level) } else { String::new() }))))
+                .child(col().flex_1().min_w_0().gap_0p5().child(div().min_w_0().text_sm().text_color(c(rarity_hex(&r.rarity))).child(r.name.clone())).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("{}{}", if r.slot.is_empty() { String::new() } else { slot_name(&r.slot) }, if r.req_level > 0.0 { format!(" · level {}", r.req_level) } else { String::new() }))))
                 .child(div().w(px(330.)).flex_none().text_xs().text_color(if r.value > 0.0 { tone(Tone::Green) } else { c(MUTED) }).child(r.impact.clone()))
                 .on_click(on(store, move |s, cx| s.check_item(raw.clone(), false, cx))),
         );
@@ -1376,14 +1380,14 @@ pub fn waystone_card(w: &crate::waystone::WayReport, full: bool) -> Div {
                 .child(art_tile(None, Ico::Map, if full { 52. } else { 40. }))
                 .child(
                     col()
-                        .flex_1()
+                        .flex_1().min_w_0()
                         .min_w_0()
                         .gap_1()
-                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(tone(tn)).child(w.verdict.clone()))
-                        .child(row().flex_wrap().child(div().text_sm().text_color(tone(Tone::Yellow)).child(w.way.name.clone())).when_some(w.way.tier, |r, t| r.child(pill(format!("Tier {t}"), Tone::Gray))).when(w.way.corrupted, |r| r.child(pill("Corrupted", Tone::Red)))),
+                        .child(div().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(tone(tn)).child(w.verdict.clone()))
+                        .child(row().flex_wrap().child(div().min_w_0().text_sm().text_color(tone(Tone::Yellow)).child(w.way.name.clone())).when_some(w.way.tier, |r, t| r.child(pill(format!("Tier {t}"), Tone::Gray))).when(w.way.corrupted, |r| r.child(pill("Corrupted", Tone::Red)))),
                 ),
         )
-        .child(div().text_sm().text_color(c(TEXT)).child(w.summary.clone()));
+        .child(div().min_w_0().text_sm().text_color(c(TEXT)).child(w.summary.clone()));
     if !w.way.rewards.is_empty() {
         d = d.child(row().flex_wrap().gap_1().children(w.way.rewards.iter().map(|(k, v)| pill(format!("{k} {v}"), Tone::Teal))));
     }
@@ -1394,7 +1398,7 @@ pub fn waystone_card(w: &crate::waystone::WayReport, full: bool) -> Div {
                 .items_start()
                 .gap_2()
                 .child(div().mt(px(5.)).child(dot(r.tone)))
-                .child(col().gap_0p5().flex_1().min_w_0().child(div().text_sm().text_color(c(TEXT)).child(r.text.clone())).child(div().text_xs().text_color(c(MUTED)).child(r.why.clone())))
+                .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(r.text.clone())).child(div().min_w_0().text_xs().text_color(c(MUTED)).child(r.why.clone())))
         })));
     } else if w.way.mods.is_empty() {
         d = d.child(muted("No mods — a plain run."));
@@ -1414,11 +1418,11 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
                 .child(art_tile(s.art_for(&[ch.compare.item.display_name().as_str(), ch.compare.item.base_name.as_str()]), slot_icon(&v.slot), if full { 52. } else { 40. }))
                 .child(
                     col()
-                        .flex_1()
+                        .flex_1().min_w_0()
                         .min_w_0()
                         .gap_1()
                         .child(row().items_start().child(div().flex_none().text_lg().text_color(tone(tn)).child(arrow)).child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(tone(tn)).child(t)))
-                        .child(row().flex_wrap().child(item_line(&ch.compare.item).flex_wrap()).child(div().text_xs().text_color(c(FAINT)).child(format!("for your {}", slot_name(&v.slot))))),
+                        .child(row().flex_wrap().child(item_line(&ch.compare.item).flex_wrap()).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(format!("for your {}", slot_name(&v.slot))))),
                 ),
         )
         .child(impact_pills(&v.delta))
@@ -1453,7 +1457,7 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
             };
             col()
                 .gap_1()
-                .child(row().child(div().text_sm().text_color(c(TEXT)).child(format!("{} listed", p.total))).child(muted(format!("— {}", p.basis))))
+                .child(row().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(format!("{} listed", p.total))).child(muted(format!("— {}", p.basis))))
                 .child(row().child(muted(format!("Cheapest: {listed}"))).child(Button::new("trade-open").xsmall().ghost().icon(Ico::ExternalLink).label("Open on trade").on_click(move |_, _, cx| cx.open_url(&url))))
                 .into_any_element()
         }
@@ -1468,7 +1472,7 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
             .border_t_1()
             .border_color(c(BORDER))
             .child(eyebrow("What to do with it"))
-            .child(row().gap_3().items_start().child(icon(dico, 18., tone(dtn))).child(col().flex_1().min_w_0().gap_0p5().child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(tone(dtn)).child(dt)).child(muted(dwhy))))
+            .child(row().gap_3().items_start().child(icon(dico, 18., tone(dtn))).child(col().flex_1().min_w_0().gap_0p5().child(div().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).text_color(tone(dtn)).child(dt)).child(muted(dwhy))))
             .child(price),
     );
     let ai: AnyElement = match (&ch.ai, ch.ai_busy) {

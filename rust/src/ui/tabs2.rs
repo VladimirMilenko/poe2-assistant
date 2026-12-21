@@ -23,7 +23,7 @@ impl MainView {
 
         // passive points
         if let Some(pc) = a.as_ref().and_then(|a| points_check(a, &s.st.act, &s.st.campaign_done)) {
-            let num = |label: &str, v: String| col().gap_0p5().child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v)).child(div().text_xs().text_color(c(FAINT)).child(label.to_string()));
+            let num = |label: &str, v: String| col().gap_0p5().child(div().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v)).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(label.to_string()));
             let mut bx = card()
                 .gap_4()
                 .child(
@@ -61,7 +61,7 @@ impl MainView {
                 _ => None,
             };
             if !times.is_empty() || xph.is_some() || lph.is_some() || gap.is_some() {
-                let num = |label: &str, v: String| col().gap_0p5().child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v)).child(div().text_xs().text_color(c(FAINT)).child(label.to_string()));
+                let num = |label: &str, v: String| col().gap_0p5().child(div().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v)).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(label.to_string()));
                 let mut bx = card().gap_4();
                 let mut nums = row().gap_10();
                 if let Some(x) = xph {
@@ -93,7 +93,7 @@ impl MainView {
                                 .child(div().w(px(110.)).text_xs().text_color(c(FAINT)).child(format!("entered at level {}", t.level_in)))
                                 .children(t.best_other.as_ref().map(|(o, m)| {
                                     let faster = t.minutes <= *m;
-                                    div().text_xs().text_color(if faster || cur { c(FAINT) } else { tone(Tone::Yellow) }).child(format!("{o}: {}", fmt(*m)))
+                                    div().min_w_0().text_xs().text_color(if faster || cur { c(FAINT) } else { tone(Tone::Yellow) }).child(format!("{o}: {}", fmt(*m)))
                                 })),
                         );
                     }
@@ -159,7 +159,7 @@ impl MainView {
                                     }
                                 }
                                 col()
-                                    .flex_1()
+                                    .flex_1().min_w_0()
                                     .min_w_0()
                                     .gap_2()
                                     .children(per_skill.into_iter().map(|(skill, gems)| {
@@ -182,7 +182,7 @@ impl MainView {
         for act in 1..=6u32 {
             let rows: Vec<_> = CAMPAIGN.iter().filter(|r| r.act == act).collect();
             let done = rows.iter().filter(|r| s.st.campaign_done.contains(r.id)).count();
-            camp = camp.child(row().when(act > 1, |r| r.pt_4()).pb_1().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(format!("Act {act}"))).child(div().text_xs().text_color(c(FAINT)).child(format!("{done} of {} done", rows.len()))).when(act == cur, |r| r.child(pill("You're here", Tone::Gold))));
+            camp = camp.child(row().when(act > 1, |r| r.pt_4()).pb_1().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(format!("Act {act}"))).child(div().text_xs().text_color(c(FAINT)).child(format!("{done} of {} done", rows.len()))).when(act == cur, |r| r.child(pill("You're here", Tone::Gold))));
             for r in rows {
                 let id = r.id;
                 let ticked = s.st.campaign_done.contains(id);
@@ -208,7 +208,7 @@ impl MainView {
                             Grant::Spirit(_) => tone(Tone::Violet),
                             Grant::Other => c(FAINT),
                         }))
-                        .child(div().flex_1().text_sm().text_color(match r.grant {
+                        .child(div().flex_1().min_w_0().text_sm().text_color(match r.grant {
                             Grant::Points(_) => c(GOLD),
                             Grant::Spirit(_) => tone(Tone::Violet),
                             Grant::Other => c(MUTED),
@@ -237,8 +237,8 @@ impl MainView {
                         .gap_0()
                         .py_1()
                         .gap_1()
-                        .child(row().child(icon(Ico::Skull, 14., tone(Tone::Red))).child(text(format!("{} · level {}{}", if d.area.is_empty() { "?" } else { &d.area }, d.level, d.area_level.map(|l| format!(" · area level {l}")).unwrap_or_default()))).child(div().text_xs().text_color(c(FAINT)).child(ago(d.at))))
-                        .child(col().gap_0p5().pl(px(22.)).children(d.cause.iter().map(|c_| div().text_sm().text_color(c(MUTED)).child(c_.clone())))),
+                        .child(row().child(icon(Ico::Skull, 14., tone(Tone::Red))).child(text(format!("{} · level {}{}", if d.area.is_empty() { "?" } else { &d.area }, d.level, d.area_level.map(|l| format!(" · area level {l}")).unwrap_or_default()))).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(ago(d.at))))
+                        .child(col().gap_0p5().pl(px(22.)).children(d.cause.iter().map(|c_| div().min_w_0().text_sm().text_color(c(MUTED)).child(c_.clone())))),
                 );
             }
         }
@@ -271,7 +271,7 @@ impl MainView {
                     .rounded_md()
                     .when(me, |d| d.bg(c(PANEL2)).ml(px(80.)))
                     .when(!me, |d| d.bg(c(PANEL)).border_1().border_color(c(BORDER)).mr(px(80.)))
-                    .child(div().text_xs().text_color(if me { c(MUTED) } else { c(GOLD) }).child(if me { "You" } else { "Coach" }))
+                    .child(div().min_w_0().text_xs().text_color(if me { c(MUTED) } else { c(GOLD) }).child(if me { "You" } else { "Coach" }))
                     .children(l.text.lines().map(|ln| text(ln.to_string()))),
             );
         }

@@ -170,13 +170,13 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     m(16) | m(8) | m(0)
 }
 fn section(label: &str) -> Div {
-    div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(FAINT)).child(SharedString::from(label.to_uppercase()))
+    div().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(FAINT)).child(SharedString::from(label.to_uppercase()))
 }
 /// One stat tile in the HUD's strip.
 fn stat(ic: Ico, value: String, label: &str, tn: Tone) -> Div {
     let h = tone_hex(tn);
     div()
-        .flex_1()
+        .flex_1().min_w_0()
         .min_w_0()
         .flex()
         .flex_col()
@@ -185,14 +185,14 @@ fn stat(ic: Ico, value: String, label: &str, tn: Tone) -> Div {
         .py(px(7.))
         .rounded(px(8.))
         .bg(c(mix(0x110f0d, h, 0.1)))
-        .child(row().gap_1().child(icon(ic, 12., c(h))).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value)))
-        .child(div().text_xs().text_color(c(MUTED)).child(label.to_string()))
+        .child(row().gap_1().child(icon(ic, 12., c(h))).child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value)))
+        .child(div().min_w_0().text_xs().text_color(c(MUTED)).child(label.to_string()))
 }
 fn kbd(k: &str) -> Div {
-    div().px(px(5.)).py(px(1.)).rounded(px(4.)).border_1().border_color(c(BORDER_STRONG)).bg(ca(0xffffff, 0.04)).text_xs().text_color(c(MUTED)).child(k.to_string())
+    div().min_w_0().px(px(5.)).py(px(1.)).rounded(px(4.)).border_1().border_color(c(BORDER_STRONG)).bg(ca(0xffffff, 0.04)).text_xs().text_color(c(MUTED)).child(k.to_string())
 }
 fn keys(ks: &[&str], what: &str) -> Div {
-    row().gap(px(3.)).children(ks.iter().map(|k| kbd(k))).child(div().pl_1().text_xs().text_color(c(FAINT)).child(what.to_string()))
+    row().gap(px(3.)).children(ks.iter().map(|k| kbd(k))).child(div().min_w_0().pl_1().text_xs().text_color(c(FAINT)).child(what.to_string()))
 }
 /// A warning line: tinted icon + text that wraps.
 fn line(ic: Ico, tn: Tone, body: Div) -> Div {
@@ -237,7 +237,7 @@ impl Render for OverlayView {
                 let mut r = row()
                     .gap_2()
                     .child(logo)
-                    .child(col().gap(px(0.)).min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(name)).child(div().text_xs().text_color(c(FAINT)).child(sub)));
+                    .child(col().gap(px(0.)).min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(name)).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(sub)));
                 if let Some(y) = you {
                     r = r.child(div().flex_none().px(px(7.)).py(px(1.)).rounded(px(5.)).bg(ca(GOLD, 0.16)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("Lv {}", y.state.level)));
                 }
@@ -269,19 +269,19 @@ impl Render for OverlayView {
                                 .bg(ca(tone_hex(Tone::Red), 0.12))
                                 .border_1()
                                 .border_color(ca(tone_hex(Tone::Red), 0.3))
-                                .child(row().gap_2().child(icon(Ico::Skull, 14., tone(Tone::Red))).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone(Tone::Red)).child(format!("You died{}", if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) }))))
-                                .children(d.cause.iter().take(2).map(|c_| div().text_xs().line_height(px(17.)).text_color(c(TEXT)).child(c_.clone()))),
+                                .child(row().gap_2().child(icon(Ico::Skull, 14., tone(Tone::Red))).child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone(Tone::Red)).child(format!("You died{}", if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) }))))
+                                .children(d.cause.iter().take(2).map(|c_| div().min_w_0().text_xs().line_height(px(17.)).text_color(c(TEXT)).child(c_.clone()))),
                         );
                     }
                     let mut warn: Vec<Div> = vec![];
                     if let Some(al) = s.area_level {
                         let gap = al as f64 - a.you().state.level;
                         if gap >= 3.0 {
-                            warn.push(line(Ico::Skull, Tone::Orange, div().text_color(c(TEXT)).child(format!("Area level {al} is {gap:.0} above you — play carefully"))));
+                            warn.push(line(Ico::Skull, Tone::Orange, div().min_w_0().text_color(c(TEXT)).child(format!("Area level {al} is {gap:.0} above you — play carefully"))));
                         }
                     }
                     for h in health_checks(a).into_iter().filter(|h| !h.ok) {
-                        warn.push(line(Ico::CircleAlert, Tone::Orange, div().text_color(c(MUTED)).child(div().text_color(c(TEXT)).font_weight(FontWeight::MEDIUM).child(h.label.to_string())).child(h.text)));
+                        warn.push(line(Ico::CircleAlert, Tone::Orange, div().text_color(c(MUTED)).child(div().min_w_0().text_color(c(TEXT)).font_weight(FontWeight::MEDIUM).child(h.label.to_string())).child(h.text)));
                     }
                     if !warn.is_empty() {
                         body = body.child(col().gap(px(7.)).child(section("Watch out")).children(warn));
@@ -319,7 +319,7 @@ impl Render for OverlayView {
                 Some(w) => tone_hex(w.tone),
                 None => s.check.as_ref().and_then(|ch| ch.verdict.as_ref()).filter(|_| !s.checking).map_or(GOLD, |v| tone_hex(v.kind.text("", v.req_level).1)),
             };
-            let title_el = row().gap_2().child(icon(if way.is_some() { Ico::Map } else { Ico::ScanSearch }, 14., c(accent))).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child(if way.is_some() { "WAYSTONE CHECK" } else { "ITEM CHECK" })).into_any_element();
+            let title_el = row().gap_2().child(icon(if way.is_some() { Ico::Map } else { Ico::ScanSearch }, 14., c(accent))).child(div().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child(if way.is_some() { "WAYSTONE CHECK" } else { "ITEM CHECK" })).into_any_element();
             let mut v = glass(360., accent).absolute().left(px(x)).top(px(y)).child(rect_tracker(self.verdict_rect.clone()));
             // upgrade found in game: three soft pulses of the border and a glow
             if let Some(t) = s.flash_at.filter(|t| t.elapsed() < Duration::from_millis(1600)) {

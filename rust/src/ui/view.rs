@@ -76,7 +76,7 @@ impl MainView {
             let (ph, v) = (ph.to_string(), v.to_string());
             cx.new(|cx| TextareaState::new(window, cx).placeholder(ph).default_value(v))
         };
-        let plan_input = ta("Paste a Path of Building code, or a link: Maxroll, pobb.in, poe.ninja, pob.codes, poe2db, Pastebin, a guide page or a .build file", "", window, cx);
+        let plan_input = ta("Paste a Path of Building code or a build link (Maxroll, pobb.in, poe.ninja, …)", "", window, cx);
         let char_input = ta("Paste your character's PoB code (PoB → Import from account → Export)", &st.char_text, window, cx);
         let item_input = ta("Hover an item in game, press Ctrl+C, paste it here (Ctrl+V)", &st.candidate, window, cx);
         let gear_input = ta("Optional: paste items you wear (one Ctrl+C each, separated by an empty line)", "", window, cx);
@@ -112,14 +112,14 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(row().justify_between().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(y.state.who().to_string())).child(pill(format!("Lv {}", y.state.level), Tone::Gold)))
+                    .child(row().justify_between().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(y.state.who().to_string())).child(pill(format!("Lv {}", y.state.level), Tone::Gold)))
                     .child(
                         row()
                             .gap_3()
                             .child(row().gap_1().child(icon(Ico::Swords, 12., c(MUTED))).child(div().text_xs().text_color(c(MUTED)).child(crate::assess::fmt_num(Some(dps_of(&y.state.stats)), 0))))
                             .child(row().gap_1().child(icon(Ico::Heart, 12., c(MUTED))).child(div().text_xs().text_color(c(MUTED)).child(crate::assess::fmt_num(y.state.stats.get("Life"), 0)))),
                     )
-                    .children(plan.map(|p| div().text_xs().text_color(c(FAINT)).truncate().child(format!("Following {p}"))))
+                    .children(plan.map(|p| div().min_w_0().text_xs().text_color(c(FAINT)).truncate().child(format!("Following {p}"))))
                     .into_any_element()
             }
             None => div().px_2().child(muted("No character yet")).into_any_element(),
@@ -146,7 +146,7 @@ impl MainView {
                         .text_color(if active { c(TEXT) } else { c(MUTED) })
                         .when(!active, |d| d.hover(|d| d.bg(c(PANEL))))
                         .child(icon(Ico::Users, 12., if active { c(GOLD) } else { c(FAINT) }))
-                        .child(div().flex_1().truncate().child(p.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(p.name.clone()))
                         .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.switch_profile(&n, cx))),
                 );
             }
@@ -178,7 +178,7 @@ impl MainView {
                         .when(active, |d| d.bg(ca(GOLD, 0.10)).text_color(c(TEXT)).font_weight(FontWeight::MEDIUM))
                         .when(!active, |d| d.text_color(c(MUTED)).hover(|d| d.bg(c(PANEL)).text_color(c(TEXT))))
                         .child(icon(tab_icon(t), 16., if active { c(GOLD) } else { c(FAINT) }))
-                        .child(div().flex_1().child(t.label()))
+                        .child(div().flex_1().min_w_0().child(t.label()))
                         .children(badge.map(|b| pill(b, Tone::Orange)))
                         .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.set_tab(t, cx))),
                 );
@@ -188,10 +188,10 @@ impl MainView {
         let status: AnyElement = if s.busy {
             row().child(Spinner::new().small()).child(div().text_xs().text_color(c(MUTED)).child("Calculating…")).into_any_element()
         } else if let Some(e) = &s.error {
-            row().items_start().child(dot(Tone::Red)).child(div().text_xs().text_color(tone(Tone::Red)).child(e.chars().take(90).collect::<String>())).into_any_element()
+            row().items_start().child(dot(Tone::Red)).child(div().min_w_0().text_xs().text_color(tone(Tone::Red)).child(e.chars().take(90).collect::<String>())).into_any_element()
         } else if s.analysis.is_some() {
             let acct = (s.svc.account.connected() && s.st.use_account).then(|| s.svc.account.poe().last_sync.map(ago)).flatten();
-            row().child(dot(Tone::Green)).child(div().text_xs().text_color(c(MUTED)).child(match acct {
+            row().child(dot(Tone::Green)).child(div().min_w_0().text_xs().text_color(c(MUTED)).child(match acct {
                 Some(t) => format!("Up to date · synced {t}"),
                 None => "Up to date".into(),
             })).into_any_element()
@@ -213,7 +213,7 @@ impl MainView {
             .text_color(c(MUTED))
             .hover(|d| d.bg(c(PANEL)).text_color(c(TEXT)))
             .child(icon(if s.overlay_visible { Ico::Eye } else { Ico::EyeOff }, 16., c(FAINT)))
-            .child(div().flex_1().child(if s.overlay_visible { "Overlay on" } else { "Overlay off" }))
+            .child(div().flex_1().whitespace_nowrap().child(if s.overlay_visible { "Overlay on" } else { "Overlay off" }))
             .child(div().text_xs().text_color(c(FAINT)).child("Ctrl+Shift+Space"))
             .on_click(move |_, _, cx| st_ov.update(cx, |s, cx| s.toggle_overlay(cx)));
 
@@ -234,14 +234,14 @@ impl MainView {
             .child(brand)
             .child(who)
             .children(profiles)
-            .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
+            .child(div().id("nav-scroll").flex_1().min_w_0().min_h_0().overflow_y_scroll().child(nav))
             .child(col().gap_2().pt_3().border_t_1().border_color(c(BORDER)).child(overlay).child(div().px_2p5().child(status)))
     }
 
     /// Page title, one-line description and the page's actions.
     fn page_header(&self, s: &Store) -> impl IntoElement {
         let store = self.store.clone();
-        let mut actions = row();
+        let mut actions = row().flex_none();
         if s.svc.account.connected() && s.st.use_account {
             let st2 = store.clone();
             actions = actions.child(Button::new("sync").small().outline().icon(Ico::RefreshCw).label(if s.syncing { "Updating…" } else { "Update from game" }).loading(s.syncing).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.sync_now(cx))));
@@ -254,7 +254,7 @@ impl MainView {
             .px_8()
             .pt_6()
             .pb_4()
-            .child(col().gap_1().child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(s.tab.label())).child(muted(tab_blurb(s.tab))))
+            .child(col().flex_1().gap_1().child(div().min_w_0().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(s.tab.label())).child(muted(tab_blurb(s.tab))))
             .child(actions)
     }
 
@@ -314,7 +314,7 @@ impl Render for MainView {
         let page_header = self.page_header(s).into_any_element();
         let toasts = self.toasts(s).into_any_element();
         let body: AnyElement = match tab {
-            Tab::Passives => div().flex_1().min_h_0().px_8().pb_6().child(self.passives(window, cx)).into_any_element(),
+            Tab::Passives => div().flex_1().min_w_0().min_h_0().px_8().pb_6().child(self.passives(window, cx)).into_any_element(),
             _ => {
                 let content = match tab {
                     Tab::Home => self.home(cx),
@@ -328,10 +328,10 @@ impl Render for MainView {
                     Tab::Coach => self.coach_tab(cx),
                     Tab::Passives => unreachable!(),
                 };
-                div().id("content").flex_1().min_h_0().overflow_y_scrollbar().child(div().px_8().pb_8().max_w(px(1180.)).child(content)).into_any_element()
+                div().id("content").flex_1().min_w_0().min_h_0().overflow_y_scrollbar().child(div().px_8().pb_8().max_w(px(1180.)).child(content)).into_any_element()
             }
         };
-        div()
+        div().min_w_0()
             .size_full()
             .relative()
             .flex()

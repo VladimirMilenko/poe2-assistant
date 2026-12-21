@@ -97,34 +97,34 @@ pub fn accent_card(tn: Tone) -> Div {
     card().border_color(ca(tone_hex(tn), 0.35)).bg(ca(tone_hex(tn), 0.06))
 }
 pub fn row() -> Div {
-    div().flex().flex_row().items_center().gap_2()
+    div().flex().flex_row().items_center().gap_2().min_w_0()
 }
 pub fn col() -> Div {
-    div().flex().flex_col().gap_2()
+    div().flex().flex_col().gap_2().min_w_0()
 }
 /// Card / item title.
 pub fn title(t: impl Into<SharedString>) -> Div {
-    div().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(t.into())
+    div().min_w_0().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(t.into())
 }
 /// Section heading inside a page.
 pub fn h2(t: impl Into<SharedString>) -> Div {
-    div().text_lg().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(t.into())
+    div().min_w_0().text_lg().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(t.into())
 }
 /// Small uppercase label above a group ("YOUR GEAR").
 pub fn eyebrow(t: impl Into<SharedString>) -> Div {
     let s: SharedString = t.into();
-    div().text_xs().text_color(c(FAINT)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(s.to_uppercase()))
+    div().min_w_0().text_xs().text_color(c(FAINT)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(s.to_uppercase()))
 }
 pub fn muted(t: impl Into<SharedString>) -> Div {
-    div().text_sm().text_color(c(MUTED)).child(t.into())
+    div().min_w_0().text_sm().text_color(c(MUTED)).child(t.into())
 }
 pub fn text(t: impl Into<SharedString>) -> Div {
-    div().text_sm().text_color(c(TEXT)).child(t.into())
+    div().min_w_0().text_sm().text_color(c(TEXT)).child(t.into())
 }
 /// Small coloured label: tinted fill, no hard outline.
 pub fn pill(t: impl Into<SharedString>, tn: Tone) -> Div {
     let h = tone_hex(tn);
-    div().px_2().py(px(2.)).rounded(px(5.)).text_xs().font_weight(FontWeight::MEDIUM).bg(ca(h, 0.14)).text_color(c(h)).child(t.into())
+    div().flex_none().px_2().py(px(2.)).rounded(px(5.)).text_xs().font_weight(FontWeight::MEDIUM).bg(ca(h, 0.14)).text_color(c(h)).child(t.into())
 }
 pub fn dot(tn: Tone) -> Div {
     div().size(px(8.)).rounded_full().bg(tone(tn)).flex_none()
@@ -183,12 +183,12 @@ pub fn value_bar(frac: f32, width: f32) -> Div {
 /// Big number with a label underneath (stat tiles).
 pub fn metric(label: impl Into<SharedString>, value: impl Into<SharedString>, sub: Option<(String, Tone)>, ic: Ico, accent: Tone) -> Div {
     card()
-        .flex_1()
+        .flex_1().min_w_0()
         .min_w(px(150.))
         .gap_1()
         .child(row().justify_between().child(eyebrow(label)).child(icon(ic, 16., ca(tone_hex(accent), 0.9))))
-        .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value.into()))
-        .children(sub.map(|(t, tn)| div().text_xs().text_color(tone(tn)).child(t)))
+        .child(div().min_w_0().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value.into()))
+        .children(sub.map(|(t, tn)| div().min_w_0().text_xs().text_color(tone(tn)).child(t)))
 }
 
 pub fn run() {
