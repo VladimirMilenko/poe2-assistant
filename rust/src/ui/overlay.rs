@@ -100,21 +100,26 @@ impl OverlayView {
                 || s.check.as_ref().map_or(false, |c| c.from_game && c.at.elapsed() < Duration::from_secs(VERDICT_SECS) && self.dismissed.map_or(true, |d| d < c.at)))
     }
 
-    fn header(&self, which: Card, label: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Card header: drag anywhere on it; ✕ hides the HUD / dismisses the item card.
+    fn header(&self, which: Card, title_el: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
         row()
             .id(if which == Card::Hud { "hud-h" } else { "ver-h" })
             .justify_between()
+            .gap_2()
             .cursor_move()
-            .child(row().gap_1().child(div().text_xs().text_color(c(MUTED)).child("⠿")).child(div().text_xs().text_color(c(GOLD)).font_weight(FontWeight::SEMIBOLD).child(label.to_string())))
+            .child(div().flex_1().min_w_0().child(title_el))
             .child(
                 div()
                     .id(if which == Card::Hud { "hud-x" } else { "ver-x" })
-                    .px_1()
-                    .text_xs()
-                    .text_color(c(MUTED))
+                    .flex_none()
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
-                    .hover(|d| d.text_color(c(TEXT)))
-                    .child("✕")
+                    .hover(|d| d.bg(ca(0xffffff, 0.08)))
+                    .child(icon(Ico::Close, 12., c(FAINT)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if which == Card::Hud {
                             this.store.update(cx, |s, cx| {
@@ -141,6 +146,55 @@ impl OverlayView {
     }
 }
 
+/// Overlay card: opaque dark body with a soft wash of the accent colour at the top, accent-tinted hairline border.
+fn glass(width: f32, accent: u32) -> Div {
+    const BASE: u32 = 0x110f0d;
+    div()
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .rounded(px(12.))
+        .bg(linear_gradient(180., linear_color_stop(c(mix(BASE, accent, 0.16)), 0.), linear_color_stop(c(BASE), 0.32)))
+        .border_1()
+        .border_color(c(mix(BASE, accent, 0.45)))
+        .shadow_lg()
+}
+/// Blend two colours (t = share of `b`), opaque.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |x: u32, sh: u32| ((x >> sh) & 0xff) as f32;
+    let m = |sh: u32| ((ch(a, sh) * (1.0 - t) + ch(b, sh) * t).round() as u32) << sh;
+    m(16) | m(8) | m(0)
+}
+fn section(label: &str) -> Div {
+    div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(FAINT)).child(SharedString::from(label.to_uppercase()))
+}
+/// One stat tile in the HUD's strip.
+fn stat(ic: Ico, value: String, label: &str, tn: Tone) -> Div {
+    let h = tone_hex(tn);
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px_2()
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(c(mix(0x110f0d, h, 0.1)))
+        .child(row().gap_1().child(icon(ic, 12., c(h))).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value)))
+        .child(div().text_xs().text_color(c(MUTED)).child(label.to_string()))
+}
+fn kbd(k: &str) -> Div {
+    div().px(px(5.)).py(px(1.)).rounded(px(4.)).border_1().border_color(c(BORDER_STRONG)).bg(ca(0xffffff, 0.04)).text_xs().text_color(c(MUTED)).child(k.to_string())
+}
+fn keys(ks: &[&str], what: &str) -> Div {
+    row().gap(px(3.)).children(ks.iter().map(|k| kbd(k))).child(div().pl_1().text_xs().text_color(c(FAINT)).child(what.to_string()))
+}
+/// A warning line: tinted icon + text that wraps.
+fn line(ic: Ico, tn: Tone, body: Div) -> Div {
+    row().items_start().gap_2().child(div().mt(px(2.)).flex_none().child(icon(ic, 13., tone(tn)))).child(body.flex_1().min_w_0().text_xs().line_height(px(17.)))
+}
+
 fn rect_tracker(slot: Rc<RefCell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
     canvas(move |b, _, _| *slot.borrow_mut() = Some(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
 }
@@ -156,69 +210,117 @@ impl Render for OverlayView {
         if !s.overlay_visible {
             return root;
         }
-        let card_style = |d: Div| d.flex().flex_col().gap_1().p_2().w(px(330.)).overflow_hidden().bg(ca(0x14110e, 0.93)).border_1().border_color(ca(BORDER, 0.9)).rounded_md().shadow_lg();
-
         // HUD
         if s.st.hud {
             let (x, y) = s.st.hud_pos.unwrap_or((24., 140.));
-            let mut hud = card_style(div()).absolute().left(px(x)).top(px(y)).child(rect_tracker(self.hud_rect.clone())).child(self.header(Card::Hud, "PoE2 Assistant", cx));
+            let s = store.read(cx);
+            let you = s.analysis.as_ref().filter(|a| a.you.is_some()).map(|a| a.you());
+            let title_el = {
+                let logo = div().flex_none().size(px(26.)).rounded(px(7.)).bg(ca(GOLD, 0.16)).flex().items_center().justify_center().child(icon(Ico::Gem, 14., c(GOLD)));
+                let (name, sub) = match you {
+                    Some(y) => (
+                        y.state.who().to_string(),
+                        {
+                            let mut parts = vec![format!("Act {}", if s.st.act.is_empty() { "?" } else { s.st.act.as_str() })];
+                            if let Some(al) = s.area_level {
+                                parts.push(format!("area level {al}"));
+                            }
+                            parts.join(" · ")
+                        },
+                    ),
+                    None => ("PoE2 Assistant".to_string(), "Levelling companion".to_string()),
+                };
+                let mut r = row()
+                    .gap_2()
+                    .child(logo)
+                    .child(col().gap(px(0.)).min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(name)).child(div().text_xs().text_color(c(FAINT)).child(sub)));
+                if let Some(y) = you {
+                    r = r.child(div().flex_none().px(px(7.)).py(px(1.)).rounded(px(5.)).bg(ca(GOLD, 0.16)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("Lv {}", y.state.level)));
+                }
+                r.into_any_element()
+            };
+            let mut hud = glass(340., GOLD).absolute().left(px(x)).top(px(y)).child(rect_tracker(self.hud_rect.clone()));
+            let mut body = div().flex().flex_col().gap_3().px_3().pt_2().pb_3().child(self.header(Card::Hud, title_el, cx));
             let s = store.read(cx);
             match s.analysis.as_ref().filter(|a| a.you.is_some()) {
                 Some(a) => {
-                    let you = a.you();
-                    hud = hud.child(row().justify_between().flex_wrap().child(text(format!("{} {}", you.state.who(), you.state.level))).child(muted(format!("{} DPS · {} life", crate::assess::fmt_num(Some(dps_of(&you.state.stats)), 0), crate::assess::fmt_num(you.state.stats.get("Life"), 0)))));
-                    if let Some((d, at)) = s.death.as_ref().filter(|d| d.1.elapsed() < Duration::from_secs(120)) {
-                        let _ = at;
-                        hud = hud.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .p_1()
-                                .rounded_sm()
-                                .bg(ca(0x5a1a1a, 0.6))
-                                .child(div().text_xs().text_color(tone(Tone::Red)).font_weight(FontWeight::SEMIBOLD).child(format!("☠ You died{}", if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) })))
-                                .children(d.cause.iter().take(2).map(|c_| div().text_xs().text_color(c(TEXT)).child(c_.clone()))),
+                    let st = &a.you().state.stats;
+                    let res = ["FireResist", "ColdResist", "LightningResist"].iter().map(|k| st.get(*k).unwrap_or(0.0)).fold(f64::MAX, f64::min);
+                    let life = st.get("Life").unwrap_or(0.0);
+                    let es = st.get("EnergyShield").unwrap_or(0.0);
+                    body = body.child(
+                        row()
+                            .gap(px(6.))
+                            .child(stat(Ico::Swords, crate::assess::fmt_num(Some(dps_of(st)), 0), "DPS", Tone::Gold))
+                            .child(stat(Ico::Heart, crate::assess::fmt_num(Some(life), 0), if es >= 1.0 { "life (+ES)" } else { "life" }, Tone::Red))
+                            .child(stat(Ico::Shield, crate::assess::fmt_num(Some(crate::combat::ehp_of(st)), 0), "EHP", Tone::Blue))
+                            .child(stat(Ico::Flame, format!("{res:.0}%"), "lowest res", if res >= 75.0 { Tone::Green } else if res >= 40.0 { Tone::Yellow } else { Tone::Orange })),
+                    );
+                    if let Some((d, _)) = s.death.as_ref().filter(|d| d.1.elapsed() < Duration::from_secs(120)) {
+                        body = body.child(
+                            col()
+                                .gap_1()
+                                .p_2()
+                                .rounded(px(8.))
+                                .bg(ca(tone_hex(Tone::Red), 0.12))
+                                .border_1()
+                                .border_color(ca(tone_hex(Tone::Red), 0.3))
+                                .child(row().gap_2().child(icon(Ico::Skull, 14., tone(Tone::Red))).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone(Tone::Red)).child(format!("You died{}", if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) }))))
+                                .children(d.cause.iter().take(2).map(|c_| div().text_xs().line_height(px(17.)).text_color(c(TEXT)).child(c_.clone()))),
                         );
                     }
+                    let mut warn: Vec<Div> = vec![];
                     if let Some(al) = s.area_level {
-                        let gap = al as f64 - you.state.level;
+                        let gap = al as f64 - a.you().state.level;
                         if gap >= 3.0 {
-                            hud = hud.child(row().gap_1().items_start().child(div().mt(px(4.)).flex_none().child(dot(Tone::Orange))).child(div().flex_1().min_w_0().text_xs().text_color(c(TEXT)).child(format!("Area level {al} — {gap:.0} above you, play carefully"))));
+                            warn.push(line(Ico::Skull, Tone::Orange, div().text_color(c(TEXT)).child(format!("Area level {al} is {gap:.0} above you — play carefully"))));
                         }
                     }
-                    let problems: Vec<_> = health_checks(a).into_iter().filter(|h| !h.ok).collect();
-                    if !problems.is_empty() {
-                        hud = hud.child(div().flex().flex_col().gap_0p5().children(problems.into_iter().map(|h| row().gap_1().items_start().child(div().mt(px(4.)).flex_none().child(dot(Tone::Orange))).child(div().flex_1().min_w_0().text_xs().text_color(c(TEXT)).child(format!("{}: {}", h.label, h.text))))));
+                    for h in health_checks(a).into_iter().filter(|h| !h.ok) {
+                        warn.push(line(Ico::CircleAlert, Tone::Orange, div().text_color(c(MUTED)).child(div().text_color(c(TEXT)).font_weight(FontWeight::MEDIUM).child(h.label.to_string())).child(h.text)));
+                    }
+                    if !warn.is_empty() {
+                        body = body.child(col().gap(px(7.)).child(section("Watch out")).children(warn));
                     }
                     let adv = build_advice(a);
-                    hud = hud.child(div().text_xs().text_color(c(MUTED)).child("Next:"));
-                    for ad in adv.iter().take(3) {
-                        let (_, tn) = impact_level(ad.score);
-                        hud = hud.child(row().gap_1().items_start().child(div().mt(px(4.)).flex_none().child(dot(tn))).child(div().flex_1().min_w_0().text_xs().text_color(c(TEXT)).child(ad.title.clone())));
+                    if !adv.is_empty() {
+                        body = body.child(col().gap(px(7.)).child(section("Next up")).children(adv.iter().take(3).enumerate().map(|(i, ad)| {
+                            let (_, tn) = impact_level(ad.score);
+                            let h = tone_hex(tn);
+                            row()
+                                .items_start()
+                                .gap_2()
+                                .child(div().flex_none().size(px(18.)).rounded_full().bg(ca(h, 0.18)).flex().items_center().justify_center().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(h)).child(format!("{}", i + 1)))
+                                .child(div().flex_1().min_w_0().text_xs().line_height(px(17.)).text_color(c(TEXT)).child(ad.title.clone()))
+                        })));
                     }
                     if s.busy {
-                        hud = hud.child(muted("updating…"));
+                        body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 12., c(FAINT))).child(div().text_xs().text_color(c(FAINT)).child("Updating…")));
                     }
                 }
-                None if s.busy => hud = hud.child(muted("Calculating…")),
-                None => hud = hud.child(muted("Open the assistant to set up your character.")),
+                None if s.busy => body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 12., c(FAINT))).child(muted("Calculating…"))),
+                None => body = body.child(muted("Open the assistant to set up your character.")),
             }
-            hud = hud.child(div().text_xs().text_color(ca(MUTED, 0.7)).child("Ctrl+C an item to check it · Ctrl+Shift+Space hides"));
+            body = body.child(row().flex_wrap().gap_3().pt_2().border_t_1().border_color(ca(0xffffff, 0.06)).child(keys(&["Ctrl", "C"], "check item")).child(keys(&["Ctrl", "Shift", "Space"], "hide")));
+            hud = hud.child(body);
             root = root.child(hud);
         }
 
-        // verdict
+        // item card
         if self.verdict_visible(cx) {
             let s = store.read(cx);
-            let (x, y) = s.st.verdict_pos.unwrap_or((f32::from(vp.width) / 2.0 - 175.0, 90.0));
-            let mut v = card_style(div()).w(px(350.)).absolute().left(px(x)).top(px(y)).child(rect_tracker(self.verdict_rect.clone())).child(self.header(Card::Verdict, "Item check", cx));
+            let (x, y) = s.st.verdict_pos.unwrap_or((f32::from(vp.width) / 2.0 - 180.0, 90.0));
+            let accent = s.check.as_ref().and_then(|ch| ch.verdict.as_ref()).filter(|_| !s.checking).map_or(GOLD, |v| tone_hex(v.kind.text("", v.req_level).1));
+            let title_el = row().gap_2().child(icon(Ico::ScanSearch, 14., c(accent))).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child("ITEM CHECK")).into_any_element();
+            let mut v = glass(360., accent).absolute().left(px(x)).top(px(y)).child(rect_tracker(self.verdict_rect.clone()));
+            let mut body = div().flex().flex_col().gap_2().px_3().pt_2().pb_3().child(self.header(Card::Verdict, title_el, cx));
             let s = store.read(cx);
             if s.checking {
-                v = v.child(muted("Checking the item…"));
+                body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 13., c(FAINT))).child(muted("Checking the item…")));
             } else if let Some(ch) = &s.check {
-                v = v.child(verdict_card(ch, s, &store, false).p_0().border_0().bg(ca(0, 0.0)));
+                body = body.child(verdict_card(ch, s, &store, false).p_0().border_0().bg(ca(0, 0.0)));
             }
+            v = v.child(body);
             root = root.child(v);
         }
 

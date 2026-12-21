@@ -359,6 +359,11 @@ impl Store {
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
                         s.load_misc(cx);
+                        #[cfg(debug_assertions)]
+                        if std::env::var("POE2_GAME_CHECK").is_ok() && s.check.is_none() && !s.st.candidate.is_empty() {
+                            let raw = s.st.candidate.clone();
+                            s.check_item(raw, true, cx); // debug builds: preview the overlay item card
+                        }
                     }
                     Ok(Err(e)) => s.error = Some(format!("{e:#}")),
                     Err(_) => s.error = Some("analysis thread failed".into()),
