@@ -14,7 +14,7 @@ use super::*;
 use crate::assess::{build_advice, health_checks, impact_level};
 use crate::combat::dps_of;
 
-const VERDICT_SECS: u64 = 25;
+const VERDICT_SECS: u64 = 12;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Card {
@@ -28,6 +28,8 @@ pub struct OverlayView {
     verdict_rect: Rc<RefCell<Option<Bounds<Pixels>>>>,
     drag: Option<(Card, Point<Pixels>, (f32, f32))>,
     dismissed: Option<std::time::Instant>,
+    /// last time the mouse was over the item card: it stays up while you read it
+    hover_at: Option<std::time::Instant>,
     verdict_was_visible: bool,
     hwnd: isize,
 }
@@ -72,6 +74,9 @@ impl OverlayView {
                     let over = pos.map_or(false, |p| {
                         [v.hud_rect.borrow().as_ref(), v.verdict_rect.borrow().as_ref()].into_iter().flatten().any(|b| b.contains(&point(px(p.0), px(p.1))))
                     });
+                    if pos.map_or(false, |p| v.verdict_rect.borrow().as_ref().map_or(false, |b| b.contains(&point(px(p.0), px(p.1))))) {
+                        v.hover_at = Some(std::time::Instant::now());
+                    }
                     let want = over || v.drag.is_some();
                     if want != interactive {
                         interactive = want;
@@ -94,12 +99,13 @@ impl OverlayView {
             }
         })
         .detach();
-        OverlayView { store, hud_rect: Default::default(), verdict_rect: Default::default(), drag: None, dismissed: None, verdict_was_visible: false, hwnd }
+        OverlayView { store, hud_rect: Default::default(), verdict_rect: Default::default(), drag: None, dismissed: None, hover_at: None, verdict_was_visible: false, hwnd }
     }
 
     fn verdict_visible(&self, cx: &App) -> bool {
         let s = self.store.read(cx);
-        let recent = |at: std::time::Instant| at.elapsed() < Duration::from_secs(VERDICT_SECS) && self.dismissed.map_or(true, |d| d < at);
+        let held = self.hover_at.map_or(false, |h| h.elapsed() < Duration::from_millis(1500));
+        let recent = |at: std::time::Instant| (at.elapsed() < Duration::from_secs(VERDICT_SECS) || held) && self.dismissed.map_or(true, |d| d < at);
         s.overlay_visible
             && (s.checking || s.check.as_ref().map_or(false, |c| c.from_game && recent(c.at)) || s.way.as_ref().map_or(false, |w| w.2 && recent(w.1)))
     }

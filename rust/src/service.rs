@@ -276,7 +276,13 @@ impl Services {
             let Ok(mut cb) = arboard::Clipboard::new() else { return };
             let mut last: Option<String> = None; // ignore what was on the clipboard before watching started
             while flag.load(Ordering::SeqCst) {
-                let text = cb.get_text().unwrap_or_default().replace('\r', "").trim().to_string();
+                // the game holds the clipboard for a moment while copying: a failed read is not "the clipboard changed"
+                // (treating it as empty made the same item look new again and re-check it, keeping the overlay card up)
+                let Ok(raw) = cb.get_text() else {
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                };
+                let text = raw.replace('\r', "").trim().to_string();
                 match &last {
                     None => last = Some(text),
                     Some(l) if *l == text => {}
