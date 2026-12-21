@@ -482,6 +482,8 @@ impl Assistant {
         }
         out.items = layer.map(|l| l.0);
         out.slots = Some(pob.call("evaluateSlots", json!({ "slots": slot_req }))?);
+        // what each unique mod you wear is worth (shown as "you'd lose" when replacing it); optional
+        out.unique_mods = pob.call("uniqueMods", json!({})).ok();
 
         // ── gem levels: what leveling gems would give ──
         if let Some(main) = you_details.groups.iter().find(|g| g.main).or(you_details.groups.first()) {

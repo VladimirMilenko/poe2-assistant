@@ -150,6 +150,47 @@ function Bridge.compare(a)
 	return { item = itemSummary(item), base = pick(baseOut), results = results }
 end
 
+-- What each unique mod on your gear is worth: for every unique you wear, your stats with that one mod removed,
+-- and the skills that mod grants (gone with it). Rares need no breakdown: their mods are what the comparison counts.
+local function skillNames(item)
+	local names = {}
+	for _, g in ipairs(item and item.grantedSkills or {}) do
+		local e = data.skills[g.skillId]
+		names[#names + 1] = e and e.name or g.skillId
+	end
+	return names
+end
+function Bridge.uniqueMods()
+	local itemsTab = build.itemsTab
+	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local res = { base = pick(baseOut), slots = {} }
+	for _, slotName in ipairs(MAIN_SLOTS) do
+		local slot = itemsTab.slots[slotName]
+		local cur = slot and itemsTab.items[slot.selItemId]
+		if cur and cur.rarity == "UNIQUE" then
+			local had = skillNames(cur)
+			local mods = {}
+			for i, l in ipairs(cur.explicitModLines or {}) do
+				local ok, copy = pcall(function()
+					local c = new("Item"):Item(cur:BuildRaw())
+					table.remove(c.explicitModLines, i)
+					c:BuildAndParseRaw()
+					return c
+				end)
+				if ok and copy then
+					local left = {}
+					for _, n in ipairs(skillNames(copy)) do left[n] = true end
+					local lost = {}
+					for _, n in ipairs(had) do if not left[n] then lost[#lost + 1] = n end end
+					mods[#mods + 1] = { text = l.line, without = pick(calcFunc({ repSlotName = slotName, repItem = copy })), skills = lost }
+				end
+			end
+			res.slots[slotName] = { name = cur.title or cur.name, skills = had, mods = mods }
+		end
+	end
+	return res
+end
+
 -- For each slot: stats with the current item, with the slot empty, and with an "ideal" item (optional).
 -- a.slots = { [slotName] = { ideal = rawText|nil } }
 function Bridge.evaluateSlots(a)

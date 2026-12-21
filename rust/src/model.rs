@@ -759,6 +759,35 @@ pub struct StatValue {
     pub slots: Vec<String>,
 }
 
+/// One mod on a unique you wear: your stats without it, and skills that go with it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UniqueMod {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub without: Stats,
+    #[serde(default, deserialize_with = "de_vec")]
+    pub skills: Vec<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UniqueSlot {
+    #[serde(default)]
+    pub name: String,
+    /// skills the item grants
+    #[serde(default, deserialize_with = "de_vec")]
+    pub skills: Vec<String>,
+    #[serde(default, deserialize_with = "de_vec")]
+    pub mods: Vec<UniqueMod>,
+}
+/// What the uniques you wear give you, mod by mod (what you'd lose by replacing them).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UniqueMods {
+    #[serde(default)]
+    pub base: Stats,
+    #[serde(default, deserialize_with = "de_map")]
+    pub slots: BTreeMap<String, UniqueSlot>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Analysis {
     pub key: Option<String>,
@@ -774,6 +803,8 @@ pub struct Analysis {
     pub nearby: Option<Nearby>,
     #[serde(default)]
     pub stat_values: Vec<StatValue>,
+    #[serde(default)]
+    pub unique_mods: Option<UniqueMods>,
 }
 impl Analysis {
     pub fn you(&self) -> &You {

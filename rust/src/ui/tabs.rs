@@ -45,6 +45,34 @@ fn impact_pills(d: &Delta) -> Div {
     }
     r
 }
+/// A unique's mods, each with what it gives you now (Path of Building, one mod removed at a time) or what it does.
+fn loss_block(l: &crate::uniqueloss::Loss, heading: String) -> Div {
+    let mut rows = col().gap_1p5();
+    for s in &l.skills {
+        rows = rows.child(
+            row()
+                .items_start()
+                .gap_2()
+                .child(icon(Ico::Sparkles, 13., tone(Tone::Orange)))
+                .child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).child(format!("{s} — a skill from this item; you lose it with the item"))),
+        );
+    }
+    for m in l.mods.iter().filter(|m| m.skills.is_empty()) {
+        let right = if m.measured {
+            impact_pills(&m.delta).flex_none().into_any_element()
+        } else {
+            div().text_xs().text_color(c(FAINT)).child("not in the numbers").flex_none().into_any_element()
+        };
+        rows = rows.child(
+            col()
+                .gap_0p5()
+                .child(row().items_start().justify_between().gap_3().child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(m.text.clone())).child(right))
+                .when(!m.measured, |c_| c_.child(div().min_w_0().text_xs().text_color(c(FAINT)).child(m.explain.clone()))),
+        );
+    }
+    col().gap_2().px_3().py_2().rounded(px(R_CTRL)).bg(c(PANEL2)).child(eyebrow(heading)).child(rows)
+}
+
 fn empty_state(msg: &str, store: &Entity<Store>) -> AnyElement {
     card()
         .items_start()
@@ -387,6 +415,9 @@ impl MainView {
         let s = self.store.read(cx);
         let store = self.store.clone();
         let trade_busy = s.trade_busy.clone();
+        let slot_finds = s.slot_finds.clone();
+        let slot_busy = s.slot_busy.clone();
+        let shop_budget = s.st.shop_budget.max(1.0);
         let ssf = s.ssf_mode();
         let slot_art: std::collections::HashMap<&str, Option<std::path::PathBuf>> = SLOTS
             .iter()
@@ -464,7 +495,8 @@ impl MainView {
                         div().min_w_0().text_sm().text_color(if l.kind == "explicit" { c(MUTED) } else { c(FAINT) }).child(if l.kind == "explicit" { l.text.clone() } else { format!("{} ({})", l.text, l.kind) })
                     }))),
                     None => c_,
-                });
+                })
+                .children(crate::uniqueloss::for_slot(&a, slot).map(|l| loss_block(&l, "What its unique mods give you".into())));
             let look_for = eng.and_then(|e| e.ideal.as_ref()).map(|ideal| {
                 col()
                     .flex_1().min_w_0()
@@ -499,16 +531,30 @@ impl MainView {
                 let mut actions = row().gap_2();
                 if e.ideal.is_some() && !ssf {
                     let sl = slot.to_string();
-                    actions = actions.child(
-                        Button::new(SharedString::from(format!("trade-{slot}")))
-                            .small()
-                            .outline()
-                            .icon(Ico::ShoppingCart)
-                            .label("Find on trade")
-                            .tooltip("Opens the official trade site: this item type, your level, the mods above")
-                            .loading(trade_busy.as_deref() == Some(slot))
-                            .on_click(on(&store, move |s, cx| s.open_trade(sl.clone(), cx))),
-                    );
+                    let sl2 = slot.to_string();
+                    let busy_here = slot_busy.as_deref() == Some(slot);
+                    actions = actions
+                        .child(
+                            Button::new(SharedString::from(format!("find-{slot}")))
+                                .small()
+                                .outline()
+                                .icon(Ico::ShoppingCart)
+                                .label(if busy_here { "Searching…".to_string() } else { format!("Find upgrades ≤ {} ex", trim_num(shop_budget)) })
+                                .tooltip("Searches the trade site for this slot and tries each listing on your character with Path of Building — no browser needed. Budget: the Shopping list's.")
+                                .loading(busy_here)
+                                .disabled(slot_busy.is_some())
+                                .on_click(on(&store, move |s, cx| s.find_slot_upgrades(sl2.clone(), cx))),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("trade-{slot}")))
+                                .small()
+                                .ghost()
+                                .icon(Ico::ExternalLink)
+                                .label("Open trade site")
+                                .tooltip("Opens the official trade site: this item type, your level, the mods above")
+                                .loading(trade_busy.as_deref() == Some(slot))
+                                .on_click(on(&store, move |s, cx| s.open_trade(sl.clone(), cx))),
+                        );
                 }
                 if !e.regex.is_empty() {
                     let rx = e.regex.clone();
@@ -522,6 +568,20 @@ impl MainView {
                     );
                 }
                 cardx = cardx.child(actions);
+                if slot_busy.as_deref() == Some(slot) {
+                    cardx = cardx.child(row().gap_2().child(Spinner::new().small()).child(muted("Searching the trade site and trying each listing on your character…")));
+                }
+                match slot_finds.get(slot) {
+                    Some(Err(e)) => cardx = cardx.child(div().min_w_0().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
+                    Some(Ok(f)) => {
+                        // buying replaces a unique: the gains above leave out its skills and unmeasured effects
+                        if let Some(line) = crate::uniqueloss::for_slot(&a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l)) {
+                            cardx = cardx.child(row().items_start().gap_2().child(icon(Ico::CircleAlert, 14., tone(Tone::Orange))).child(div().flex_1().min_w_0().text_sm().text_color(tone(Tone::Orange)).child(line)));
+                        }
+                        cardx = cardx.child(slot_find_list(f, slot))
+                    }
+                    None => {}
+                }
             }
             if let Some(p) = plan_item {
                 let d = delta(&p.stats, &p.base);
@@ -1426,7 +1486,17 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
                 ),
         )
         .child(impact_pills(&v.delta))
-        .children(v.reasons.iter().map(|r| muted(r.clone()).min_w_0()))
+        .children(v.reasons.iter().map(|r| muted(r.clone()).min_w_0()));
+    // replacing a unique: what goes with it (skills, effects the numbers above don't include)
+    let loss = s.analysis.as_ref().and_then(|a| crate::uniqueloss::for_slot(a, &v.slot));
+    if let Some(l) = &loss {
+        if full {
+            d = d.child(loss_block(l, format!("You'd lose {}'s mods", l.name)));
+        } else if let Some(line) = crate::uniqueloss::summary(l) {
+            d = d.child(row().items_start().gap_2().child(icon(Ico::CircleAlert, 14., tone(Tone::Orange))).child(div().flex_1().min_w_0().text_sm().text_color(tone(Tone::Orange)).child(line)));
+        }
+    }
+    d = d
         .when(ch.craft.iter().any(|l| !full || !is_vendor_line(l)), |d| {
             d.child(col().gap_1().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Crafting")).children(ch.craft.iter().filter(|l| !full || !is_vendor_line(l)).map(|r| row().items_start().gap_2().child(icon(Ico::Hammer, 13., c(FAINT))).child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(r.clone())))))
         });
@@ -1499,4 +1569,48 @@ impl Render for TipView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().max_w(px(320.)).p_2().rounded_md().bg(c(PANEL2)).border_1().border_color(c(BORDER)).text_xs().text_color(c(TEXT)).child(self.0.clone())
     }
+}
+
+/// Upgrades found on trade for one slot: biggest gain first, with price and a whisper button.
+fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
+    let url = f.url.clone();
+    let head = row()
+        .flex_wrap()
+        .justify_between()
+        .child(div().min_w_0().text_xs().text_color(c(FAINT)).child(if f.buys.is_empty() {
+            format!("No upgrades among the {} cheapest of {} listed under {} Exalted.", f.tried, f.total, trim_num(f.budget))
+        } else {
+            format!("{} upgrade{} among the {} cheapest of {} listed under {} Exalted — biggest gain first.", f.buys.len(), if f.buys.len() == 1 { "" } else { "s" }, f.tried, f.total, trim_num(f.budget))
+        }))
+        .child(
+            Button::new(SharedString::from(format!("fu-open-{slot}")))
+                .xsmall()
+                .ghost()
+                .icon(Ico::ExternalLink)
+                .label("See on site")
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+        );
+    let mut rows = col().gap_0();
+    for (i, b) in f.buys.iter().take(6).enumerate() {
+        let whisper = b.whisper.clone();
+        rows = rows.child(
+            row()
+                .gap_3()
+                .py_2()
+                .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
+                .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
+                .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
+                .child(
+                    Button::new(SharedString::from(format!("fu-wh-{slot}-{i}")))
+                        .xsmall()
+                        .outline()
+                        .icon(Ico::ClipboardCopy)
+                        .label("Whisper")
+                        .tooltip(format!("Copy the message to {} — paste it in the game chat", if b.seller.is_empty() { "the seller" } else { b.seller.as_str() }))
+                        .disabled(whisper.is_empty())
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
+                ),
+        );
+    }
+    col().gap_2().px_3().py_2().rounded(px(R_CTRL)).bg(c(PANEL2)).child(head).child(rows).into_any_element()
 }

@@ -112,6 +112,11 @@ pub struct Store {
     pub bulk_busy: bool,
     pub shop: Option<Result<crate::shop::ShopPlan, String>>,
     pub shop_busy: bool,
+    /// per-slot "Find upgrades": results by slot, and the slot being searched
+    pub slot_finds: std::collections::HashMap<String, Result<crate::shop::SlotFind, String>>,
+    pub slot_busy: Option<String>,
+    /// when the shopping list last ran by itself (opening the Gear tab)
+    pub shop_auto_at: Option<Instant>,
     /// an in-game upgrade was found: the overlay item card pulses for a moment
     pub flash_at: Option<Instant>,
     pub uniques: Option<Result<Vec<crate::shop::UniquePick>, String>>,
@@ -213,6 +218,9 @@ impl Store {
             bulk_busy: false,
             shop: None,
             shop_busy: false,
+            slot_finds: Default::default(),
+            slot_busy: None,
+            shop_auto_at: None,
             flash_at: None,
             uniques: None,
             uniques_busy: false,
@@ -266,7 +274,39 @@ impl Store {
         if t == Tab::Passives {
             self.load_tree(cx);
         }
+        // the shopping list runs by itself when you open the Gear tab (at most every 30 minutes: the trade site rations searches)
+        if t == Tab::Gear && !self.ssf_mode() && self.analysis.is_some() && !self.shop_busy && self.shop_auto_at.map_or(true, |at| at.elapsed() > Duration::from_secs(30 * 60)) {
+            self.shop_auto_at = Some(Instant::now());
+            self.find_buys(cx);
+        }
         cx.notify();
+    }
+
+    /// Search the trade site for one slot and try the listings on your character — results show in the slot.
+    pub fn find_slot_upgrades(&mut self, slot: String, cx: &mut Context<Self>) {
+        if self.slot_busy.is_some() || self.analysis.is_none() {
+            return;
+        }
+        self.slot_busy = Some(slot.clone());
+        cx.notify();
+        let svc = self.svc.clone();
+        let req = self.request();
+        let budget = self.st.shop_budget.max(1.0);
+        let league = self.league();
+        let sl = slot.clone();
+        let rx = bg(move || {
+            let league = league.unwrap_or_else(crate::trade::current_league);
+            crate::shop::slot_upgrades(&svc.assistant, &req, &sl, budget, &league).map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                s.slot_busy = None;
+                s.slot_finds.insert(slot, r);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
@@ -1202,6 +1242,7 @@ impl Store {
         crate::combat::set_hardcore(self.hc_mode());
         *self.svc.assistant.last.lock().unwrap() = None;
         self.shop = None;
+        self.slot_finds.clear();
         self.uniques = None;
         self.analyze(cx);
     }

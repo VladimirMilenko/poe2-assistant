@@ -26,6 +26,7 @@ mod engine;
 mod extras;
 mod shop;
 mod waystone;
+mod uniqueloss;
 mod selfupdate;
 mod winsys;
 mod model;

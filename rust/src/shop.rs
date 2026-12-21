@@ -90,49 +90,10 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
         if dbg {
             eprintln!("[shop] {}: {} listed, {} fetched", s.slot, _total, listings.len());
         }
+        let key = a.key.clone().unwrap_or_default();
         let mut best: Option<Buy> = None;
         for l in &listings {
-            let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else {
-                if dbg {
-                    eprintln!("[shop]   skipped: no text or not priced in exalted ({})", l["listing"]["price"]);
-                }
-                continue;
-            };
-            let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
-            let c = match assistant.compare(&key, &raw) {
-                Ok(c) if c.error.is_none() => c,
-                Ok(c) => {
-                    if dbg {
-                        eprintln!("[shop]   PoB couldn't read it: {:?}\n{raw}", c.error);
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    if dbg {
-                        eprintln!("[shop]   compare failed: {e:#}");
-                    }
-                    continue;
-                }
-            };
-            let Some(v) = drop_verdict(&c, &a) else { continue };
-            if dbg {
-                eprintln!("[shop]   {} ex  {:?} {:.3}  {}", price, v.kind, v.delta.value, c.item.display_name());
-            }
-            if !v.kind.is_upgrade() || v.delta.value <= 0.0 {
-                continue;
-            }
-            let b = Buy {
-                slot: s.slot.clone(),
-                name: c.item.display_name(),
-                raw,
-                price,
-                value: v.delta.value,
-                impact: impact_text(&v.delta),
-                kind: v.kind,
-                whisper: l["listing"]["whisper"].as_str().unwrap_or("").to_string(),
-                seller: l["listing"]["account"]["lastCharacterName"].as_str().or(l["listing"]["account"]["name"].as_str()).unwrap_or("").to_string(),
-                url: crate::trade::listing_url(league, &id),
-            };
+            let Some(b) = try_listing(assistant, &key, &a, &s.slot, l, &crate::trade::listing_url(league, &id), dbg) else { continue };
             if best.as_ref().map_or(true, |x| b.per_ex() > x.per_ex()) {
                 best = Some(b);
             }
@@ -145,6 +106,92 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     plan.best.sort_by(|x, y| y.per_ex().partial_cmp(&x.per_ex()).unwrap_or(std::cmp::Ordering::Equal));
     plan.pick = pick(&plan.best, budget);
     Ok(plan)
+}
+
+/// Try one trade listing on your character; an upgrade becomes a Buy.
+fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, dbg: bool) -> Option<Buy> {
+    let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else {
+        if dbg {
+            eprintln!("[shop]   skipped: no text or not priced in exalted ({})", l["listing"]["price"]);
+        }
+        return None;
+    };
+    let c = match assistant.compare(key, &raw) {
+        Ok(c) if c.error.is_none() => c,
+        Ok(c) => {
+            if dbg {
+                eprintln!("[shop]   PoB couldn't read it: {:?}", c.error);
+            }
+            return None;
+        }
+        Err(e) => {
+            if dbg {
+                eprintln!("[shop]   compare failed: {e:#}");
+            }
+            return None;
+        }
+    };
+    let v = drop_verdict(&c, a)?;
+    if dbg {
+        eprintln!("[shop]   {} ex  {:?} {:.3}  {}", price, v.kind, v.delta.value, c.item.display_name());
+    }
+    if !v.kind.is_upgrade() || v.delta.value <= 0.0 {
+        return None;
+    }
+    Some(Buy {
+        slot: slot.to_string(),
+        name: c.item.display_name(),
+        raw,
+        price,
+        value: v.delta.value,
+        impact: impact_text(&v.delta),
+        kind: v.kind,
+        whisper: l["listing"]["whisper"].as_str().unwrap_or("").to_string(),
+        seller: l["listing"]["account"]["lastCharacterName"].as_str().or(l["listing"]["account"]["name"].as_str()).unwrap_or("").to_string(),
+        url: url.to_string(),
+    })
+}
+
+/// Upgrades on trade for one slot, tried on your character.
+#[derive(Clone, Debug, Default)]
+pub struct SlotFind {
+    pub slot: String,
+    pub budget: f64,
+    /// listings on the site / tried with Path of Building
+    pub total: u64,
+    pub tried: usize,
+    /// upgrades, biggest gain first
+    pub buys: Vec<Buy>,
+    /// the same search on the trade site
+    pub url: String,
+}
+
+/// Listings tried for a single slot (two fetch requests).
+const PER_SLOT_DEEP: usize = 20;
+
+pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f64, league: &str) -> Result<SlotFind> {
+    let ids = crate::trade::stat_ids()?;
+    let a = assistant.analyze(req)?;
+    let level = a.level();
+    let s = a.items.as_ref().and_then(|l| l.slots.get(slot).cloned()).ok_or_else(|| anyhow::anyhow!("no such slot"))?;
+    let mut q = crate::trade::slot_query(&s, level, &ids).ok_or_else(|| anyhow::anyhow!("nothing to search for in this slot"))?;
+    q["query"]["filters"]["trade_filters"] = serde_json::json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
+    let (id, total, hashes) = crate::trade::search(league, &q)?;
+    let url = crate::trade::listing_url(league, &id);
+    let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
+    let key = a.key.clone().unwrap_or_default();
+    let mut out = SlotFind { slot: slot.to_string(), budget, total, url: url.clone(), ..Default::default() };
+    for chunk in hashes[..hashes.len().min(PER_SLOT_DEEP)].chunks(10) {
+        let listings = crate::trade::fetch(&id, chunk)?;
+        out.tried += listings.len();
+        for l in &listings {
+            if let Some(b) = try_listing(assistant, &key, &a, slot, l, &url, dbg) {
+                out.buys.push(b);
+            }
+        }
+    }
+    out.buys.sort_by(|x, y| y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(out)
 }
 
 /// A unique worth getting: an upgrade on your character right now, with what it sells for.
