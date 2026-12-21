@@ -1,5 +1,6 @@
 //! Updating the app itself. The update source is set in Setup (config.local.json "appUpdateSource"):
-//!   - "owner/repo" — GitHub releases; the latest release's .zip asset (as made by scripts\package-native.ps1)
+//!   - "owner/repo" — GitHub releases; the latest release's .zip asset (as made by scripts\package-native.ps1).
+//!     Private repos work with a login: config "githubToken", or the GitHub CLI's (`gh auth login`).
 //!   - a folder — a newer packaged build (its version.txt is compared), e.g. your own dist-native\PoE2 Assistant
 //! Applying it copies the new files over this install after the app exits, then starts it again. Your settings
 //! (config.local.json, .cache, the downloaded Path of Building) are kept.
@@ -22,8 +23,43 @@ pub enum Source {
     Folder(PathBuf),
 }
 
+/// GitHub login for private release repos: config "githubToken", else the GitHub CLI's (`gh auth token`).
+fn github_token() -> Option<String> {
+    if let Some(t) = crate::config::read().get("githubToken").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
+        return Some(t.trim().to_string());
+    }
+    let mut cands = vec![PathBuf::from("gh")];
+    for base in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Ok(b) = std::env::var(base) {
+            cands.push(Path::new(&b).join("GitHub CLI").join("gh.exe"));
+            cands.push(Path::new(&b).join("Programs").join("GitHub CLI").join("gh.exe"));
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    cands.into_iter().find_map(|gh| {
+        let o = std::process::Command::new(gh).args(["auth", "token"]).creation_flags(0x08000000).output().ok()?;
+        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        (o.status.success() && !t.is_empty()).then_some(t)
+    })
+}
+fn gh_get(url: &str, accept: &str) -> ureq::Request {
+    let mut r = ureq::AgentBuilder::new().redirects(0).build().get(url).set("User-Agent", "poe2-assistant/3.0").set("Accept", accept).timeout(std::time::Duration::from_secs(60));
+    if let Some(t) = github_token() {
+        r = r.set("Authorization", &format!("Bearer {t}"));
+    }
+    r
+}
+
+/// Release builds made by GitHub Actions know their own repo (POE2_UPDATE_REPO at build time).
+pub const BUILT_FROM: Option<&str> = option_env!("POE2_UPDATE_REPO");
+
 pub fn source() -> Option<String> {
-    crate::config::read().get("appUpdateSource").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    crate::config::read()
+        .get("appUpdateSource")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| BUILT_FROM.filter(|s| !s.is_empty()).map(String::from))
 }
 pub fn set_source(s: &str) {
     let mut c = crate::config::read();
@@ -61,18 +97,32 @@ pub fn check() -> Result<Option<Release>> {
     if !src.contains('/') || src.contains(' ') {
         bail!("Update source should be a GitHub \"owner/repo\" or a folder.");
     }
-    let r: Value = ureq::get(&format!("https://api.github.com/repos/{src}/releases/latest"))
-        .set("User-Agent", "poe2-assistant/3.0")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(15))
-        .call()
-        .map_err(|e| anyhow::anyhow!("GitHub: {e}"))?
-        .into_json()?;
+    let r: Value = match gh_get(&format!("https://api.github.com/repos/{src}/releases/latest"), "application/vnd.github+json").call() {
+        Ok(r) => r.into_json()?,
+        Err(ureq::Error::Status(404, _)) => return Ok(None), // no release yet (or a private repo we can't see)
+        Err(e) => bail!("GitHub: {e}"),
+    };
     let tag = r["tag_name"].as_str().unwrap_or("").to_string();
-    let Some(zip) = r["assets"].as_array().into_iter().flatten().find(|a| a["name"].as_str().map_or(false, |n| n.ends_with(".zip"))).and_then(|a| a["browser_download_url"].as_str()) else {
+    // the asset's API url works for private repos too (with a token); it redirects to the file
+    let Some(zip) = r["assets"].as_array().into_iter().flatten().find(|a| a["name"].as_str().map_or(false, |n| n.ends_with(".zip"))).and_then(|a| a["url"].as_str()) else {
         return Ok(None);
     };
     Ok(newer(&tag, VERSION).then(|| Release { version: tag.trim_start_matches('v').into(), notes: r["body"].as_str().unwrap_or("").chars().take(600).collect(), from: Source::Zip(zip.into()) }))
+}
+
+/// Download a release asset: ask the API (with the login), then follow its redirect without the login.
+fn download(url: &str, to: &Path) -> Result<()> {
+    let mut resp = gh_get(url, "application/octet-stream").call().map_err(|e| anyhow::anyhow!("download: {e}"))?;
+    for _ in 0..5 {
+        if !(300..400).contains(&resp.status()) {
+            break;
+        }
+        let loc = resp.header("location").context("download: redirect without a location")?.to_string();
+        resp = ureq::get(&loc).set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(300)).call().map_err(|e| anyhow::anyhow!("download: {e}"))?;
+    }
+    let mut f = std::fs::File::create(to)?;
+    std::io::copy(&mut resp.into_reader(), &mut f)?;
+    Ok(())
 }
 
 /// The folder holding the exe in an unpacked package (the zip has one top folder).
@@ -95,10 +145,7 @@ pub fn apply(rel: &Release) -> Result<()> {
         Source::Folder(f) => f.clone(),
         Source::Zip(url) => {
             let zip = stage.join("app.zip");
-            let r = ureq::get(url).set("User-Agent", "poe2-assistant/3.0").call().map_err(|e| anyhow::anyhow!("download: {e}"))?;
-            let mut f = std::fs::File::create(&zip)?;
-            std::io::copy(&mut r.into_reader(), &mut f)?;
-            drop(f);
+            download(url, &zip)?;
             let out = stage.join("unpacked");
             let ok = std::process::Command::new("powershell")
                 .args(["-NoProfile", "-Command", "Expand-Archive", "-LiteralPath"])

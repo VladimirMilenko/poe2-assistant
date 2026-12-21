@@ -1,0 +1,43 @@
+# Tests on every push; a tag like v0.4.0 builds, packages and publishes a release.
+# The packaged app updates itself from this repo's latest release (Setup → App).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Unit tests
+        working-directory: rust
+        run: cargo test --release
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $v = (Select-String -Path rust\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} but Cargo.toml says $v" }
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          POE2_UPDATE_REPO: ${{ github.repository }}
+        run: powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist-native\PoE2-Assistant.zip --title "PoE2 Assistant ${{ github.ref_name }}" --generate-notes
