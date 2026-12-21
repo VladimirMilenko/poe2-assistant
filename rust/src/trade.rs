@@ -4,6 +4,7 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::engine::templ;
 use crate::model::EngineSlot;
@@ -136,6 +137,97 @@ pub fn slot_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) 
         query["query"]["stats"] = json!([{ "type": "and", "filters": [] }]);
     }
     Some(query)
+}
+
+/// The slot's search ordered by what helps you most: the usual "rolls at least half of the slot's mods" search, sorted
+/// by the stat worth the most to this character (weights from the engine) instead of by price, within `budget`
+/// Exalted Orbs. (Weighted sums would rank better, but the site only allows them to logged-in website sessions.)
+pub fn ranked_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>, budget: f64) -> Option<Value> {
+    let ideal = slot.ideal.as_ref()?;
+    let mut best: Option<(f64, String)> = None;
+    for a in &ideal.affixes {
+        for (i, line) in a.text.split(" / ").enumerate() {
+            let w = a.weights.get(i).copied().unwrap_or(0.0);
+            let t = templ(line);
+            // a real (explicit) stat: pseudo totals aren't sortable everywhere
+            let Some(id) = ids.get(&norm(&t.key)).cloned() else { continue };
+            // weight per point × a typical roll = what the line is worth
+            let worth = w * t.hi.abs().max(t.lo.abs()).max(t.value.abs()).max(1.0);
+            if worth > 0.0 && best.as_ref().map_or(true, |b| worth > b.0) {
+                best = Some((worth, id));
+            }
+        }
+    }
+    let (_, top) = best?;
+    let mut q = slot_query(slot, level, ids)?;
+    q["query"]["filters"]["trade_filters"] = json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
+    q["sort"] = json!({ format!("stat.{top}"): "desc" });
+    Some(q)
+}
+
+/// Search + fetch the first `n` listings, remembered for 15 minutes per query: asking again (another tab, another
+/// click, a re-check after you change gear) costs no trade requests. Listings are re-tried on your character each time.
+pub fn search_fetch(league: &str, q: &Value, n: usize) -> Result<(String, u64, Vec<Value>)> {
+    use std::sync::{Mutex, OnceLock};
+    type Entry = (Instant, String, u64, Vec<Value>);
+    static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = format!("{league}|{n}|{q}");
+    if let Some((at, id, total, ls)) = cache.lock().unwrap().get(&key) {
+        if at.elapsed() < Duration::from_secs(15 * 60) {
+            return Ok((id.clone(), *total, ls.clone()));
+        }
+    }
+    let (id, total, hashes) = search(league, q)?;
+    let mut listings = vec![];
+    for chunk in hashes[..hashes.len().min(n)].chunks(10) {
+        listings.extend(fetch(&id, chunk)?);
+    }
+    let mut c = cache.lock().unwrap();
+    c.retain(|_, e| e.0.elapsed() < Duration::from_secs(15 * 60));
+    c.insert(key, (Instant::now(), id.clone(), total, listings.clone()));
+    Ok((id, total, listings))
+}
+
+/// Unique prices from poe.ninja (one request per category, kept for an hour): name → (Exalted Orbs, listings).
+/// The most-listed uncorrupted line per name. Empty when poe.ninja doesn't have the league.
+pub fn ninja_unique_prices(league: &str) -> HashMap<String, (f64, u64)> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, HashMap<String, (f64, u64)>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, m)) = cache.lock().unwrap().get(league) {
+        if at.elapsed() < Duration::from_secs(3600) {
+            return m.clone();
+        }
+    }
+    let mut out: HashMap<String, (f64, u64)> = HashMap::new();
+    let mut any = false;
+    for ty in ["UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks", "UniqueCharms", "UniqueJewels"] {
+        let url = format!("https://poe.ninja/poe2/api/economy/stash/current/item/overview?league={}&type={ty}", urlencoding::encode(league));
+        let Ok(r) = ureq::get(&url).set("User-Agent", "poe2-assistant/3.0").timeout(Duration::from_secs(15)).call() else { continue };
+        let Ok(v) = r.into_json::<Value>() else { continue };
+        any = true;
+        // prices are in the primary currency (Divine Orbs); rates convert
+        let rate = v["core"]["rates"]["exalted"].as_f64().unwrap_or(0.0);
+        if rate <= 0.0 {
+            continue;
+        }
+        for l in v["lines"].as_array().into_iter().flatten() {
+            if l["corrupted"].as_bool() == Some(true) {
+                continue;
+            }
+            let (Some(name), Some(val)) = (l["name"].as_str(), l["primaryValue"].as_f64()) else { continue };
+            let n = l["listingCount"].as_u64().unwrap_or(0);
+            let e = out.entry(name.to_string()).or_insert((val * rate, n));
+            if n > e.1 {
+                *e = (val * rate, n);
+            }
+        }
+    }
+    if any {
+        cache.lock().unwrap().insert(league.to_string(), (Instant::now(), out.clone()));
+    }
+    out
 }
 
 /// POST a search; returns (query id, total, result hashes). Rate limits and errors come back as readable messages.
@@ -486,6 +578,11 @@ pub fn current_league() -> String {
         .and_then(|r| r.into_json::<Value>().ok())
         .and_then(|v| {
             v["result"].as_array()?.iter().filter_map(|l| l["id"].as_str()).find(|id| !matches!(*id, "Standard" | "Hardcore") && !id.starts_with("HC ") && !id.contains("SSF")).map(String::from)
+        })
+        // the trade site refuses while rate-limited: poe.ninja lists the current league first
+        .or_else(|| {
+            let v: Value = ureq::get("https://poe.ninja/poe2/api/economy/leagues").set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(10)).call().ok()?.into_json().ok()?;
+            v.as_array()?.iter().filter_map(|l| l["id"].as_str()).find(|id| !matches!(*id, "Standard" | "Hardcore") && !id.starts_with("HC ") && !id.contains("SSF")).map(String::from)
         })
         .unwrap_or_else(|| "Standard".into())
 }

@@ -250,8 +250,30 @@ mod selftest {
                         fails += 1;
                     }
                 }
-                let t = std::time::Instant::now();
                 let only = std::env::var("POE2_NET_ONLY").unwrap_or_default();
+                if let Some(slot) = only.strip_prefix("slot:") {
+                    // one ranked search for a slot, then the same again (served from the cache)
+                    for round in 0..2 {
+                        let t = std::time::Instant::now();
+                        match crate::shop::slot_upgrades(&s.assistant, &req, slot, 10.0, &league) {
+                            Ok(f) => {
+                                println!("slot {slot} round {round} ({} ms): {} listed, {} tried, {} upgrades", t.elapsed().as_millis(), f.total, f.tried, f.buys.len());
+                                for b in f.buys.iter().take(6) {
+                                    println!("  {:>5} ex  {} — {}", b.price, b.name, b.impact);
+                                }
+                            }
+                            Err(e) => {
+                                println!("FAIL slot: {e:#}");
+                                fails += 1;
+                            }
+                        }
+                    }
+                    let t = std::time::Instant::now();
+                    let n = crate::trade::ninja_unique_prices(&league);
+                    println!("poe.ninja ({} ms): {} uniques priced; Gloomform {:?}, Blackbraid {:?}", t.elapsed().as_millis(), n.len(), n.get("Gloomform"), n.get("Blackbraid"));
+                    return fails as i32;
+                }
+                let t = std::time::Instant::now();
                 match if only == "shop" { Ok(vec![]) } else { crate::shop::uniques(&s.assistant, &req, &league, true) } {
                     Ok(u) => {
                         println!("uniques ({} ms): {}", t.elapsed().as_millis(), u.len());

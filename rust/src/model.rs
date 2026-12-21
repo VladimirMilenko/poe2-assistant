@@ -633,6 +633,10 @@ pub struct Affix {
     pub affix: String,
     pub tier_level: f64,
     pub text: String,
+    /// value of one point of each line for this character (same order as the " / "-separated lines); the trade
+    /// search ranks listings by the weighted sum
+    #[serde(default)]
+    pub weights: Vec<f64>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IdealItem {

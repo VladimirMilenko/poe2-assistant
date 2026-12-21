@@ -716,7 +716,7 @@ impl MainView {
             row()
                 .justify_between()
                 .gap_3()
-                .child(row().gap_3().child(icon(Ico::Crown, 18., tone(Tone::Orange))).child(col().gap_0p5().child(h2("Uniques worth getting")).child(muted(if ssf { "Every unique you can wear now, tried on your character — the ones to look out for." } else { "Every unique you can wear now, tried on your character — the upgrades, with what they cost." }))))
+                .child(row().gap_3().child(icon(Ico::Crown, 18., tone(Tone::Orange))).child(col().gap_0p5().child(h2("Uniques worth getting")).child(muted(if ssf { "Every unique you can wear now, tried on your character — the ones to look out for." } else { "Every unique you can wear now, tried on your character — the upgrades, with their typical price (poe.ninja)." }))))
                 .child(Button::new("uniq-go").cursor_pointer().small().outline().icon(Ico::Crown).label(if s.uniques_busy { "Trying uniques…" } else { "Find uniques" }).disabled(s.uniques_busy).when(s.uniques_busy, |b| b.cursor_not_allowed()).on_click(on(&store, |s, cx| s.find_uniques(cx)))),
         );
         if s.uniques_busy {
@@ -738,7 +738,7 @@ impl MainView {
                             .child(col().gap_0p5().flex_1().min_w_0().child(row().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Orange)).child(u.name.clone())).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(if u.req > 0.0 { format!("{} · level {}", u.base, u.req) } else { format!("{} · any level", u.base) }))).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(u.impact.clone())))
                             .when(!ssf, |r| {
                                 r.child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(match &u.price {
-                                    Some((a, cur)) => format!("{} {}", trim_num(*a), crate::trade::currency_name(cur)),
+                                    Some((a, cur)) => format!("≈ {} {}", trim_num(*a), crate::trade::currency_name(cur)),
                                     None if u.url.is_some() => "not listed".into(),
                                     None => String::new(),
                                 }))
@@ -1578,9 +1578,9 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
         .flex_wrap()
         .justify_between()
         .child(div().min_w_0().text_xs().text_color(c(FAINT)).child(if f.buys.is_empty() {
-            format!("No upgrades among the {} cheapest of {} listed under {} Exalted.", f.tried, f.total, trim_num(f.budget))
+            format!("No upgrades among the {} best-rolled of {} listed under {} Exalted.", f.tried, f.total, trim_num(f.budget))
         } else {
-            format!("{} upgrade{} among the {} cheapest of {} listed under {} Exalted — biggest gain first.", f.buys.len(), if f.buys.len() == 1 { "" } else { "s" }, f.tried, f.total, trim_num(f.budget))
+            format!("{} upgrade{} among the {} best-rolled of {} listed under {} Exalted — biggest gain first.", f.buys.len(), if f.buys.len() == 1 { "" } else { "s" }, f.tried, f.total, trim_num(f.budget))
         }))
         .child(
             Button::new(SharedString::from(format!("fu-open-{slot}"))).cursor_pointer()

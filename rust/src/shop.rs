@@ -1,5 +1,6 @@
 //! Shopping list: what to buy with the currency you have. For each gear slot it searches the trade site for the
-//! slot's realistic rare (wearable now, priced in Exalted Orbs, at most your budget), tries the cheapest listings on
+//! slot's realistic rare (wearable now, priced in Exalted Orbs, at most your budget), ordered by the stat worth most to
+//! you, tries the first listings on
 //! your character with Path of Building, and ranks the buys by gain per Exalted Orb. A greedy pick then fills the
 //! budget, one item per slot.
 use anyhow::Result;
@@ -8,9 +9,10 @@ use serde_json::Value;
 use crate::assess::{drop_verdict, impact_text, VerdictKind};
 use crate::assistant::{Assistant, Request};
 
-/// Listings tried per slot (one fetch request returns up to 10; each is a Path of Building comparison).
+/// Listings tried per slot (one fetch request returns up to 10; each is a Path of Building comparison). The search
+/// ranks listings by how much their stats help you, so the first ten are the likely best.
 const PER_SLOT: usize = 10;
-/// Slots searched (highest build priority first); each costs two trade requests.
+/// Slots searched (highest build priority first); each costs two trade requests (none when cached).
 const MAX_SLOTS: usize = 8;
 
 #[derive(Clone, Debug)]
@@ -69,23 +71,15 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     let mut plan = ShopPlan { budget, ..Default::default() };
     // (the trade module paces requests by the limits the site reports, so this never trips a lockout)
     for s in slots.iter() {
-        let Some(mut q) = crate::trade::slot_query(s, level, &ids) else { continue };
-        q["query"]["filters"]["trade_filters"] = serde_json::json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
-        let (id, _total, hashes) = match crate::trade::search(league, &q) {
-            Ok(r) => r,
+        let (id, _total, listings) = match find(s, level, &ids, budget, league, PER_SLOT) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
             Err(e) => {
                 plan.stopped = Some(format!("{e:#}"));
                 break;
             }
         };
         plan.searched.push(s.slot.clone());
-        let listings = match crate::trade::fetch(&id, &hashes[..hashes.len().min(PER_SLOT)]) {
-            Ok(l) => l,
-            Err(e) => {
-                plan.stopped = Some(format!("{e:#}"));
-                break;
-            }
-        };
         let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
         if dbg {
             eprintln!("[shop] {}: {} listed, {} fetched", s.slot, _total, listings.len());
@@ -106,6 +100,31 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     plan.best.sort_by(|x, y| y.per_ex().partial_cmp(&x.per_ex()).unwrap_or(std::cmp::Ordering::Equal));
     plan.pick = pick(&plan.best, budget);
     Ok(plan)
+}
+
+/// Listings for a slot: ranked by weighted stats (best for you first), or — if the site refuses that search — the
+/// cheapest that roll at least half the slot's mods. None when there's nothing to search for.
+fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMap<String, String>, budget: f64, league: &str, n: usize) -> Result<Option<(String, u64, Vec<Value>)>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // the site refused a ranked search once: don't spend a search on it again this session
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    if let Some(q) = crate::trade::ranked_query(s, level, ids, budget).filter(|_| !REFUSED.load(Ordering::Relaxed)) {
+        match crate::trade::search_fetch(league, &q, n) {
+            Ok(r) => return Ok(Some(r)),
+            // rate limits / network: stop; a rejected query: fall back to the plain search
+            Err(e) if !e.to_string().contains("400") => return Err(e),
+            Err(e) => {
+                REFUSED.store(true, Ordering::Relaxed);
+                crate::logfile::log(format!("ranked trade search refused, using the plain one: {e:#}"));
+                if std::env::var("POE2_TRADE_DEBUG").is_ok() {
+                    eprintln!("ranked trade search refused: {e:#}");
+                }
+            }
+        }
+    }
+    let Some(mut q) = crate::trade::slot_query(s, level, ids) else { return Ok(None) };
+    q["query"]["filters"]["trade_filters"] = serde_json::json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
+    crate::trade::search_fetch(league, &q, n).map(Some)
 }
 
 /// Try one trade listing on your character; an upgrade becomes a Buy.
@@ -166,7 +185,7 @@ pub struct SlotFind {
     pub url: String,
 }
 
-/// Listings tried for a single slot (two fetch requests).
+/// Listings tried for a single slot (two fetch requests; the ranked search puts the best first).
 const PER_SLOT_DEEP: usize = 20;
 
 pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f64, league: &str) -> Result<SlotFind> {
@@ -174,20 +193,15 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
     let a = assistant.analyze(req)?;
     let level = a.level();
     let s = a.items.as_ref().and_then(|l| l.slots.get(slot).cloned()).ok_or_else(|| anyhow::anyhow!("no such slot"))?;
-    let mut q = crate::trade::slot_query(&s, level, &ids).ok_or_else(|| anyhow::anyhow!("nothing to search for in this slot"))?;
-    q["query"]["filters"]["trade_filters"] = serde_json::json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
-    let (id, total, hashes) = crate::trade::search(league, &q)?;
+    let (id, total, listings) = find(&s, level, &ids, budget, league, PER_SLOT_DEEP)?.ok_or_else(|| anyhow::anyhow!("nothing to search for in this slot"))?;
     let url = crate::trade::listing_url(league, &id);
     let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
     let key = a.key.clone().unwrap_or_default();
     let mut out = SlotFind { slot: slot.to_string(), budget, total, url: url.clone(), ..Default::default() };
-    for chunk in hashes[..hashes.len().min(PER_SLOT_DEEP)].chunks(10) {
-        let listings = crate::trade::fetch(&id, chunk)?;
-        out.tried += listings.len();
-        for l in &listings {
-            if let Some(b) = try_listing(assistant, &key, &a, slot, l, &url, dbg) {
-                out.buys.push(b);
-            }
+    out.tried = listings.len();
+    for l in &listings {
+        if let Some(b) = try_listing(assistant, &key, &a, slot, l, &url, dbg) {
+            out.buys.push(b);
         }
     }
     out.buys.sort_by(|x, y| y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal));
@@ -243,7 +257,17 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
     picks.retain(|p| seen.insert(p.name.clone()));
     picks.truncate(8);
     if price {
+        // poe.ninja first (a few requests an hour, no trade calls); the trade site only for what it doesn't price
+        let ninja = crate::trade::ninja_unique_prices(league);
         for p in &mut picks {
+            if let Some((ex, n)) = ninja.get(&p.name) {
+                p.price = Some(((ex * 10.0).round() / 10.0, "exalted".into()));
+                p.listed = *n;
+                let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name }, "sort": { "price": "asc" } });
+                p.url = Some(format!("https://www.pathofexile.com/trade2/search/poe2/{}?q={}", urlencoding::encode(if league.is_empty() { "Standard" } else { league }), urlencoding::encode(&q.to_string())));
+            }
+        }
+        for p in picks.iter_mut().filter(|p| p.price.is_none()) {
             // by name only: unique names are unique, and PoB's base names don't always match the trade site's
             let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name }, "sort": { "price": "asc" } });
             match crate::trade::search(league, &q) {

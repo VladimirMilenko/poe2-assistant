@@ -1409,7 +1409,22 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
             for (mi, _) in chosen {
                 let m = &gd.mods[*mi];
                 look_keys.extend(m.lines.iter().map(|l| l.key.clone()));
-                affixes.push(Affix { ty: if m.raw.t == "P" { "Prefix".into() } else { "Suffix".into() }, affix: m.raw.a.clone(), tier_level: m.raw.l, text: m.raw.x.join(" / ") });
+                let weights = m
+                    .lines
+                    .iter()
+                    .map(|ln| match res_vector(&ln.key, 1.0) {
+                        // resistance is worth a lot until you're capped, then next to nothing
+                        Some(rv) => {
+                            let short = RES4.iter().any(|e| rv.get(e) > 0.0 && need.get(e) > 0.0);
+                            if short { W_ELE_RES / PER_RES } else { 0.01 }
+                        }
+                        None => {
+                            let r = ctx.reference(&ln.key, Some(&gd.bases[*b].tag_set)).filter(|r| *r != 0.0).unwrap_or(if ln.hi != 0.0 { ln.hi } else { 1.0 });
+                            ctx.w(&ln.key, slot) / r.abs()
+                        }
+                    })
+                    .collect();
+                affixes.push(Affix { ty: if m.raw.t == "P" { "Prefix".into() } else { "Suffix".into() }, affix: m.raw.a.clone(), tier_level: m.raw.l, text: m.raw.x.join(" / "), weights });
             }
             // PoB item text of the realistic rare (rolls at ~70% of the tier range)
             let base = &gd.bases[*b];
