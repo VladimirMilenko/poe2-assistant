@@ -198,7 +198,7 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
     if price {
         for p in &mut picks {
             // by name only: unique names are unique, and PoB's base names don't always match the trade site's
-            let q = serde_json::json!({ "query": { "status": { "option": "any" }, "name": p.name }, "sort": { "price": "asc" } });
+            let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name }, "sort": { "price": "asc" } });
             match crate::trade::search(league, &q) {
                 Ok((id, total, hashes)) => {
                     p.listed = total;
