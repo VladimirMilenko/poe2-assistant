@@ -231,6 +231,46 @@ mod pace {
     }
     static LANES: Mutex<Option<HashMap<&'static str, Lane>>> = Mutex::new(None);
 
+    // Saved between runs (.cache/trade-pace.json): the site counts requests per IP, so a restart mustn't forget
+    // what was just sent or a lockout that's still running.
+    fn file() -> std::path::PathBuf {
+        crate::paths::state_dir().join("trade-pace.json")
+    }
+    fn unix_ms() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    }
+    fn to_ms(t: Instant) -> i64 {
+        unix_ms() - Instant::now().saturating_duration_since(t).as_millis() as i64 + t.saturating_duration_since(Instant::now()).as_millis() as i64
+    }
+    fn from_ms(ms: i64) -> Option<Instant> {
+        let d = unix_ms() - ms;
+        if d >= 0 { Instant::now().checked_sub(Duration::from_millis(d as u64)) } else { Some(Instant::now() + Duration::from_millis((-d) as u64)) }
+    }
+    fn load() -> HashMap<&'static str, Lane> {
+        let mut out = HashMap::new();
+        let Ok(v) = std::fs::read_to_string(file()).map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap_or_default()) else { return out };
+        for lane in ["search", "fetch"] {
+            let j = &v[lane];
+            let mut l = Lane::default();
+            l.rules = j["rules"].as_array().into_iter().flatten().filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()?))).collect();
+            l.sent = j["sent"].as_array().into_iter().flatten().filter_map(|t| from_ms(t.as_i64()?)).collect();
+            l.locked_until = j["locked_until"].as_i64().and_then(from_ms).filter(|u| *u > Instant::now());
+            out.insert(lane, l);
+        }
+        out
+    }
+    fn save(lanes: &HashMap<&'static str, Lane>) {
+        let mut v = serde_json::json!({});
+        for (k, l) in lanes {
+            v[*k] = serde_json::json!({
+                "rules": l.rules.iter().map(|r| [r.0 as u64, r.1]).collect::<Vec<_>>(),
+                "sent": l.sent.iter().map(|t| to_ms(*t)).collect::<Vec<_>>(),
+                "locked_until": l.locked_until.map(to_ms),
+            });
+        }
+        let _ = std::fs::write(file(), v.to_string());
+    }
+
     fn parse(h: &str) -> Vec<(usize, u64, u64)> {
         h.split(',').filter_map(|r| {
             let mut p = r.trim().split(':').map(|x| x.parse::<u64>().ok());
@@ -243,7 +283,8 @@ mod pace {
         loop {
             let delay = {
                 let mut g = LANES.lock().unwrap();
-                let l = g.get_or_insert_with(HashMap::new).entry(lane).or_default();
+                let lanes = g.get_or_insert_with(load);
+                let l = lanes.entry(lane).or_default();
                 let now = Instant::now();
                 let mut d = Duration::ZERO;
                 if let Some(u) = l.locked_until.filter(|u| *u > now) {
@@ -269,6 +310,7 @@ mod pace {
                     while l.sent.len() > 64 {
                         l.sent.pop_front();
                     }
+                    save(lanes);
                 }
                 d
             };
@@ -279,10 +321,18 @@ mod pace {
         }
     }
 
+    /// How long a lockout from the site still runs.
+    pub fn locked_for(lane: &'static str) -> Duration {
+        let mut g = LANES.lock().unwrap();
+        let lanes = g.get_or_insert_with(load);
+        lanes.get(lane).and_then(|l| l.locked_until).map_or(Duration::ZERO, |u| u.saturating_duration_since(Instant::now()))
+    }
+
     /// Learn the limits from a response (success or 429).
     pub fn learn(lane: &'static str, rules: Option<&str>, state: Option<&str>, retry_after: Option<&str>) {
         let mut g = LANES.lock().unwrap();
-        let l = g.get_or_insert_with(HashMap::new).entry(lane).or_default();
+        let lanes = g.get_or_insert_with(load);
+        let l = lanes.entry(lane).or_default();
         let now = Instant::now();
         if let Some(r) = rules {
             let p = parse(r);
@@ -296,6 +346,7 @@ mod pace {
         if let Some(secs) = retry_after.and_then(|r| r.trim().parse::<u64>().ok()) {
             l.locked_until = Some(now + Duration::from_secs(secs));
         }
+        save(lanes);
     }
 
     #[cfg(test)]
@@ -307,6 +358,10 @@ mod pace {
 
 /// Send a trade API request with pacing; 429s say how long to wait.
 fn paced(lane: &'static str, send: impl FnOnce() -> Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
+    let locked = pace::locked_for(lane).as_secs();
+    if locked > 60 {
+        anyhow::bail!("The trade site paused this app's searches (rate limit) — try again in {} minutes.", (locked + 59) / 60);
+    }
     pace::wait(lane);
     let learn = |r: &ureq::Response| {
         if std::env::var("POE2_TRADE_DEBUG").is_ok() {
@@ -353,6 +408,11 @@ pub fn price_check(raw: &str, gd: &crate::engine::GameData, league: &str) -> Res
 pub fn currency_name(c: &str) -> String {
     match c {
         "exalted" => "Exalted Orb".into(),
+        "greater-exalted-orb" => "Greater Exalted Orb".into(),
+        "perfect-exalted-orb" => "Perfect Exalted Orb".into(),
+        "greater-chaos-orb" => "Greater Chaos Orb".into(),
+        "perfect-chaos-orb" => "Perfect Chaos Orb".into(),
+        "greater-regal-orb" => "Greater Regal Orb".into(),
         "divine" => "Divine Orb".into(),
         "chaos" => "Chaos Orb".into(),
         "regal" => "Regal Orb".into(),
@@ -370,6 +430,7 @@ pub fn currency_name(c: &str) -> String {
 pub fn worth_trading(amount: f64, c: &str) -> bool {
     match c {
         "exalted" | "chaos" | "annul" | "vaal" | "gcp" => amount >= 1.0,
+        c if c.starts_with("greater-") || c.starts_with("perfect-") => true,
         "divine" | "mirror" => true,
         "regal" | "alch" => amount >= 5.0,
         _ => false,

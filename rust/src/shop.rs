@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::assess::{drop_verdict, impact_text, VerdictKind};
 use crate::assistant::{Assistant, Request};
 
-/// Listings tried per slot (each one is a Path of Building comparison).
-const PER_SLOT: usize = 6;
+/// Listings tried per slot (one fetch request returns up to 10; each is a Path of Building comparison).
+const PER_SLOT: usize = 10;
 /// Slots searched (highest build priority first); each costs two trade requests.
 const MAX_SLOTS: usize = 8;
 
@@ -86,15 +86,38 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
                 break;
             }
         };
+        let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
+        if dbg {
+            eprintln!("[shop] {}: {} listed, {} fetched", s.slot, _total, listings.len());
+        }
         let mut best: Option<Buy> = None;
         for l in &listings {
-            let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else { continue };
-            let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
-            let Ok(c) = assistant.compare(&key, &raw) else { continue };
-            if c.error.is_some() {
+            let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else {
+                if dbg {
+                    eprintln!("[shop]   skipped: no text or not priced in exalted ({})", l["listing"]["price"]);
+                }
                 continue;
-            }
+            };
+            let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
+            let c = match assistant.compare(&key, &raw) {
+                Ok(c) if c.error.is_none() => c,
+                Ok(c) => {
+                    if dbg {
+                        eprintln!("[shop]   PoB couldn't read it: {:?}\n{raw}", c.error);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    if dbg {
+                        eprintln!("[shop]   compare failed: {e:#}");
+                    }
+                    continue;
+                }
+            };
             let Some(v) = drop_verdict(&c, &a) else { continue };
+            if dbg {
+                eprintln!("[shop]   {} ex  {:?} {:.3}  {}", price, v.kind, v.delta.value, c.item.display_name());
+            }
             if !v.kind.is_upgrade() || v.delta.value <= 0.0 {
                 continue;
             }
@@ -174,7 +197,8 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
     picks.truncate(8);
     if price {
         for p in &mut picks {
-            let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name, "type": p.base }, "sort": { "price": "asc" } });
+            // by name only: unique names are unique, and PoB's base names don't always match the trade site's
+            let q = serde_json::json!({ "query": { "status": { "option": "any" }, "name": p.name }, "sort": { "price": "asc" } });
             match crate::trade::search(league, &q) {
                 Ok((id, total, hashes)) => {
                     p.listed = total;

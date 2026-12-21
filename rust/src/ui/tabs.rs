@@ -675,7 +675,7 @@ impl MainView {
                             .py_2p5()
                             .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
                             .child(div().w(px(96.)).flex_none().text_xs().text_color(c(FAINT)).child(cap(&slot_name(&u.slot))))
-                            .child(col().gap_0p5().flex_1().min_w_0().child(row().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Orange)).child(u.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{} · level {}", u.base, u.req)))).child(div().text_xs().text_color(tone(Tone::Green)).child(u.impact.clone())))
+                            .child(col().gap_0p5().flex_1().min_w_0().child(row().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Orange)).child(u.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(if u.req > 0.0 { format!("{} · level {}", u.base, u.req) } else { format!("{} · any level", u.base) }))).child(div().text_xs().text_color(tone(Tone::Green)).child(u.impact.clone())))
                             .when(!ssf, |r| {
                                 r.child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(match &u.price {
                                     Some((a, cur)) => format!("{} {}", trim_num(*a), crate::trade::currency_name(cur)),

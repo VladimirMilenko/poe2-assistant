@@ -247,7 +247,8 @@ mod selftest {
                     }
                 }
                 let t = std::time::Instant::now();
-                match crate::shop::uniques(&s.assistant, &req, &league, true) {
+                let only = std::env::var("POE2_NET_ONLY").unwrap_or_default();
+                match if only == "shop" { Ok(vec![]) } else { crate::shop::uniques(&s.assistant, &req, &league, true) } {
                     Ok(u) => {
                         println!("uniques ({} ms): {}", t.elapsed().as_millis(), u.len());
                         for p in &u {
@@ -260,7 +261,7 @@ mod selftest {
                     }
                 }
                 let t = std::time::Instant::now();
-                match crate::shop::build(&s.assistant, &req, 10.0, &league) {
+                match if only == "uniques" { Ok(Default::default()) } else { crate::shop::build(&s.assistant, &req, 10.0, &league) } {
                     Ok(p) => {
                         println!("shop (10 ex, {} ms): searched {:?}, nothing in {:?}, stopped {:?}", t.elapsed().as_millis(), p.searched, p.nothing, p.stopped);
                         for b in &p.best {
