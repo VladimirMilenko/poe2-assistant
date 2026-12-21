@@ -325,7 +325,7 @@ impl PobEngine {
             if p.is_none() {
                 drop(p);
                 if !paths::pob_installed() {
-                    bail!("Path of Building engine is not installed. Run `npm run setup` (downloads PoB) in the project folder.");
+                    bail!("Path of Building engine is not installed. Restart the app to download it (needs git: https://git-scm.com).");
                 }
                 self.spawn()?;
             }

@@ -4,35 +4,36 @@ A local, in-game companion for Path of Exile 2. It compares your character with 
 
 ## Quick start (Windows)
 
-```
-npm install
-npm run setup      # downloads Path of Building (PoE2) + its LuaJIT runtime, builds item data
-npm run build      # builds the UI
-npm start          # → http://localhost:5317   (or double-click start.cmd)
-```
+- **Packaged app:** unzip `PoE2-Assistant.zip` (from the GitHub releases) and run `PoE2 Assistant.exe`. It updates itself from the latest release.
+- **From source:** double-click `start.cmd`, or run `cd rust && cargo run --release` (needs Rust: https://rustup.rs).
+- On first start the app downloads Path of Building (PoE2) and its LuaJIT runtime by itself (needs git), then exports the item data from it.
 
-Then open the page:
+Then, in Setup:
 
-1. **Target build:** paste a PoB code, a pobb.in / poe.ninja link, or load the **.build** file from the in-game planner.
-2. **Your character:** paste a PoB code of your character (in PoB: *Import → your account → character*, then *Export*). This gives the assistant your exact tree, gems and gear.
-   - Without it, the assistant assumes you follow the plan's tree and skills, and uses the items you paste.
-3. **Campaign progress:** pick the act you're in. This sets the resistance penalty PoB applies.
-4. **New drops:** tick **Watch clipboard** and press Ctrl+C on items in game. A verdict appears right away, with a desktop notification if you turn that on.
+1. **Target build:** paste a PoB code, PoB XML or a link, or load a **.build** file from the in-game planner. Links that work:
+   - **Build sites** (the same list Path of Building imports from): Maxroll (`maxroll.gg/poe2/pob/…`), pob.codes, pobb.in, poe.ninja, poe2db, Pastebin and Rentry.
+   - **Links to .build files** (in-game planner downloads, Mobalytics and others).
+   - **Any other page:** a guide, or a Reddit or forum post. The app scans it for one of those links, a .build link or a PoB code pasted inline.
+   - Sites that block apps from reading their pages (Mobalytics guide pages, for example): use the page's *Copy PoB* button and paste the code, or load its .build download.
+2. **Your character:** connect your PoE account (recommended: it tracks your character by itself), or paste a PoB code of your character.
+3. **Campaign progress:** pick the act you're in (the game log keeps it current). This sets the resistance penalty PoB applies.
+4. **New drops:** switch on *Check items I copy in game* and press Ctrl+C on items in game. A verdict appears in the app and on the overlay.
 
-## Native app (Rust + GPUI)
+## The app (Rust + GPUI)
 
-`rust/` is a native rewrite of the whole app. It's one `.exe`, with no Node, browser or Electron at runtime. Double-click **start-native.cmd**, or run `cd rust && cargo run --release`.
+It's one `.exe`, with no Node, browser or Electron.
 
-- Same features as the web version: Home, Check an item, Combat, Gear, Skills, Passive tree, Stats and Setup.
-- Built-in overlay: transparent, always on top, click-through except over its cards, and the cards can be dragged.
-- Tray icon, plus global hotkeys:
+- **Tabs:** Home, Check an item, Journey, Ask the coach, Gear, Skills, Passive tree, Combat, Stats and Setup.
+- **Overlay:** transparent, always on top, and click-through except over its cards, which can be dragged.
+- **Tray icon and global hotkeys:**
   - **Ctrl+Shift+Space** shows or hides the overlay;
   - **Ctrl+Shift+X** checks the item on the clipboard.
-- Path of Building's Lua engine still does all the game math. It runs in a child process (`poe2-helper.exe --pob-host`) that loads PoB's own `lua51.dll`.
-- Everything else is Rust: item engine, combat model, advice, PoE account OAuth, game-log watcher, clipboard watcher and the Claude coach.
-- It reads and writes the same files as the web version (`.cache/app-state.json`, `.cache/character.json`, `config.local.json`), so your setup carries over.
-- `poe2-helper.exe --selftest [plan] [character]` runs the whole pipeline headless against `test/fixtures`.
-- If `data/gamedata.json` is missing, it is exported from the installed PoB. You can also rebuild it in Setup → *Rebuild item data*.
+- **Path of Building's Lua engine does all the game math.** It runs in a child process (`poe2-helper.exe --pob-host`) that loads PoB's own `lua51.dll` and our `pob-bridge/bridge.lua`, which is compiled into the exe.
+- **Everything else is Rust:** item engine, combat model, advice, PoE account OAuth, game-log watcher, clipboard watcher, trade, and the Claude coach.
+- **Data:**
+  - settings and history: `.cache/app-state.json`, `.cache/character.json`;
+  - secrets (API key, account tokens): `config.local.json`, which is git-ignored.
+- **Item data:** if `data/gamedata.json` is missing, it is exported from the installed PoB. Setup → *Rebuild item data* redoes it.
 
 ### Native-only features
 
@@ -97,6 +98,33 @@ Then open the page:
 - Every check ends with one of: equip it, stash it until level N, sell it on trade, craft on it, or vendor it.
 - *Price check* searches the trade site for similar items (the same unique, or most of its mods at 85% of its rolls) and shows the cheapest listings.
 
+**Shopping list (Gear).**
+- Pick a budget (Exalted Orbs). For each slot, highest build priority first, it searches the trade site for the slot's realistic rare that you can wear now, at most your budget.
+- The cheapest listings are tried on your character with Path of Building, and the buys are ranked by gain per Exalted Orb. A greedy pick fills the budget (one item per slot).
+- *Whisper* copies the seller message, to paste in the game chat.
+- Requests are paced by the limits the trade site reports in its headers, so a long search never trips a lockout.
+
+**Uniques worth getting (Gear).**
+- Every unique you can wear at your level (Path of Building's unique database) is tried in your gear.
+- The upgrades come first, with their cheapest trade price.
+
+**Waystone check (Check an item / overlay).**
+- Ctrl+C a waystone. Every mod is rated against your numbers: extra elemental damage against that resistance, penetration and lower resistance caps against your lowest, crits against your life, freeze and stun against your charms, recovery penalties.
+- It adds the area level (tier + 64) against yours, and the rewards (quantity, rarity, pack size).
+- Result: *Run it*, *Run it carefully* or *Risky for you*.
+
+**How you play (Setup → App).**
+- Trade or solo self-found, softcore or hardcore. The league decides by default.
+- Solo self-found hides trade (price checks, shopping list, trade links, unique prices), and items you don't need say "salvage or vendor".
+- Hardcore counts tankiness twice as much in every recommendation (items, stats, passives).
+
+**Upgrade alert.**
+- When an item you Ctrl+C in game is an upgrade, the app chimes and the overlay card pulses green.
+
+**Overlay.**
+- A HUD with your damage, life, tankiness and lowest resistance, then what to watch out for and the next three steps.
+- The item card is tinted by the verdict. Both cards can be dragged and remember their place.
+
 **Respec plan (Passive tree).**
 - Lists off-build branches that are cheap to lose, cheapest first.
 - Shows their gold cost at your level, from the game's own respec price table via PoB (ascendancy points cost 5×).
@@ -119,7 +147,7 @@ Then open the page:
 - *Ask the coach about the act boss* gets the boss's mechanics from the coach.
 
 **App and Windows (Setup → App).**
-- **Self-update:** set the update source to a GitHub `owner/repo` (latest release .zip) or a folder with a newer packaged build (its `version.txt`). The app updates and restarts; your settings and PoB stay.
+- **Self-update:** release builds from GitHub Actions update themselves from this repository's latest release (a private repository needs a login: `gh auth login`, or `githubToken` in config.local.json). You can also set the update source to a GitHub `owner/repo` (latest release .zip) or a folder with a newer packaged build (its `version.txt`). The app updates and restarts; your settings and PoB stay.
 - **Start with Windows:** starts hidden in the tray (`--tray`). The overlay shows while the game runs and hides when it closes.
 - **Close to tray:** closing the window keeps the app running.
 - **Start-menu entry, Copy diagnostics and Open log folder:** *Copy diagnostics* copies the version, status and log tail, with API keys redacted.
@@ -136,6 +164,7 @@ Then open the page:
   - Add `--update` to accept intended changes.
   - Add `--net` for the trade API (searches and a real price check) and the coach request shape.
 - `poe2-helper.exe --self-update`: headless update check and apply from the configured source.
+- **Releases:** bump `version` in `rust/Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub Actions tests, packages and publishes the release; installed apps pick it up within 6 hours (or Setup → App → *Check now*).
 - `powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1`: builds a release and packs `dist-native\PoE2-Assistant.zip`. The zip holds the exe, the item data and a readme; PoB is downloaded on first start.
 
 ## Combat: how your damage actually works
@@ -151,15 +180,11 @@ The **Combat** tab (and every number in the app) is based on a realistic fight, 
 
 ## In-game overlay
 
-Run `overlay.cmd` (or `npm run overlay`). It also starts the assistant server if needed.
-
-- **Item verdicts:** press **Ctrl+C on an item in the game**. A card appears at the top of the screen with "Equip it / Skip it / Keep it for later", what you gain or lose, and warnings (lost resistances, unmet attributes, spirit). It hides by itself after a few seconds.
-- **"What I'm lagging" panel** (left side): failing checks (resistances, spirit, attributes, gem levels, movement speed), your next three steps, and your weakest gear slot. It refreshes when your character syncs.
-- **Hotkeys:** `Ctrl+Shift+Space` shows or hides the panel; `Ctrl+Shift+X` dismisses a verdict.
-- **Moving the cards:** drag either card by its header (grip icon) to put it wherever suits your screen. Positions are remembered; the tray menu has **Reset overlay positions**, plus open the full assistant and quit.
+- **Item verdicts:** press **Ctrl+C on an item in the game**. A card appears with what to do with it, what you gain or lose, and warnings such as lost resistances, unmet attributes or spirit. A waystone gets the waystone check instead.
+- **HUD:** your damage, life, tankiness and lowest resistance, failing checks, and your next three steps.
+- **Moving the cards:** drag either card by its header. Positions are remembered.
 - **Game window mode:** set PoE2 to **Windowed Fullscreen**. Overlays can't draw over exclusive fullscreen.
-- **Safety:** the overlay never takes focus or sends input to the game. It only reads the clipboard and talks to the local assistant.
-- **Shared setup:** your setup is shared with the browser app (stored in `.cache/app-state.json`), so set things up once in either place.
+- **Safety:** the overlay never takes focus or sends input to the game. It only reads the clipboard.
 
 ## Automatic character tracking
 
@@ -172,7 +197,7 @@ Run `overlay.cmd` (or `npm run overlay`). It also starts the assistant server if
   - level-ups (about 30 s later);
   - zone changes (town, hideout, next area), which is when people usually swap gear.
 - **After an item check:** about 45 s after a check says "Equip it", and right away when you click "I equipped it".
-- The page re-analyses itself whenever the character changes.
+- The app re-analyses itself whenever the character changes.
 
 The AI coach uses **Claude Sonnet 5.5** by default. Set `POE2_HELPER_MODEL=claude-opus-5-5` to use Opus.
 - **Caution:** this borrows PoB's API client registration for personal use. GGG could consider that outside their API terms, so keep sync intervals relaxed.
@@ -186,34 +211,35 @@ The AI coach uses **Claude Sonnet 5.5** by default. Set `POE2_HELPER_MODEL=claud
 | **Gear, slot by slot**: your item, the plan's item with the guide author's notes, and the **realistic rare for your level** (real affix tiers on the best base you can wear), plus vendor-search string and rune suggestions | Item engine builds the rare from PoB's mod/base data; PoB values it |
 | **Skills & supports**: plan vs yours, missing supports, support tier upgrades (I → II), gems below the level you can use, and the measured gain of switching to the plan's supports or levelling your gems | PoB "what-if" on your character |
 | **Passive tree**: the next plan notables ranked by **value per point, including the path**, and your off-plan notables with their real value (respec candidates) | PoB node-power calculation |
-| **What to do next**: one ranked list combining everything above | `src/lib/assess.ts` |
-| **AI coach** (optional): Claude reads the full analysis and writes a prioritised plan and drop verdicts | Anthropic API key in Settings |
+| **What to do next**: one ranked list combining everything above | `rust/src/assess.rs` |
+| **AI coach** (optional): Claude reads the full analysis, answers questions and measures what-ifs with PoB | Anthropic API key in Setup |
 
 ## Architecture
 
 ```
-server.mjs                Node server: API, clipboard watcher, serves the React UI
-pob-bridge/host.mjs       child process: LuaJIT (via koffi FFI) running PoB's HeadlessWrapper
-pob-bridge/bridge.lua     glue calling PoB internals: load / equip / compare / evaluateSlots / nodeImpact / skillImpact / importBuildFile
-pob-bridge/assistant.mjs  sequences PoB calls into one analysis (plan vs you, divergence, slot values)
-pob-bridge/buildfile.mjs  in-game planner .build → PoB item text (+ guide notes)
-src/lib/engine.js         item engine: mod templates, tiers per item level, realistic rares, bases, runes, vendor search
-src/lib/assess.ts         verdicts and ranked advice from PoB numbers
-src/components/*          React UI (Vite + TypeScript)
-vendor/pob                Path of Building PoE2 source (not modified)
+rust/src/pob.rs           child process host: PoB's LuaJIT running HeadlessWrapper + bridge.lua, JSON over pipes
+pob-bridge/bridge.lua     glue calling PoB internals: load / equip / compare / evaluateSlots / nodeImpact / uniques …
+rust/src/assistant.rs     sequences PoB calls into one analysis (plan vs you, divergence, slot values)
+rust/src/engine.rs        item engine: mod templates, tiers per item level, realistic rares, bases, runes
+rust/src/assess.rs        verdicts and ranked advice from PoB numbers
+rust/src/buildfile.rs     in-game planner .build → PoB item text (+ guide notes)
+rust/src/buildsites.rs    builds from links (build sites, guide pages, .build files)
+rust/src/trade.rs, shop.rs  trade searches (paced by the site's rate-limit headers), shopping list, unique finder
+rust/src/waystone.rs      waystone mod check
+rust/src/ui/*             GPUI interface and overlay
+vendor/pob                Path of Building PoE2 source (not modified; downloaded on first start)
 ```
 
-The value of a change is `ln(DPS ratio) + 0.8·ln(EHP ratio) + 1.5·Δmovement speed`, roughly a percentage gain. It ranks gear, passives and gems on one scale.
+The value of a change is `ln(DPS ratio) + w·ln(EHP ratio) + 1.5·Δmovement speed`, roughly a percentage gain, with w = 0.8 (1.6 in hardcore). It ranks gear, passives and gems on one scale.
 
 ## Keeping it current
 
-- `npm run update-pob`: pull the latest Path of Building (new patches, uniques, skills). Restart afterwards.
-- Settings → *Update item data*: refresh mod tiers, bases and runes.
+- **Path of Building:** checked at start and every 6 hours. Home or Setup → *Update & recalculate* pulls the latest PoB (new patches, uniques, skills) and rebuilds the item data.
+- **The app:** updates itself from the latest GitHub release (Setup → App).
 
 ## Development
 
-- `npm run dev`: server with Vite hot reload.
-- `npm test`: item-engine tests, PoB bridge test and full assistant test. Put your own plan and character in `test/fixtures/target.build` and `test/fixtures/user-build.txt` (both git-ignored).
-- `npm run typecheck`
-
-macOS/Linux: install LuaJIT and luautf8 (`brew install luajit`, or `apt install libluajit-5.1-2 lua-utf8`). Set `LUAJIT_LIB` if the library is in a non-standard place.
+- `cd rust && cargo test`: unit tests.
+- `poe2-helper.exe --selftest --regress [--net]`: the full pipeline on the fixture character (see Testing and packaging).
+- Network check of build links: `POE2_BUILD_URLS="url1 url2" cargo test live_links -- --ignored --nocapture`.
+- Put your own plan and character in `test/fixtures/target.build` and `test/fixtures/user-build.txt` (both git-ignored) to run the self-test on them.

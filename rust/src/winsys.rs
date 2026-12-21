@@ -80,6 +80,14 @@ pub fn show_window(hwnd: isize, show: bool) {
     }
 }
 
+/// Short system chime (the "information" sound), for an upgrade found in game.
+pub fn chime() {
+    use windows_sys::Win32::{System::Diagnostics::Debug::MessageBeep, UI::WindowsAndMessaging::MB_ICONASTERISK};
+    unsafe {
+        MessageBeep(MB_ICONASTERISK);
+    }
+}
+
 /// Is Path of Exile 2 running? (any PathOfExile*.exe)
 pub fn game_running() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};

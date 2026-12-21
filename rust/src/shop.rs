@@ -1,0 +1,222 @@
+//! Shopping list: what to buy with the currency you have. For each gear slot it searches the trade site for the
+//! slot's realistic rare (wearable now, priced in Exalted Orbs, at most your budget), tries the cheapest listings on
+//! your character with Path of Building, and ranks the buys by gain per Exalted Orb. A greedy pick then fills the
+//! budget, one item per slot.
+use anyhow::Result;
+use serde_json::Value;
+
+use crate::assess::{drop_verdict, impact_text, VerdictKind};
+use crate::assistant::{Assistant, Request};
+
+/// Listings tried per slot (each one is a Path of Building comparison).
+const PER_SLOT: usize = 6;
+/// Slots searched (highest build priority first); each costs two trade requests.
+const MAX_SLOTS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct Buy {
+    pub slot: String,
+    pub name: String,
+    pub raw: String,
+    /// price in Exalted Orbs
+    pub price: f64,
+    pub value: f64,
+    pub impact: String,
+    pub kind: VerdictKind,
+    /// in-game whisper to the seller
+    pub whisper: String,
+    pub seller: String,
+    /// the slot's search on the trade site
+    pub url: String,
+}
+impl Buy {
+    pub fn per_ex(&self) -> f64 {
+        self.value / self.price.max(1.0)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ShopPlan {
+    pub budget: f64,
+    /// best buy per slot that found an upgrade, best gain per Exalted Orb first
+    pub best: Vec<Buy>,
+    /// what to buy within the budget
+    pub pick: Vec<Buy>,
+    /// slots searched / with no upgrade under the budget
+    pub searched: Vec<String>,
+    pub nothing: Vec<String>,
+    /// stopped early (rate limit / network)
+    pub stopped: Option<String>,
+}
+
+fn price_ex(listing: &Value) -> Option<f64> {
+    let p = &listing["price"];
+    (p["currency"].as_str()? == "exalted").then(|| p["amount"].as_f64()).flatten()
+}
+
+pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) -> Result<ShopPlan> {
+    let ids = crate::trade::stat_ids()?;
+    let a = assistant.analyze(req)?;
+    let level = a.level();
+    let mut slots: Vec<_> = a
+        .items
+        .as_ref()
+        .map(|l| l.slots.values().filter(|s| s.ideal.is_some() && !s.slot.starts_with("Flask") && !s.slot.starts_with("Charm") && s.slot != "Ring 2").cloned().collect())
+        .unwrap_or_default();
+    slots.sort_by(|x, y| y.priority.partial_cmp(&x.priority).unwrap_or(std::cmp::Ordering::Equal));
+    slots.truncate(MAX_SLOTS);
+
+    let mut plan = ShopPlan { budget, ..Default::default() };
+    // (the trade module paces requests by the limits the site reports, so this never trips a lockout)
+    for s in slots.iter() {
+        let Some(mut q) = crate::trade::slot_query(s, level, &ids) else { continue };
+        q["query"]["filters"]["trade_filters"] = serde_json::json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
+        let (id, _total, hashes) = match crate::trade::search(league, &q) {
+            Ok(r) => r,
+            Err(e) => {
+                plan.stopped = Some(format!("{e:#}"));
+                break;
+            }
+        };
+        plan.searched.push(s.slot.clone());
+        let listings = match crate::trade::fetch(&id, &hashes[..hashes.len().min(PER_SLOT)]) {
+            Ok(l) => l,
+            Err(e) => {
+                plan.stopped = Some(format!("{e:#}"));
+                break;
+            }
+        };
+        let mut best: Option<Buy> = None;
+        for l in &listings {
+            let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else { continue };
+            let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
+            let Ok(c) = assistant.compare(&key, &raw) else { continue };
+            if c.error.is_some() {
+                continue;
+            }
+            let Some(v) = drop_verdict(&c, &a) else { continue };
+            if !v.kind.is_upgrade() || v.delta.value <= 0.0 {
+                continue;
+            }
+            let b = Buy {
+                slot: s.slot.clone(),
+                name: c.item.display_name(),
+                raw,
+                price,
+                value: v.delta.value,
+                impact: impact_text(&v.delta),
+                kind: v.kind,
+                whisper: l["listing"]["whisper"].as_str().unwrap_or("").to_string(),
+                seller: l["listing"]["account"]["lastCharacterName"].as_str().or(l["listing"]["account"]["name"].as_str()).unwrap_or("").to_string(),
+                url: crate::trade::listing_url(league, &id),
+            };
+            if best.as_ref().map_or(true, |x| b.per_ex() > x.per_ex()) {
+                best = Some(b);
+            }
+        }
+        match best {
+            Some(b) => plan.best.push(b),
+            None => plan.nothing.push(s.slot.clone()),
+        }
+    }
+    plan.best.sort_by(|x, y| y.per_ex().partial_cmp(&x.per_ex()).unwrap_or(std::cmp::Ordering::Equal));
+    plan.pick = pick(&plan.best, budget);
+    Ok(plan)
+}
+
+/// A unique worth getting: an upgrade on your character right now, with what it sells for.
+#[derive(Clone, Debug)]
+pub struct UniquePick {
+    pub name: String,
+    pub base: String,
+    pub slot: String,
+    pub req: f64,
+    pub value: f64,
+    pub impact: String,
+    pub kind: VerdictKind,
+    /// cheapest listings: (amount, currency); None = not priced (solo self-found) / not listed
+    pub price: Option<(f64, String)>,
+    pub listed: u64,
+    pub url: Option<String>,
+}
+
+/// Every unique you can wear now, tried in your gear with Path of Building; the best few are priced on trade.
+pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) -> Result<Vec<UniquePick>> {
+    let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
+    let a = assistant.analyze(req)?;
+    if dbg {
+        eprintln!("[uniques] listing (level {})", a.level());
+    }
+    let list = assistant.uniques(a.level())?;
+    if dbg {
+        eprintln!("[uniques] {} wearable", list.len());
+    }
+    let mut picks = vec![];
+    for (i, u) in list.into_iter().enumerate() {
+        if dbg && i % 25 == 0 {
+            eprintln!("[uniques] {i} tried");
+        }
+        let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
+        let Ok(c) = assistant.compare(&key, &u.raw) else { continue };
+        if c.error.is_some() {
+            continue;
+        }
+        let Some(v) = drop_verdict(&c, &a) else { continue };
+        if !v.kind.is_upgrade() || v.delta.value <= 0.02 {
+            continue;
+        }
+        picks.push(UniquePick { name: u.name, base: u.base, slot: v.slot.clone(), req: u.req, value: v.delta.value, impact: impact_text(&v.delta), kind: v.kind, price: None, listed: 0, url: None });
+    }
+    picks.sort_by(|x, y| y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal));
+    // one name once (variants), at most 8
+    let mut seen = std::collections::HashSet::new();
+    picks.retain(|p| seen.insert(p.name.clone()));
+    picks.truncate(8);
+    if price {
+        for p in &mut picks {
+            let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name, "type": p.base }, "sort": { "price": "asc" } });
+            match crate::trade::search(league, &q) {
+                Ok((id, total, hashes)) => {
+                    p.listed = total;
+                    p.url = Some(crate::trade::listing_url(league, &id));
+                    if let Ok(ls) = crate::trade::fetch(&id, &hashes[..hashes.len().min(3)]) {
+                        p.price = ls.iter().find_map(|l| Some((l["listing"]["price"]["amount"].as_f64()?, l["listing"]["price"]["currency"].as_str()?.to_string())));
+                    }
+                }
+                Err(e) if e.to_string().contains("rate limit") => break,
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(picks)
+}
+
+/// Greedy fill of the budget by gain per Exalted Orb (one item per slot — `best` already is).
+pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
+    let mut left = budget;
+    let mut out = vec![];
+    for b in best {
+        if b.price <= left + 1e-9 {
+            left -= b.price;
+            out.push(b.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn buy(slot: &str, price: f64, value: f64) -> Buy {
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new() }
+    }
+    #[test]
+    fn fills_budget_by_value_per_orb() {
+        let mut best = vec![buy("Boots", 10.0, 0.20), buy("Helmet", 1.0, 0.05), buy("Gloves", 4.0, 0.10)];
+        best.sort_by(|x, y| y.per_ex().partial_cmp(&x.per_ex()).unwrap());
+        let p = pick(&best, 6.0);
+        let slots: Vec<_> = p.iter().map(|b| b.slot.as_str()).collect();
+        assert_eq!(slots, ["Helmet", "Gloves"]); // boots don't fit
+        assert!((p.iter().map(|b| b.price).sum::<f64>() - 5.0).abs() < 1e-9);
+    }
+}

@@ -35,7 +35,7 @@ pub fn delta(after: &Stats, before: &Stats) -> Delta {
         _ => None,
     };
     Delta {
-        value: ratio(dps_of(after), dps_of(before)) + 0.8 * ratio(ehp_of(after), ehp_of(before)) + 1.5 * (ms_of(after) - ms_of(before)),
+        value: ratio(dps_of(after), dps_of(before)) + crate::combat::tank_weight() * ratio(ehp_of(after), ehp_of(before)) + 1.5 * (ms_of(after) - ms_of(before)),
         dps_pct: (dps_of(after) / dps_of(before).max(0.01) - 1.0) * 100.0,
         ehp_pct: (ehp_of(after) / ehp_of(before).max(1.0) - 1.0) * 100.0,
         life: d("Life"),

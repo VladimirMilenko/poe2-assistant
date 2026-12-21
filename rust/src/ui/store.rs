@@ -10,7 +10,7 @@ use crate::assess::{drop_verdict, impact_text, DropVerdict, Tab, Tone};
 use crate::assistant::{CombatReq, Request};
 use crate::config::{self, AppState, HistoryEntry};
 use crate::model::{Analysis, CompareResult, TreeLayout};
-use crate::service::{self, Event, Services};
+use crate::service::{Event, Services};
 
 /// Run `f` on a thread; await the receiver for its result.
 pub fn bg<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> flume::Receiver<T> {
@@ -110,6 +110,16 @@ pub struct Store {
     pub trade_busy: Option<String>,
     pub bulk: Option<Bulk>,
     pub bulk_busy: bool,
+    pub shop: Option<Result<crate::shop::ShopPlan, String>>,
+    pub shop_busy: bool,
+    /// an in-game upgrade was found: the overlay item card pulses for a moment
+    pub flash_at: Option<Instant>,
+    pub uniques: Option<Result<Vec<crate::shop::UniquePick>, String>>,
+    pub uniques_busy: bool,
+    /// last waystone checked: (report, when, copied in game)
+    pub way: Option<(crate::waystone::WayReport, Instant, bool)>,
+    /// the character's league (from the last account sync), refreshed after each analysis
+    pub league_name: Option<String>,
     /// respec prices and charm / flask bases from PoB
     pub misc: Option<Arc<crate::extras::Misc>>,
     misc_loading: bool,
@@ -201,6 +211,13 @@ impl Store {
             trade_busy: None,
             bulk: None,
             bulk_busy: false,
+            shop: None,
+            shop_busy: false,
+            flash_at: None,
+            uniques: None,
+            uniques_busy: false,
+            way: None,
+            league_name: None,
             misc: None,
             misc_loading: false,
             hwnd: None,
@@ -217,6 +234,7 @@ impl Store {
         })
         .detach();
         s.check_app_update(false, cx);
+        crate::combat::set_hardcore(s.st.hardcore.unwrap_or(false));
         #[cfg(debug_assertions)]
         if let Ok(t) = std::env::var("POE2_TOAST") {
             s.toast(t, Tone::Red, cx); // debug builds: preview a notification
@@ -359,6 +377,13 @@ impl Store {
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
                         s.load_misc(cx);
+                        let hc_before = crate::combat::tank_weight() > 1.0;
+                        s.league_name = s.league();
+                        if s.hc_mode() != hc_before {
+                            // the league says hardcore (or not): re-score everything with the right tankiness weight
+                            crate::combat::set_hardcore(s.hc_mode());
+                            s.rescore(cx);
+                        }
                         #[cfg(debug_assertions)]
                         if std::env::var("POE2_GAME_CHECK").is_ok() && s.check.is_none() && !s.st.candidate.is_empty() {
                             let raw = s.st.candidate.clone();
@@ -387,6 +412,24 @@ impl Store {
             self.toast("Set up your character first (Setup tab).", Tone::Orange, cx);
             return;
         }
+        if crate::waystone::is_waystone(&raw) {
+            let Some(a) = self.analysis.clone().filter(|a| a.you.is_some()) else {
+                self.toast("Waiting for your character to be calculated…", Tone::Gray, cx);
+                return;
+            };
+            let charms: Vec<String> = self.misc.as_ref().and_then(|m| crate::extras::utility_advice(&a, m, self.st.campaign_done.contains("a2-relics") as usize)).map(|u| u.charms.iter().map(|c| c.base.clone()).collect()).unwrap_or_default();
+            let r = crate::waystone::assess(crate::waystone::parse(&raw), &a.you().state.stats, a.level(), &charms);
+            self.way = Some((r, Instant::now(), from_game));
+            self.check = None;
+            self.check_error = None;
+            self.st.candidate = raw;
+            if !from_game {
+                self.tab = Tab::Item;
+            }
+            cx.notify();
+            return;
+        }
+        self.way = None;
         self.checking = true;
         self.check_error = None;
         self.st.candidate = raw.clone();
@@ -425,6 +468,7 @@ impl Store {
                         }
                         let v = drop_verdict(&c, &a);
                         if let Some(v) = &v {
+                            s.st.history.retain(|h| h.raw != raw); // the same item again moves to the top
                             s.st.history.insert(
                                 0,
                                 HistoryEntry {
@@ -445,6 +489,11 @@ impl Store {
                         }
                         let craft = v.as_ref().map(|v| s.svc.assistant.drop_craft(&raw, a.level(), &v.slot, v.kind.is_upgrade() || v.kind == crate::assess::VerdictKind::KeepForLater)).unwrap_or_default();
                         s.analysis = Some(a);
+                        let upgrade = v.as_ref().map_or(false, |v| v.kind.is_upgrade());
+                        if from_game && upgrade && s.st.upgrade_alert {
+                            crate::winsys::chime();
+                            s.flash_at = Some(Instant::now());
+                        }
                         s.check = Some(Check { raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, craft, price: None, price_busy: false });
                         s.st.save();
                     }
@@ -583,19 +632,20 @@ impl Store {
 
     // ───────── setup ─────────
 
-    /// Target build from pasted text: PoB code, pobb.in / poe.ninja link, or .build file contents.
+    /// Target build from pasted text: PoB code or XML, a link (build sites, guide pages, .build files — see
+    /// buildsites.rs), or .build file contents.
     pub fn set_plan_text(&mut self, text: String, label: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if service::is_link(&text) {
+        if crate::buildsites::is_link(&text) {
             self.plan_busy = true;
             cx.notify();
-            let rx = bg(move || service::fetch_build(&text));
+            let rx = bg(move || crate::buildsites::fetch(&text).map(|f| (f.text, f.label)));
             cx.spawn(async move |this, cx| {
                 let r = rx.recv_async().await;
                 let _ = this.update(cx, |s, cx| {
                     s.plan_busy = false;
                     match r {
-                        Ok(Ok(code)) => s.set_plan_text(code, "Build from link".into(), cx),
+                        Ok(Ok((code, label))) => s.set_plan_text(code, label, cx),
                         Ok(Err(e)) => s.toast(e.to_string(), Tone::Red, cx),
                         Err(_) => {}
                     }
@@ -1117,6 +1167,87 @@ impl Store {
     // ───────── trade ─────────
 
     /// League of the synced character; None = look up the current league.
+    /// Shopping list: search the trade site slot by slot and rank buys by gain per Exalted Orb (about a minute).
+    pub fn find_buys(&mut self, cx: &mut Context<Self>) {
+        if self.shop_busy || self.analysis.is_none() {
+            return;
+        }
+        self.shop_busy = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let req = self.request();
+        let budget = self.st.shop_budget.max(1.0);
+        let league = self.league();
+        let rx = bg(move || {
+            let league = league.unwrap_or_else(crate::trade::current_league);
+            crate::shop::build(&svc.assistant, &req, budget, &league).map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                s.shop_busy = false;
+                if let Ok(p) = &r {
+                    if let Some(e) = &p.stopped {
+                        s.toast(format!("Stopped early: {e}"), Tone::Orange, cx);
+                    }
+                }
+                s.shop = Some(r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Re-run the analysis from scratch (play mode changed: values are scored differently).
+    pub fn rescore(&mut self, cx: &mut Context<Self>) {
+        crate::combat::set_hardcore(self.hc_mode());
+        *self.svc.assistant.last.lock().unwrap() = None;
+        self.shop = None;
+        self.uniques = None;
+        self.analyze(cx);
+    }
+    pub fn set_play_mode(&mut self, ssf: Option<bool>, hardcore: Option<bool>, cx: &mut Context<Self>) {
+        let hc_before = self.hc_mode();
+        self.st.ssf = ssf;
+        self.st.hardcore = hardcore;
+        self.save(cx);
+        if self.hc_mode() != hc_before {
+            self.rescore(cx);
+        }
+        cx.notify();
+    }
+    /// Uniques you can wear now that are upgrades, priced on trade (unless solo self-found).
+    pub fn find_uniques(&mut self, cx: &mut Context<Self>) {
+        if self.uniques_busy || self.analysis.is_none() {
+            return;
+        }
+        self.uniques_busy = true;
+        cx.notify();
+        let svc = self.svc.clone();
+        let req = self.request();
+        let league = self.league();
+        let price = !self.ssf_mode();
+        let rx = bg(move || {
+            let league = league.unwrap_or_else(crate::trade::current_league);
+            crate::shop::uniques(&svc.assistant, &req, &league, price).map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                s.uniques_busy = false;
+                s.uniques = Some(r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Solo self-found: no trading — trade features hide, crafting advice leads. From the league name unless set.
+    pub fn ssf_mode(&self) -> bool {
+        self.st.ssf.unwrap_or_else(|| self.league_name.as_deref().map_or(false, |l| l.contains("SSF")))
+    }
+    /// Hardcore: one death ends the character — tankiness counts for more everywhere.
+    pub fn hc_mode(&self) -> bool {
+        self.st.hardcore.unwrap_or_else(|| self.league_name.as_deref().map_or(false, |l| l.contains("Hardcore") || l.starts_with("HC")))
+    }
     pub fn league(&self) -> Option<String> {
         config::stored_character()
             .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.json).ok())

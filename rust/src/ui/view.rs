@@ -76,7 +76,7 @@ impl MainView {
             let (ph, v) = (ph.to_string(), v.to_string());
             cx.new(|cx| TextareaState::new(window, cx).placeholder(ph).default_value(v))
         };
-        let plan_input = ta("Paste a Path of Building code, or a pobb.in / poe.ninja link", "", window, cx);
+        let plan_input = ta("Paste a Path of Building code, or a link: Maxroll, pobb.in, poe.ninja, pob.codes, poe2db, Pastebin, a guide page or a .build file", "", window, cx);
         let char_input = ta("Paste your character's PoB code (PoB → Import from account → Export)", &st.char_text, window, cx);
         let item_input = ta("Hover an item in game, press Ctrl+C, paste it here (Ctrl+V)", &st.candidate, window, cx);
         let gear_input = ta("Optional: paste items you wear (one Ctrl+C each, separated by an empty line)", "", window, cx);

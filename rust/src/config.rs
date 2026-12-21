@@ -1,5 +1,5 @@
 //! config.local.json (API key, PoE account tokens) and the saved app setup in .cache — the same files the
-//! Node version used, so an existing setup carries over.
+//! original version used, so an existing setup carries over.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -68,6 +68,13 @@ pub struct AppState {
     pub close_to_tray: bool,
     /// show the overlay while the game runs, hide it when it closes
     pub overlay_with_game: bool,
+    /// shopping list budget, Exalted Orbs
+    pub shop_budget: f64,
+    /// solo self-found / hardcore: None = from the league name
+    pub ssf: Option<bool>,
+    pub hardcore: Option<bool>,
+    /// chime + flash on the overlay when a copied item is an upgrade
+    pub upgrade_alert: bool,
 }
 /// A saved setup: which build you follow with which character.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -131,6 +138,10 @@ impl Default for AppState {
             coach_chat: vec![],
             close_to_tray: false,
             overlay_with_game: true,
+            shop_budget: 10.0,
+            ssf: None,
+            hardcore: None,
+            upgrade_alert: true,
         }
     }
 }

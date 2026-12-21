@@ -297,29 +297,3 @@ pub fn looks_like_item(t: &str) -> bool {
     t.len() < 8000 && t.lines().any(|l| l.starts_with("Item Class:") || l.starts_with("Rarity:"))
 }
 
-/// pobb.in / poe.ninja links → PoB code.
-pub fn fetch_build(url: &str) -> Result<String> {
-    let pobb = regex::Regex::new(r"(?i)pobb\.in/(?:pob/)?([\w-]+)").unwrap();
-    let ninja = regex::Regex::new(r"(?i)poe\.ninja/(?:poe2/)?pob/(?:raw/)?([\w-]+)").unwrap();
-    let raw = if let Some(c) = pobb.captures(url) {
-        format!("https://pobb.in/{}/raw", &c[1])
-    } else if let Some(c) = ninja.captures(url) {
-        format!("https://poe.ninja/poe2/pob/raw/{}", &c[1])
-    } else {
-        bail!("Supported links: pobb.in and poe.ninja. Otherwise paste a PoB code or load a .build file.")
-    };
-    let text = match ureq::get(&raw).set("User-Agent", "poe2-assistant/3.0").call() {
-        Ok(r) => r.into_string()?.trim().to_string(),
-        Err(ureq::Error::Status(c, _)) => bail!("Could not fetch build ({c})."),
-        Err(e) => bail!("Could not fetch build: {e}"),
-    };
-    let ok = regex::Regex::new(r"^[A-Za-z0-9_\-+/=\s]+$").unwrap();
-    if !ok.is_match(&text) || text.len() < 50 {
-        bail!("Link did not return a PoB code.");
-    }
-    Ok(text)
-}
-pub fn is_link(s: &str) -> bool {
-    let t = s.trim();
-    (t.starts_with("http://") || t.starts_with("https://")) && !t.contains('\n')
-}

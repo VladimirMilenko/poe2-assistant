@@ -632,6 +632,27 @@ function Bridge.exportXML()
 	return { xml = build:SaveDB("code") }
 end
 
+-- Uniques wearable at a.level (gear only: no jewels, flasks, charms), for the "uniques worth getting" finder.
+function Bridge.uniques(a)
+	local out = {}
+	local skip = { Jewel = true, Flask = true, Charm = true, Relic = true, Tablet = true, Waystone = true, SoulCore = true }
+	for ty, list in pairs(data.uniques or {}) do
+		if not skip[ty] then
+			for _, raw in pairs(list) do
+				local ok, item = pcall(function() return new("Item"):Item(raw, "UNIQUE", true) end)
+				if ok and item and item.base and item.name then
+					local req = (item.requirements and item.requirements.level) or (item.base.req and item.base.req.level) or 0
+					if req <= (a.level or 100) then
+						out[#out + 1] = { name = item.title or item.name, base = item.baseName or "", type = item.base.type or ty, req = req, raw = raw }
+					end
+				end
+			end
+		end
+	end
+	table.sort(out, function(x, y) return x.req > y.req end)
+	return out
+end
+
 function Bridge.parseItem(a)
 	local item, err = newItem(a.raw)
 	if not item then return { error = err } end

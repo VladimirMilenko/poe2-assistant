@@ -93,6 +93,16 @@ pub fn category(ty: &str, sub: &str) -> Option<&'static str> {
 
 /// Trade search for the slot's realistic rare. Returns the URL (open it in the browser).
 pub fn search_url(slot: &EngineSlot, level: f64, league: &str, ids: &HashMap<String, String>) -> Option<String> {
+    let query = slot_query(slot, level, ids)?;
+    Some(format!(
+        "https://www.pathofexile.com/trade2/search/poe2/{}?q={}",
+        urlencoding::encode(if league.is_empty() { "Standard" } else { league }),
+        urlencoding::encode(&query.to_string())
+    ))
+}
+
+/// The trade query for a slot's realistic rare: its category, wearable at `level`, at least half its mods at decent rolls.
+pub fn slot_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) -> Option<Value> {
     let ideal = slot.ideal.as_ref()?;
     let mut filters = vec![];
     for a in &ideal.affixes {
@@ -125,11 +135,29 @@ pub fn search_url(slot: &EngineSlot, level: f64, league: &str, ids: &HashMap<Str
     if need == 0 {
         query["query"]["stats"] = json!([{ "type": "and", "filters": [] }]);
     }
-    Some(format!(
-        "https://www.pathofexile.com/trade2/search/poe2/{}?q={}",
-        urlencoding::encode(if league.is_empty() { "Standard" } else { league }),
-        urlencoding::encode(&query.to_string())
-    ))
+    Some(query)
+}
+
+/// POST a search; returns (query id, total, result hashes). Rate limits and errors come back as readable messages.
+pub fn search(league: &str, q: &Value) -> Result<(String, u64, Vec<String>)> {
+    let lg = urlencoding::encode(if league.is_empty() { "Standard" } else { league }).to_string();
+    let url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{lg}");
+    let body = q.to_string();
+    let r: Value = paced("search", || trade_call(ureq::post(&url)).set("Content-Type", "application/json").send_string(&body))?.into_json()?;
+    let hashes = r["result"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    Ok((r["id"].as_str().unwrap_or("").to_string(), r["total"].as_u64().unwrap_or(0), hashes))
+}
+/// Fetch listings (at most 10 hashes per call): the raw `result` entries (item + listing).
+pub fn fetch(id: &str, hashes: &[String]) -> Result<Vec<Value>> {
+    if hashes.is_empty() {
+        return Ok(vec![]);
+    }
+    let url = format!("https://www.pathofexile.com/api/trade2/fetch/{}?query={id}&realm=poe2", hashes.iter().take(10).cloned().collect::<Vec<_>>().join(","));
+    let f: Value = paced("fetch", || trade_call(ureq::get(&url)).call())?.into_json()?;
+    Ok(f["result"].as_array().cloned().unwrap_or_default().into_iter().filter(|v| !v.is_null()).collect())
+}
+pub fn listing_url(league: &str, id: &str) -> String {
+    format!("https://www.pathofexile.com/trade2/search/poe2/{}/{id}", urlencoding::encode(if league.is_empty() { "Standard" } else { league }))
 }
 
 /// What similar items are listed for on the trade site right now.
@@ -185,32 +213,139 @@ fn trade_call(req: ureq::Request) -> ureq::Request {
     req.set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(20))
 }
 
+/// Pacing for the trade API. Each response says its limits ("X-Rate-Limit-Ip: 5:10:60,15:60:300" = 5 per 10 s,
+/// 15 per 60 s) and how much of them is used, counting the browser too ("X-Rate-Limit-Ip-State: 3:10:0,..").
+/// Before a request we wait until every window has room, so long jobs (shopping list) never hit a lockout.
+mod pace {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Lane {
+        rules: Vec<(usize, u64)>,
+        sent: VecDeque<Instant>,
+        /// the server's own count at the last response, per window
+        state: Vec<(usize, u64, Instant)>,
+        locked_until: Option<Instant>,
+    }
+    static LANES: Mutex<Option<HashMap<&'static str, Lane>>> = Mutex::new(None);
+
+    fn parse(h: &str) -> Vec<(usize, u64, u64)> {
+        h.split(',').filter_map(|r| {
+            let mut p = r.trim().split(':').map(|x| x.parse::<u64>().ok());
+            Some((p.next()?? as usize, p.next()??, p.next().flatten().unwrap_or(0)))
+        }).collect()
+    }
+
+    /// Block until a request on `lane` ("search" / "fetch") fits all known windows.
+    pub fn wait(lane: &'static str) {
+        loop {
+            let delay = {
+                let mut g = LANES.lock().unwrap();
+                let l = g.get_or_insert_with(HashMap::new).entry(lane).or_default();
+                let now = Instant::now();
+                let mut d = Duration::ZERO;
+                if let Some(u) = l.locked_until.filter(|u| *u > now) {
+                    d = u - now;
+                }
+                let rules = if l.rules.is_empty() { vec![(4, 10)] } else { l.rules.clone() };
+                for (max, period) in rules {
+                    let win = Duration::from_secs(period);
+                    // our own requests in the window; leave one spare for the user's browser
+                    let mine: Vec<&Instant> = l.sent.iter().filter(|t| now.duration_since(**t) < win).collect();
+                    if mine.len() + 1 >= max.max(2) {
+                        d = d.max(win.saturating_sub(now.duration_since(*mine[0])) + Duration::from_millis(300));
+                    }
+                    // the server's count (includes requests we didn't make)
+                    if let Some((used, _, at)) = l.state.iter().find(|s| s.1 == period) {
+                        if used + 1 >= max && now.duration_since(*at) < win {
+                            d = d.max(win.saturating_sub(now.duration_since(*at)) + Duration::from_millis(300));
+                        }
+                    }
+                }
+                if d.is_zero() {
+                    l.sent.push_back(now);
+                    while l.sent.len() > 64 {
+                        l.sent.pop_front();
+                    }
+                }
+                d
+            };
+            if delay.is_zero() {
+                return;
+            }
+            std::thread::sleep(delay.min(Duration::from_secs(90)));
+        }
+    }
+
+    /// Learn the limits from a response (success or 429).
+    pub fn learn(lane: &'static str, rules: Option<&str>, state: Option<&str>, retry_after: Option<&str>) {
+        let mut g = LANES.lock().unwrap();
+        let l = g.get_or_insert_with(HashMap::new).entry(lane).or_default();
+        let now = Instant::now();
+        if let Some(r) = rules {
+            let p = parse(r);
+            if !p.is_empty() {
+                l.rules = p.iter().map(|x| (x.0, x.1)).collect();
+            }
+        }
+        if let Some(s) = state {
+            l.state = parse(s).into_iter().map(|(used, period, _)| (used, period, now)).collect();
+        }
+        if let Some(secs) = retry_after.and_then(|r| r.trim().parse::<u64>().ok()) {
+            l.locked_until = Some(now + Duration::from_secs(secs));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn parses_limits() {
+        assert_eq!(parse("5:10:60,15:60:300"), vec![(5, 10, 60), (15, 60, 300)]);
+    }
+}
+
+/// Send a trade API request with pacing; 429s say how long to wait.
+fn paced(lane: &'static str, send: impl FnOnce() -> Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
+    pace::wait(lane);
+    let learn = |r: &ureq::Response| {
+        if std::env::var("POE2_TRADE_DEBUG").is_ok() {
+            eprintln!("[trade {lane}] {} policy={:?} rules={:?} state={:?} retry={:?}", r.status(), r.header("x-rate-limit-policy"), r.header("x-rate-limit-ip"), r.header("x-rate-limit-ip-state"), r.header("retry-after"));
+        }
+        pace::learn(lane, r.header("x-rate-limit-ip"), r.header("x-rate-limit-ip-state"), r.header("retry-after"))
+    };
+    match send() {
+        Ok(r) => {
+            learn(&r);
+            Ok(r)
+        }
+        Err(ureq::Error::Status(429, r)) => {
+            learn(&r);
+            let secs = r.header("retry-after").and_then(|x| x.parse::<u64>().ok()).unwrap_or(60);
+            anyhow::bail!("The trade site is busy (rate limit) — try again in {}.", if secs >= 90 { format!("{} minutes", (secs + 59) / 60) } else { format!("{secs} seconds") })
+        }
+        Err(ureq::Error::Status(c, r)) => {
+            learn(&r);
+            anyhow::bail!("Trade site said {c}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>())
+        }
+        Err(e) => anyhow::bail!("Couldn't reach the trade site: {e}"),
+    }
+}
+
 /// Search the trade site for items like `raw` and read the cheapest listings (2 requests).
 pub fn price_check(raw: &str, gd: &crate::engine::GameData, league: &str) -> Result<PriceInfo> {
     let item = crate::engine::parse_item(raw, gd).ok_or_else(|| anyhow::anyhow!("Couldn't read that item."))?;
     let ids = stat_ids()?;
     let (q, basis) = similar_query(&item, gd, &ids);
-    let league = if league.is_empty() { "Standard" } else { league };
-    let lg = urlencoding::encode(league).to_string();
-    let r: Value = match trade_call(ureq::post(&format!("https://www.pathofexile.com/api/trade2/search/poe2/{lg}"))).set("Content-Type", "application/json").send_string(&q.to_string()) {
-        Ok(r) => r.into_json()?,
-        Err(ureq::Error::Status(429, _)) => anyhow::bail!("The trade site is busy (rate limit) — try again in a minute."),
-        Err(ureq::Error::Status(c, r)) => anyhow::bail!("Trade site said {c}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
-        Err(e) => anyhow::bail!("Couldn't reach the trade site: {e}"),
-    };
-    let id = r["id"].as_str().unwrap_or("").to_string();
-    let total = r["total"].as_u64().unwrap_or(0);
-    let hashes: Vec<&str> = r["result"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).take(10).collect();
+    let (id, total, hashes) = search(league, &q)?;
     let mut prices = vec![];
-    if !hashes.is_empty() {
-        let f: Value = trade_call(ureq::get(&format!("https://www.pathofexile.com/api/trade2/fetch/{}?query={id}&realm=poe2", hashes.join(",")))).call()?.into_json()?;
-        for l in f["result"].as_array().into_iter().flatten() {
-            let p = &l["listing"]["price"];
-            if let (Some(a), Some(c)) = (p["amount"].as_f64(), p["currency"].as_str()) {
-                prices.push((a, c.to_string()));
-            }
+    for l in fetch(&id, &hashes[..hashes.len().min(10)])? {
+        let p = &l["listing"]["price"];
+        if let (Some(a), Some(c)) = (p["amount"].as_f64(), p["currency"].as_str()) {
+            prices.push((a, c.to_string()));
         }
     }
+    let lg = urlencoding::encode(if league.is_empty() { "Standard" } else { league }).to_string();
     Ok(PriceInfo { total, prices, url: format!("https://www.pathofexile.com/trade2/search/poe2/{lg}/{id}"), basis })
 }
 

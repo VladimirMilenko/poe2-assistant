@@ -41,9 +41,17 @@ pub fn ms_of(s: &Stats) -> f64 {
         1.0
     }
 }
-/// value of a change = ln(DPS ratio) + 0.8·ln(EHP ratio) + 1.5·Δmovement speed (≈ % gain, scale-free)
+/// How much tankiness counts against damage: 0.8 normally, 1.6 in hardcore (one death ends the character).
+static TANK_WEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(80);
+pub fn tank_weight() -> f64 {
+    TANK_WEIGHT.load(std::sync::atomic::Ordering::Relaxed) as f64 / 100.0
+}
+pub fn set_hardcore(on: bool) {
+    TANK_WEIGHT.store(if on { 160 } else { 80 }, std::sync::atomic::Ordering::Relaxed);
+}
+/// value of a change = ln(DPS ratio) + w·ln(EHP ratio) + 1.5·Δmovement speed (≈ % gain, scale-free; w = tank_weight)
 pub fn value_of(after: &Stats, before: &Stats) -> f64 {
-    ((dps_of(after) + 1.0) / (dps_of(before) + 1.0)).ln() + 0.8 * ((ehp_of(after) + 1.0) / (ehp_of(before) + 1.0)).ln() + 1.5 * (ms_of(after) - ms_of(before))
+    ((dps_of(after) + 1.0) / (dps_of(before) + 1.0)).ln() + tank_weight() * ((ehp_of(after) + 1.0) / (ehp_of(before) + 1.0)).ln() + 1.5 * (ms_of(after) - ms_of(before))
 }
 
 pub fn damage_shares(c: &CombatProfile) -> BTreeMap<String, f64> {

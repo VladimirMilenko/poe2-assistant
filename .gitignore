@@ -1,5 +1,3 @@
-node_modules/
-dist/
 vendor/
 .cache/
 config.local.json

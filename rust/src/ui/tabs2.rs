@@ -403,6 +403,49 @@ impl MainView {
             })))
             .child(update_status)
             .child(muted("Your settings, the downloaded Path of Building and your history are kept when the app updates."))
+            .child(title("How you play"))
+            .child(muted(format!(
+                "Your league{} decides by default. Solo self-found hides trade (prices, shopping list) and leads with crafting; hardcore counts tankiness twice as much in every recommendation.",
+                s.league_name.as_ref().map(|l| format!(" ({l})")).unwrap_or_default()
+            )))
+            .child({
+                let ssf_auto = s.league_name.as_deref().map_or(false, |l| l.contains("SSF"));
+                let hc_auto = s.league_name.as_deref().map_or(false, |l| l.contains("Hardcore") || l.starts_with("HC"));
+                let (ssf, hc) = (s.st.ssf, s.st.hardcore);
+                let st1 = store.clone();
+                let mk = move |id: &'static str, label: String, sel: bool, ssf_v: Option<Option<bool>>, hc_v: Option<Option<bool>>| {
+                    let st = st1.clone();
+                    Button::new(id).xsmall().when(sel, |b| b.primary()).when(!sel, |b| b.ghost()).label(label).on_click(move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            let ssf = ssf_v.unwrap_or(s.st.ssf);
+                            let hc = hc_v.unwrap_or(s.st.hardcore);
+                            s.set_play_mode(ssf, hc, cx);
+                        })
+                    })
+                };
+                col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(div().w(px(90.)).text_sm().text_color(c(MUTED)).child("Trading"))
+                            .child(mk("pm-ssf-auto", format!("From league ({})", if ssf_auto { "SSF" } else { "trade" }), ssf.is_none(), Some(None), None))
+                            .child(mk("pm-trade", "Trade".into(), ssf == Some(false), Some(Some(false)), None))
+                            .child(mk("pm-ssf", "Solo self-found".into(), ssf == Some(true), Some(Some(true)), None)),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(div().w(px(90.)).text_sm().text_color(c(MUTED)).child("Deaths"))
+                            .child(mk("pm-hc-auto", format!("From league ({})", if hc_auto { "hardcore" } else { "softcore" }), hc.is_none(), None, Some(None)))
+                            .child(mk("pm-sc", "Softcore".into(), hc == Some(false), None, Some(Some(false))))
+                            .child(mk("pm-hc", "Hardcore".into(), hc == Some(true), None, Some(Some(true)))),
+                    )
+            })
+            .child(gpui_kit::component::switch::Switch::new("up-alert").checked(s.st.upgrade_alert).label("Chime and flash the overlay when a copied item is an upgrade").on_click(on(&store, |s, cx| {
+                s.st.upgrade_alert = !s.st.upgrade_alert;
+                s.save(cx);
+            })))
             .child(title("Windows"))
             .child(gpui_kit::component::switch::Switch::new("autostart").checked(autostart).label("Start with Windows (in the tray)").on_click(on(&store, move |s, cx| {
                 match crate::winsys::set_autostart(!autostart) {

@@ -198,6 +198,18 @@ pub struct CombatReq {
     pub mode: String,
     pub overrides: BTreeMap<String, bool>,
 }
+#[derive(Clone, Debug, Deserialize)]
+pub struct UniqueInfo {
+    pub name: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(rename = "type", default)]
+    pub ty: String,
+    #[serde(default)]
+    pub req: f64,
+    pub raw: String,
+}
+
 /// What to analyze. `character_json` = synced account character (PoE API JSON).
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Request {
@@ -277,6 +289,12 @@ impl Assistant {
             bail!("stale");
         }
         self.pob.call("compare", json!({ "raw": raw }))
+    }
+
+    /// Uniques wearable at `level` (PoB's unique database).
+    pub fn uniques(&self, level: f64) -> Result<Vec<UniqueInfo>> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.pob.call("uniques", json!({ "level": level }))
     }
 
     /// Passive tree layout (from PoB's tree data), cached.

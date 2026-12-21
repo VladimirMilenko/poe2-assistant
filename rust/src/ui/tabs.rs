@@ -268,6 +268,9 @@ impl MainView {
         if let Some(ch) = &s.check {
             out = out.child(verdict_card(ch, s, &store, true));
         }
+        if let Some((w, _, _)) = &s.way {
+            out = out.child(waystone_card(w, true));
+        }
         if !s.st.history.is_empty() {
             let mut h = card().child(title("Recently checked"));
             for (i, e) in s.st.history.iter().enumerate().take(15) {
@@ -378,10 +381,13 @@ impl MainView {
             Err(e) => return e,
         };
         let you = a.you();
+        let shop = self.shop_card(cx);
+        let uniq = self.uniques_card(cx);
         let values = slot_values(&a);
         let s = self.store.read(cx);
         let store = self.store.clone();
         let trade_busy = s.trade_busy.clone();
+        let ssf = s.ssf_mode();
         let slot_art: std::collections::HashMap<&str, Option<std::path::PathBuf>> = SLOTS
             .iter()
             .map(|sl| (*sl, you.details.items.get(*sl).and_then(|it| s.art_for(&[it.summary.display_name().as_str(), it.summary.base_name.as_str()]))))
@@ -405,7 +411,7 @@ impl MainView {
             );
         }
         weights = weights.child(list_);
-        let mut out = col().gap_4();
+        let out = col().gap_4().child(shop).child(uniq);
         let mut out = out.child(col().gap_1().child(h2("Your slots")).child(muted(format!(
             "\"Look for\" is what a normal rare at level {} would roll for your build, measured by Path of Building.",
             you.state.level
@@ -491,7 +497,7 @@ impl MainView {
                 }
                 // actions
                 let mut actions = row().gap_2();
-                if e.ideal.is_some() {
+                if e.ideal.is_some() && !ssf {
                     let sl = slot.to_string();
                     actions = actions.child(
                         Button::new(SharedString::from(format!("trade-{slot}")))
@@ -548,6 +554,145 @@ impl MainView {
     }
 
     /// Charms and flasks: what you run, the charm slots you have, charms against what threatens you, bigger flasks.
+    /// Shopping list: what to buy on trade with your budget, ranked by gain per Exalted Orb.
+    fn shop_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let store = self.store.clone();
+        if s.ssf_mode() {
+            return div().into_any_element();
+        }
+        let budget = s.st.shop_budget;
+        let mut chips = row().gap_1();
+        for b in [5.0, 10.0, 25.0, 50.0, 100.0] {
+            let sel = (budget - b).abs() < 0.01;
+            chips = chips.child(
+                Button::new(SharedString::from(format!("budget-{b}")))
+                    .xsmall()
+                    .when(sel, |x| x.primary())
+                    .when(!sel, |x| x.ghost())
+                    .label(format!("{b:.0}"))
+                    .on_click(on(&store, move |s, cx| {
+                        s.st.shop_budget = b;
+                        s.save(cx);
+                    })),
+            );
+        }
+        let mut cardx = card()
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(row().gap_3().child(icon(Ico::Coins, 18., c(GOLD))).child(col().gap_0p5().child(h2("Shopping list")).child(muted("Upgrades listed on trade now, tried on your character — best gain per Exalted Orb first."))))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().text_xs().text_color(c(FAINT)).child("Budget"))
+                            .child(chips)
+                            .child(div().text_xs().text_color(c(FAINT)).child("Exalted"))
+                            .child(Button::new("shop-go").small().primary().icon(Ico::ShoppingCart).label(if s.shop_busy { "Searching…" } else { "Find buys" }).disabled(s.shop_busy).on_click(on(&store, |s, cx| s.find_buys(cx)))),
+                    ),
+            );
+        if s.shop_busy {
+            cardx = cardx.child(row().gap_2().child(Spinner::new().small()).child(muted("Searching the trade site slot by slot and testing listings with Path of Building — about a minute.")));
+        }
+        match &s.shop {
+            Some(Err(e)) => cardx = cardx.child(div().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
+            Some(Ok(p)) => {
+                if p.best.is_empty() {
+                    cardx = cardx.child(muted(format!("No upgrades under {:.0} Exalted in the {} slots searched. Try a bigger budget.", p.budget, p.searched.len())));
+                } else {
+                    let spent: f64 = p.pick.iter().map(|b| b.price).sum();
+                    cardx = cardx.child(
+                        div()
+                            .text_sm()
+                            .text_color(c(TEXT))
+                            .child(format!("With {:.0} Exalted: buy {} for {} Exalted in total.", p.budget, list(&p.pick.iter().map(|b| slot_name(&b.slot)).collect::<Vec<_>>()), trim_num(spent))),
+                    );
+                    let mut rows = col().gap_0();
+                    for (i, b) in p.best.iter().enumerate() {
+                        let picked = p.pick.iter().any(|x| x.slot == b.slot);
+                        let whisper = b.whisper.clone();
+                        let url = b.url.clone();
+                        rows = rows.child(
+                            row()
+                                .gap_3()
+                                .py_2p5()
+                                .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
+                                .child(div().w(px(18.)).flex_none().child(if picked { icon(Ico::CircleCheck, 15., tone(Tone::Green)).into_any_element() } else { div().into_any_element() }))
+                                .child(div().w(px(96.)).flex_none().text_xs().text_color(c(FAINT)).child(cap(&slot_name(&b.slot))))
+                                .child(col().gap_0p5().flex_1().min_w_0().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
+                                .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
+                                .child(
+                                    Button::new(SharedString::from(format!("wh-{i}")))
+                                        .xsmall()
+                                        .outline()
+                                        .icon(Ico::ClipboardCopy)
+                                        .label("Whisper")
+                                        .tooltip("Copy the message to the seller — paste it in the game chat")
+                                        .disabled(whisper.is_empty())
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
+                                )
+                                .child(Button::new(SharedString::from(format!("tr-{i}"))).xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open the search on the trade site").on_click(move |_, _, cx| cx.open_url(&url))),
+                        );
+                    }
+                    cardx = cardx.child(rows);
+                }
+                if !p.nothing.is_empty() {
+                    cardx = cardx.child(div().text_xs().text_color(c(FAINT)).child(format!("Nothing better under budget for: {}.", list(&p.nothing.iter().map(|x| slot_name(x)).collect::<Vec<_>>()))));
+                }
+            }
+            None => {}
+        }
+        cardx.into_any_element()
+    }
+
+    /// Uniques you can wear now that beat what you have, best first, with trade prices.
+    fn uniques_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let store = self.store.clone();
+        let ssf = s.ssf_mode();
+        let mut cardx = card().child(
+            row()
+                .justify_between()
+                .gap_3()
+                .child(row().gap_3().child(icon(Ico::Crown, 18., tone(Tone::Orange))).child(col().gap_0p5().child(h2("Uniques worth getting")).child(muted(if ssf { "Every unique you can wear now, tried on your character — the ones to look out for." } else { "Every unique you can wear now, tried on your character — the upgrades, with what they cost." }))))
+                .child(Button::new("uniq-go").small().outline().icon(Ico::Crown).label(if s.uniques_busy { "Trying uniques…" } else { "Find uniques" }).disabled(s.uniques_busy).on_click(on(&store, |s, cx| s.find_uniques(cx)))),
+        );
+        if s.uniques_busy {
+            cardx = cardx.child(row().gap_2().child(Spinner::new().small()).child(muted("Path of Building is trying each unique in your gear…")));
+        }
+        match &s.uniques {
+            Some(Err(e)) => cardx = cardx.child(div().text_sm().text_color(tone(Tone::Orange)).child(e.clone())),
+            Some(Ok(list)) if list.is_empty() => cardx = cardx.child(muted("No unique you can wear yet beats your gear.")),
+            Some(Ok(list)) => {
+                let mut rows = col().gap_0();
+                for (i, u) in list.iter().enumerate() {
+                    let url = u.url.clone();
+                    rows = rows.child(
+                        row()
+                            .gap_3()
+                            .py_2p5()
+                            .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
+                            .child(div().w(px(96.)).flex_none().text_xs().text_color(c(FAINT)).child(cap(&slot_name(&u.slot))))
+                            .child(col().gap_0p5().flex_1().min_w_0().child(row().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(Tone::Orange)).child(u.name.clone())).child(div().text_xs().text_color(c(FAINT)).child(format!("{} · level {}", u.base, u.req)))).child(div().text_xs().text_color(tone(Tone::Green)).child(u.impact.clone())))
+                            .when(!ssf, |r| {
+                                r.child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(match &u.price {
+                                    Some((a, cur)) => format!("{} {}", trim_num(*a), crate::trade::currency_name(cur)),
+                                    None if u.url.is_some() => "not listed".into(),
+                                    None => String::new(),
+                                }))
+                            })
+                            .when_some(url, |r, url| r.child(Button::new(SharedString::from(format!("ut-{i}"))).xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open on the trade site").on_click(move |_, _, cx| cx.open_url(&url)))),
+                    );
+                }
+                cardx = cardx.child(rows);
+            }
+            None => {}
+        }
+        cardx.into_any_element()
+    }
+
     fn utility_card(&self, a: &Analysis, cx: &mut Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
         let Some(misc) = s.misc.clone() else {
@@ -1175,7 +1320,7 @@ fn is_vendor_line(l: &str) -> bool {
 }
 
 /// What to do with a checked item: equip, keep, sell, craft on it or vendor it.
-fn decision(ch: &super::store::Check, v: &DropVerdict) -> (String, Tone, Ico, String) {
+fn decision(ch: &super::store::Check, v: &DropVerdict, ssf: bool) -> (String, Tone, Ico, String) {
     let rarity = ch.compare.item.rarity.as_str();
     let price = ch.price.as_ref().and_then(|p| p.as_ref().ok());
     // the 3rd-cheapest listing is a fairer price than the cheapest (often a typo or bait)
@@ -1193,6 +1338,9 @@ fn decision(ch: &super::store::Check, v: &DropVerdict) -> (String, Tone, Ico, St
     let craft_tip = ch.craft.iter().find(|c| !is_vendor_line(c));
     if let Some(t) = craft_tip {
         return ("Craft on it".into(), Tone::Violet, Ico::Hammer, t.clone());
+    }
+    if ssf {
+        return ("Salvage or vendor it".into(), Tone::Gray, Ico::Coins, "Solo self-found: salvage it for quality currency, or sell it for gold.".into());
     }
     if price.is_none() && matches!(rarity, "RARE" | "UNIQUE") {
         return ("Not for you — price check it before vendoring".into(), Tone::Yellow, Ico::ShoppingCart, "Rares and uniques sometimes sell well to other builds.".into());
@@ -1218,6 +1366,42 @@ fn trim_num(x: f64) -> String {
 }
 
 /// Verdict for a checked item (main window; the overlay has a compact version).
+/// Waystone check: verdict, rewards, and each mod rated against your character.
+pub fn waystone_card(w: &crate::waystone::WayReport, full: bool) -> Div {
+    let tn = w.tone;
+    let mut d = accent_card(tn)
+        .child(
+            row()
+                .gap_4()
+                .child(art_tile(None, Ico::Map, if full { 52. } else { 40. }))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(tone(tn)).child(w.verdict.clone()))
+                        .child(row().flex_wrap().child(div().text_sm().text_color(tone(Tone::Yellow)).child(w.way.name.clone())).when_some(w.way.tier, |r, t| r.child(pill(format!("Tier {t}"), Tone::Gray))).when(w.way.corrupted, |r| r.child(pill("Corrupted", Tone::Red)))),
+                ),
+        )
+        .child(div().text_sm().text_color(c(TEXT)).child(w.summary.clone()));
+    if !w.way.rewards.is_empty() {
+        d = d.child(row().flex_wrap().gap_1().children(w.way.rewards.iter().map(|(k, v)| pill(format!("{k} {v}"), Tone::Teal))));
+    }
+    let shown: Vec<&crate::waystone::ModRisk> = w.risks.iter().filter(|r| full || !matches!(r.tone, Tone::Gray | Tone::Green)).collect();
+    if !shown.is_empty() {
+        d = d.child(col().gap_2().pt_2().border_t_1().border_color(c(BORDER)).when(full, |c_| c_.child(eyebrow("Mods, for you"))).children(shown.into_iter().map(|r| {
+            row()
+                .items_start()
+                .gap_2()
+                .child(div().mt(px(5.)).child(dot(r.tone)))
+                .child(col().gap_0p5().flex_1().min_w_0().child(div().text_sm().text_color(c(TEXT)).child(r.text.clone())).child(div().text_xs().text_color(c(MUTED)).child(r.why.clone())))
+        })));
+    } else if w.way.mods.is_empty() {
+        d = d.child(muted("No mods — a plain run."));
+    }
+    d
+}
+
 pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, full: bool) -> Div {
     let Some(v) = &ch.verdict else { return card().child(text("Couldn't compare this item.")) };
     let (t, tn, arrow) = v.kind.text(&slot_name(&v.slot), v.req_level);
@@ -1244,7 +1428,7 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
         });
     if !full {
         // overlay: just the decision, one line
-        let (dt, dtn, dico, _) = decision(ch, v);
+        let (dt, dtn, dico, _) = decision(ch, v, s.ssf_mode());
         return d.child(row().gap_2().pt_1().border_t_1().border_color(c(BORDER)).child(icon(dico, 14., tone(dtn))).child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(dtn)).child(dt)));
     }
     if let Some(r) = v.vs_realistic {
@@ -1257,7 +1441,7 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
         d = d.child(row().child(muted(format!("In your {} instead:", slot_name(slot)))).child(muted(impact_text(alt))));
     }
     // what to do with it
-    let (dt, dtn, dico, dwhy) = decision(ch, v);
+    let (dt, dtn, dico, dwhy) = decision(ch, v, s.ssf_mode());
     let price: AnyElement = match (&ch.price, ch.price_busy) {
         (_, true) => row().child(Spinner::new()).child(muted("Looking up prices on the trade site…")).into_any_element(),
         (Some(Ok(p)), _) => {
@@ -1274,7 +1458,7 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
                 .into_any_element()
         }
         (Some(Err(e)), _) => row().child(muted(e.clone())).child(Button::new("price-retry").xsmall().ghost().label("Try again").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
-        (None, _) if matches!(ch.compare.item.rarity.as_str(), "RARE" | "UNIQUE" | "MAGIC") => row().child(Button::new("price").small().outline().icon(Ico::ShoppingCart).label("Price check").tooltip("Search the trade site for similar items (2 requests)").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
+        (None, _) if !s.ssf_mode() && matches!(ch.compare.item.rarity.as_str(), "RARE" | "UNIQUE" | "MAGIC") => row().child(Button::new("price").small().outline().icon(Ico::ShoppingCart).label("Price check").tooltip("Search the trade site for similar items (2 requests)").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
         _ => div().into_any_element(),
     };
     d = d.child(

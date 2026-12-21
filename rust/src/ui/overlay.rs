@@ -77,8 +77,12 @@ impl OverlayView {
                         interactive = want;
                         native::set_click_through(v.hwnd, !want);
                     }
-                    // the verdict card hides by itself after a while
+                    // the verdict card hides by itself after a while; an upgrade flash animates for 1.6 s
                     let visible = v.verdict_visible(cx);
+                    let flashing = v.store.read(cx).flash_at.map_or(false, |t| t.elapsed() < Duration::from_millis(1700));
+                    if flashing {
+                        cx.notify();
+                    }
                     if visible != v.verdict_was_visible {
                         v.verdict_was_visible = visible;
                         cx.notify();
@@ -95,9 +99,9 @@ impl OverlayView {
 
     fn verdict_visible(&self, cx: &App) -> bool {
         let s = self.store.read(cx);
+        let recent = |at: std::time::Instant| at.elapsed() < Duration::from_secs(VERDICT_SECS) && self.dismissed.map_or(true, |d| d < at);
         s.overlay_visible
-            && (s.checking
-                || s.check.as_ref().map_or(false, |c| c.from_game && c.at.elapsed() < Duration::from_secs(VERDICT_SECS) && self.dismissed.map_or(true, |d| d < c.at)))
+            && (s.checking || s.check.as_ref().map_or(false, |c| c.from_game && recent(c.at)) || s.way.as_ref().map_or(false, |w| w.2 && recent(w.1)))
     }
 
     /// Card header: drag anywhere on it; ✕ hides the HUD / dismisses the item card.
@@ -310,12 +314,23 @@ impl Render for OverlayView {
         if self.verdict_visible(cx) {
             let s = store.read(cx);
             let (x, y) = s.st.verdict_pos.unwrap_or((f32::from(vp.width) / 2.0 - 180.0, 90.0));
-            let accent = s.check.as_ref().and_then(|ch| ch.verdict.as_ref()).filter(|_| !s.checking).map_or(GOLD, |v| tone_hex(v.kind.text("", v.req_level).1));
-            let title_el = row().gap_2().child(icon(Ico::ScanSearch, 14., c(accent))).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child("ITEM CHECK")).into_any_element();
+            let way = s.way.as_ref().filter(|w| w.2).map(|w| &w.0);
+            let accent = match way {
+                Some(w) => tone_hex(w.tone),
+                None => s.check.as_ref().and_then(|ch| ch.verdict.as_ref()).filter(|_| !s.checking).map_or(GOLD, |v| tone_hex(v.kind.text("", v.req_level).1)),
+            };
+            let title_el = row().gap_2().child(icon(if way.is_some() { Ico::Map } else { Ico::ScanSearch }, 14., c(accent))).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child(if way.is_some() { "WAYSTONE CHECK" } else { "ITEM CHECK" })).into_any_element();
             let mut v = glass(360., accent).absolute().left(px(x)).top(px(y)).child(rect_tracker(self.verdict_rect.clone()));
+            // upgrade found in game: three soft pulses of the border and a glow
+            if let Some(t) = s.flash_at.filter(|t| t.elapsed() < Duration::from_millis(1600)) {
+                let k = (t.elapsed().as_secs_f32() * std::f32::consts::PI * 2.0 / 0.53).sin().abs() * (1.0 - t.elapsed().as_secs_f32() / 1.6);
+                v = v.border_2().border_color(ca(tone_hex(Tone::Green), 0.35 + 0.65 * k)).shadow(vec![BoxShadow { color: ca(tone_hex(Tone::Green), 0.55 * k), offset: point(px(0.), px(0.)), blur_radius: px(24.), spread_radius: px(4.), inset: false }]);
+            }
             let mut body = div().flex().flex_col().gap_2().px_3().pt_2().pb_3().child(self.header(Card::Verdict, title_el, cx));
             let s = store.read(cx);
-            if s.checking {
+            if let Some(w) = s.way.as_ref().filter(|w| w.2) {
+                body = body.child(super::tabs::waystone_card(&w.0, false).p_0().border_0().bg(ca(0, 0.0)));
+            } else if s.checking {
                 body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 13., c(FAINT))).child(muted("Checking the item…")));
             } else if let Some(ch) = &s.check {
                 body = body.child(verdict_card(ch, s, &store, false).p_0().border_0().bg(ca(0, 0.0)));

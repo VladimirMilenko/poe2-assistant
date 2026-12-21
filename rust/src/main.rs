@@ -11,6 +11,7 @@ mod assess;
 mod art;
 mod assistant;
 mod buildfile;
+mod buildsites;
 mod clientlog;
 mod coach;
 mod combat;
@@ -23,6 +24,8 @@ mod trade;
 mod update;
 mod engine;
 mod extras;
+mod shop;
+mod waystone;
 mod selfupdate;
 mod winsys;
 mod model;
@@ -170,7 +173,8 @@ mod selftest {
         println!("points: {:?}", crate::journey::points_check(&a, "3", &Default::default()).map(|p| (p.allocated, p.from_level, p.unspent, p.maybe_missed.len())));
         println!("max hits: {:?}", ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|k| a.you().state.stats.get(&format!("{k}MaximumHitTaken"))));
         println!("post-mortem: {:?}", crate::journey::post_mortem(&a, Some(36)));
-        if let Some(gd) = s.assistant.gd.read().unwrap().clone() {
+        let gd = s.assistant.gd.read().unwrap().clone();
+        if let Some(gd) = gd {
             let f = crate::filter::blocks(&a, &gd, true);
             println!("filter: {} blocks, {} bytes", f.matches("\nShow").count() + f.matches("\nHide").count() + usize::from(f.starts_with("Show")), f.len());
             if f.is_empty() {
@@ -229,13 +233,42 @@ mod selftest {
             println!("batch split: {n} items from 3 pasted");
         }
         if std::env::args().any(|x| x == "--net") {
-            fails += net_checks(&a);
-            if let (Some(gd), Some((_, it))) = (s.assistant.gd.read().unwrap().clone(), a.you().details.items.iter().find(|(_, i)| i.summary.rarity == "RARE")) {
+            if std::env::var("POE2_SHOP_ONLY").is_err() {
+                fails += net_checks(&a);
+            }
+            let gd = s.assistant.gd.read().unwrap().clone(); // (no lock held below: the analysis may need to write it)
+            if let (Some(gd), Some((_, it))) = (gd, a.you().details.items.iter().find(|(_, i)| i.summary.rarity == "RARE")) {
                 let league = std::env::var("POE2_LEAGUE").unwrap_or_else(|_| crate::trade::current_league());
                 match crate::trade::price_check(&it.raw, &gd, &league) {
                     Ok(p) => println!("price check ({league}): {} listed ({}), cheapest {:?}", p.total, p.basis, p.prices.iter().take(5).collect::<Vec<_>>()),
                     Err(e) => {
                         println!("FAIL price check: {e:#}");
+                        fails += 1;
+                    }
+                }
+                let t = std::time::Instant::now();
+                match crate::shop::uniques(&s.assistant, &req, &league, true) {
+                    Ok(u) => {
+                        println!("uniques ({} ms): {}", t.elapsed().as_millis(), u.len());
+                        for p in &u {
+                            println!("  u {:<28} {:<10} lvl {:>2}  {}  {:?} ({} listed)", p.name, p.slot, p.req, p.impact, p.price, p.listed);
+                        }
+                    }
+                    Err(e) => {
+                        println!("FAIL uniques: {e:#}");
+                        fails += 1;
+                    }
+                }
+                let t = std::time::Instant::now();
+                match crate::shop::build(&s.assistant, &req, 10.0, &league) {
+                    Ok(p) => {
+                        println!("shop (10 ex, {} ms): searched {:?}, nothing in {:?}, stopped {:?}", t.elapsed().as_millis(), p.searched, p.nothing, p.stopped);
+                        for b in &p.best {
+                            println!("  {} {:<10} {:>5} ex  {:.3}/ex  {} — {}{}", if p.pick.iter().any(|x| x.slot == b.slot) { "✓" } else { " " }, b.slot, b.price, b.per_ex(), b.name, b.impact, if b.whisper.is_empty() { " (no whisper)" } else { "" });
+                        }
+                    }
+                    Err(e) => {
+                        println!("FAIL shop: {e:#}");
                         fails += 1;
                     }
                 }
@@ -263,19 +296,13 @@ mod selftest {
                     let Some(url) = crate::trade::search_url(e, a.level(), &std::env::var("POE2_LEAGUE").unwrap_or("Standard".into()), &ids) else { continue };
                     let q = urlencoding::decode(url.split("?q=").nth(1).unwrap()).unwrap().to_string();
                     let n = serde_json::from_str::<serde_json::Value>(&q).unwrap()["query"]["stats"][0]["filters"].as_array().map_or(0, |f| f.len());
-                    let r = ureq::post(&format!("https://www.pathofexile.com/api/trade2/search/poe2/{}", urlencoding::encode(&std::env::var("POE2_LEAGUE").unwrap_or("Standard".into())))).set("User-Agent", "poe2-assistant/3.0").set("Content-Type", "application/json").send_string(&q);
-                    match r {
-                        Ok(r) => {
-                            let v: serde_json::Value = r.into_json().unwrap_or_default();
-                            println!("  trade {slot}: accepted ({n} mod filters) — {} results, id {}", v["total"], v["id"]);
-                        }
-                        Err(ureq::Error::Status(c, r)) => {
-                            println!("  FAIL trade {slot}: {c} {}", r.into_string().unwrap_or_default());
+                    match crate::trade::search(&std::env::var("POE2_LEAGUE").unwrap_or("Standard".into()), &serde_json::from_str(&q).unwrap()) {
+                        Ok((id, total, _)) => println!("  trade {slot}: accepted ({n} mod filters) — {total} results, id {id}"),
+                        Err(e) => {
+                            println!("  FAIL trade {slot}: {e:#}");
                             fails += 1;
                         }
-                        Err(e) => println!("  trade {slot}: network error {e}"),
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1500)); // be gentle with the trade API
                 }
             }
             Err(e) => println!("trade stats: {e:#}"),
