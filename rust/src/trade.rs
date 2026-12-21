@@ -148,6 +148,13 @@ pub fn slot_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) 
 /// by the stat worth the most to this character (weights from the engine) instead of by price, within `budget`
 /// Exalted Orbs. (Weighted sums would rank better, but the site only allows them to logged-in website sessions.)
 pub fn ranked_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>, budget: f64) -> Option<Value> {
+    // logged in: the real weighted search
+    if crate::config::trade_session().is_some() {
+        if let Some(mut q) = weighted_query(slot, level, ids) {
+            q["query"]["filters"]["trade_filters"] = json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
+            return Some(q);
+        }
+    }
     let ideal = slot.ideal.as_ref()?;
     let mut best: Option<(f64, String)> = None;
     for a in &ideal.affixes {
@@ -206,7 +213,8 @@ pub fn search_fetch(league: &str, q: &Value, n: usize) -> Result<(String, u64, V
     type Entry = (Instant, String, u64, Vec<Value>);
     static CACHE: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let key = format!("{league}|{n}|{q}");
+    // logged-in listings carry tokens: keep them apart from anonymous ones
+    let key = format!("{}|{league}|{n}|{q}", crate::config::trade_session().is_some());
     if let Some((at, id, total, ls)) = cache.lock().unwrap().get(&key) {
         if at.elapsed() < Duration::from_secs(15 * 60) {
             return Ok((id.clone(), *total, ls.clone()));
@@ -336,7 +344,47 @@ pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, i
 }
 
 fn trade_call(req: ureq::Request) -> ureq::Request {
-    req.set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(20))
+    let req = req.set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(20));
+    // logged in: listings carry whisper / travel tokens, and the site allows more (weighted searches, higher limits)
+    match crate::config::trade_session() {
+        Some(s) => req.set("Cookie", &format!("POESESSID={s}")),
+        None => req,
+    }
+}
+
+/// What the trade site's Whisper / Travel to Hideout buttons do: hand the listing's token back to the site, which then
+/// sends the whisper in game (or takes you to the seller's hideout). Needs your website session.
+pub fn use_token(token: &str) -> Result<()> {
+    if crate::config::trade_session().is_none() {
+        anyhow::bail!("Add your pathofexile.com session in Setup first.");
+    }
+    let body = json!({ "token": token }).to_string();
+    let r = paced("whisper", || {
+        trade_call(ureq::post("https://www.pathofexile.com/api/trade2/whisper"))
+            .set("Content-Type", "application/json")
+            .set("X-Requested-With", "XMLHttpRequest")
+            .set("Origin", "https://www.pathofexile.com")
+            .send_string(&body)
+    });
+    match r {
+        Ok(resp) => {
+            let v: Value = resp.into_json().unwrap_or(Value::Null);
+            if let Some(e) = v["error"]["message"].as_str() {
+                anyhow::bail!("{e}");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let m = format!("{e:#}");
+            if m.contains("401") || m.contains("403") {
+                anyhow::bail!("The trade site didn't accept your session — it may have expired. Paste a fresh POESESSID in Setup.");
+            }
+            if m.contains("must be in game") || m.contains("offline") {
+                anyhow::bail!("Log into the game first — the site sends the whisper from your character.");
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Pacing for the trade API. Each response says its limits ("X-Rate-Limit-Ip: 5:10:60,15:60:300" = 5 per 10 s,

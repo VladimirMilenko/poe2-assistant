@@ -578,7 +578,7 @@ impl MainView {
                         if let Some(line) = crate::uniqueloss::for_slot(&a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l)) {
                             cardx = cardx.child(row().items_start().gap_2().child(icon(Ico::CircleAlert, 14., tone(Tone::Orange))).child(div().flex_1().min_w_0().text_sm().text_color(tone(Tone::Orange)).child(line)));
                         }
-                        cardx = cardx.child(slot_find_list(f, slot))
+                        cardx = cardx.child(slot_find_list(f, slot, &store, s.session_present))
                     }
                     None => {}
                 }
@@ -672,8 +672,6 @@ impl MainView {
                     let mut rows = col().gap_0();
                     for (i, b) in p.best.iter().enumerate() {
                         let picked = p.pick.iter().any(|x| x.slot == b.slot);
-                        let whisper = b.whisper.clone();
-                        let url = b.seller_url.clone();
                         rows = rows.child(
                             row()
                                 .gap_3()
@@ -683,17 +681,7 @@ impl MainView {
                                 .child(div().w(px(96.)).flex_none().text_xs().text_color(c(FAINT)).child(cap(&slot_name(&b.slot))))
                                 .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
                                 .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
-                                .child(
-                                    Button::new(SharedString::from(format!("wh-{i}"))).cursor_pointer()
-                                        .xsmall()
-                                        .outline()
-                                        .icon(Ico::ClipboardCopy)
-                                        .label("Whisper")
-                                        .tooltip("Copy the message to the seller — paste it in the game chat")
-                                        .disabled(whisper.is_empty()).when(whisper.is_empty(), |b| b.cursor_not_allowed())
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
-                                )
-                                .child(Button::new(SharedString::from(format!("tr-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).label("Go to seller").tooltip("Opens this listing on the trade site — Travel to Hideout or Whisper from there").on_click(move |_, _, cx| cx.open_url(&url))),
+                                .child(seller_actions(&store, b, &format!("sl-{i}"), s.session_present)),
                         );
                     }
                     cardx = cardx.child(rows);
@@ -1299,6 +1287,23 @@ impl MainView {
                     }))
                     .when(s.key_present, |r| r.child(Button::new("key-rm").cursor_pointer().xsmall().ghost().label("Remove").on_click(on(&store, |s, cx| s.set_api_key(String::new(), cx))))),
             )
+            .child(title("Trade site session (one-click whisper and travel)"))
+            .child(muted("Lets the app use the trade site's own Whisper and Travel to Hideout buttons, so a found upgrade is one click away. In your browser, open pathofexile.com while logged in → F12 → Application (Chrome/Edge) or Storage (Firefox) → Cookies → www.pathofexile.com → copy the value of POESESSID. It's your login: it stays in config.local.json on this PC and is only sent to pathofexile.com. Logging out on the website ends it."))
+            .child({
+                let session_input = self.session_input.clone();
+                row()
+                    .child(if s.session_present { pill("session saved", Tone::Green) } else { pill("not set", Tone::Gray) })
+                    .child(div().w(px(320.)).child(Input::new(&self.session_input)))
+                    .child(Button::new("sess").cursor_pointer().small().label("Save session").on_click({
+                        let store = store.clone();
+                        move |_, window, cx| {
+                            let v = session_input.read(cx).value().to_string();
+                            session_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            store.update(cx, |s, cx| s.set_trade_session(v, cx));
+                        }
+                    }))
+                    .when(s.session_present, |r| r.child(Button::new("sess-rm").cursor_pointer().xsmall().ghost().label("Remove").on_click(on(&store, |s, cx| s.set_trade_session(String::new(), cx)))))
+            })
             .child(title("Game log"))
             .child(match &log.file {
                 Some(f) if log.watching => row().child(dot(Tone::Green)).child(muted(format!("Following {}", f.display()))).into_any_element(),
@@ -1571,8 +1576,36 @@ impl Render for TipView {
     }
 }
 
+/// Buttons to reach a seller. With your website session: travel to their hideout / have the game send the whisper
+/// (the trade site's own buttons). Without: copy the whisper. Always: open the listing on the trade site.
+fn seller_actions(store: &Entity<Store>, b: &crate::shop::Buy, id: &str, session: bool) -> Div {
+    let mut r = row().flex_none().gap_1();
+    let who = if b.seller.is_empty() { "the seller".to_string() } else { b.seller.clone() };
+    if let Some(t) = b.hideout_token.clone().filter(|_| session) {
+        r = r.child(Button::new(SharedString::from(format!("{id}-go"))).cursor_pointer().xsmall().primary().icon(Ico::DoorOpen).label("Travel").tooltip(format!("Travel to {who}'s hideout now (you need to be in game)")).on_click(on(store, move |s, cx| s.use_trade_token(t.clone(), true, cx))));
+    } else if let Some(t) = b.whisper_token.clone().filter(|_| session) {
+        r = r.child(Button::new(SharedString::from(format!("{id}-ws"))).cursor_pointer().xsmall().primary().icon(Ico::Send).label("Whisper").tooltip(format!("The game sends the whisper to {who} for you (you need to be in game)")).on_click(on(store, move |s, cx| s.use_trade_token(t.clone(), false, cx))));
+    } else {
+        let whisper = b.whisper.clone();
+        r = r.child(
+            Button::new(SharedString::from(format!("{id}-wh")))
+                .cursor_pointer()
+                .xsmall()
+                .outline()
+                .icon(Ico::ClipboardCopy)
+                .label("Copy whisper")
+                .tooltip(format!("Copy the message to {who} — paste it in the game chat. Add your trade site session in Setup to send it (or travel) in one click."))
+                .disabled(whisper.is_empty())
+                .when(whisper.is_empty(), |b| b.cursor_not_allowed())
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
+        );
+    }
+    let url = b.seller_url.clone();
+    r.child(Button::new(SharedString::from(format!("{id}-site"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open this listing on the trade site").on_click(move |_, _, cx| cx.open_url(&url)))
+}
+
 /// Upgrades found on trade for one slot: biggest gain first, with price and a whisper button.
-fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
+fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool) -> AnyElement {
     let url = f.url.clone();
     let head = row()
         .flex_wrap()
@@ -1592,8 +1625,6 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
         );
     let mut rows = col().gap_0();
     for (i, b) in f.buys.iter().take(6).enumerate() {
-        let whisper = b.whisper.clone();
-        let go = b.seller_url.clone();
         rows = rows.child(
             row()
                 .gap_3()
@@ -1601,17 +1632,7 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
                 .when(i > 0, |r| r.border_t_1().border_color(c(BORDER)))
                 .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
                 .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
-                .child(
-                    Button::new(SharedString::from(format!("fu-wh-{slot}-{i}"))).cursor_pointer()
-                        .xsmall()
-                        .outline()
-                        .icon(Ico::ClipboardCopy)
-                        .label("Whisper")
-                        .tooltip(format!("Copy the message to {} — paste it in the game chat", if b.seller.is_empty() { "the seller" } else { b.seller.as_str() }))
-                        .disabled(whisper.is_empty()).when(whisper.is_empty(), |b| b.cursor_not_allowed())
-                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
-                )
-                .child(Button::new(SharedString::from(format!("fu-go-{slot}-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).label("Go to seller").tooltip("Opens this listing on the trade site — Travel to Hideout or Whisper from there").on_click(move |_, _, cx| cx.open_url(&go))),
+                .child(seller_actions(store, b, &format!("fu-{slot}-{i}"), session)),
         );
     }
     col().gap_2().px_3().py_2().rounded(px(R_CTRL)).bg(c(PANEL2)).child(head).child(rows).into_any_element()

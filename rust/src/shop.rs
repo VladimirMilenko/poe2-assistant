@@ -32,6 +32,9 @@ pub struct Buy {
     pub url: String,
     /// the trade site narrowed to this seller's item: one click to Travel to Hideout / Whisper there
     pub seller_url: String,
+    /// with your website session: the site's own tokens — travel to the seller's hideout / send the whisper in game
+    pub hideout_token: Option<String>,
+    pub whisper_token: Option<String>,
 }
 impl Buy {
     pub fn per_ex(&self) -> f64 {
@@ -171,6 +174,8 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         seller: l["listing"]["account"]["lastCharacterName"].as_str().or(l["listing"]["account"]["name"].as_str()).unwrap_or("").to_string(),
         url: url.to_string(),
         seller_url: seller_url(url, &l["listing"]["account"]["name"], &l["item"]),
+        hideout_token: l["listing"]["hideout_token"].as_str().map(String::from),
+        whisper_token: l["listing"]["whisper_token"].as_str().map(String::from),
     })
 }
 
@@ -314,7 +319,7 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
 mod tests {
     use super::*;
     fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new() }
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None }
     }
     #[test]
     fn seller_link_narrows_to_the_listing() {

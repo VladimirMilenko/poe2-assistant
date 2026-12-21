@@ -98,6 +98,8 @@ pub struct Store {
     pub data_ready: bool,
     pub data_busy: bool,
     pub key_present: bool,
+    /// pathofexile.com session saved (whisper / travel from the app)
+    pub session_present: bool,
     pub plan_busy: bool,
     pub overlay_visible: bool,
     pub area_level: Option<u32>,
@@ -205,6 +207,7 @@ impl Store {
             data_ready: false,
             data_busy: false,
             key_present: config::api_key().is_some(),
+            session_present: config::trade_session().is_some(),
             plan_busy: false,
             overlay_visible,
             area_level: None,
@@ -782,6 +785,28 @@ impl Store {
         self.st.use_account = false;
         self.save(cx);
         self.analyze(cx);
+    }
+    pub fn set_trade_session(&mut self, v: String, cx: &mut Context<Self>) {
+        let v = v.trim().trim_start_matches("POESESSID=").trim().to_string();
+        config::set_trade_session(Some(&v).filter(|v| !v.is_empty()).map(|v| v.as_str()));
+        self.session_present = !v.is_empty();
+        // listings fetched without the session have no tokens: search again next time
+        self.slot_finds.clear();
+        self.toast(if v.is_empty() { "Trade site session removed" } else { "Trade site session saved — find upgrades again to get whisper / travel buttons" }, Tone::Green, cx);
+        cx.notify();
+    }
+    /// Whisper the seller (the game sends it) or travel to their hideout, through the trade site.
+    pub fn use_trade_token(&mut self, token: String, travel: bool, cx: &mut Context<Self>) {
+        let rx = bg(move || crate::trade::use_token(&token));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await;
+            let _ = this.update(cx, |s, cx| match r {
+                Ok(Ok(())) => s.toast(if travel { "Travelling to the seller's hideout…" } else { "Whisper sent in game" }, Tone::Green, cx),
+                Ok(Err(e)) => s.toast(format!("{e:#}"), Tone::Red, cx),
+                Err(_) => {}
+            });
+        })
+        .detach();
     }
     pub fn set_api_key(&mut self, key: String, cx: &mut Context<Self>) {
         let key = key.trim().to_string();

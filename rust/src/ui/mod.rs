@@ -36,7 +36,7 @@ gpui_kit::assets::icon_assets!(pub AppIcons, [
     House, ScanSearch, Shield, Gem, Waypoints, Swords, Map, MessageCircle, ChartColumn, Settings, Skull, Heart, Zap, RefreshCw,
     Eye, EyeOff, Gauge, Sparkles, Crosshair, Footprints, TrendingUp, CircleAlert, CircleCheck, ArrowRight, Hammer, ShoppingCart, Flame,
     HardHat, Shirt, Hand, Ribbon, CircleDot, FlaskConical, Crown, Star, Hexagon, Diamond, Backpack, Clock, Coins, ExternalLink,
-    Timer, Trophy, ArrowLeftRight, Download, Power, Monitor, ClipboardCopy, FolderOpen, Users, RotateCcw
+    Timer, Trophy, ArrowLeftRight, Download, Power, Monitor, ClipboardCopy, FolderOpen, Users, RotateCcw, Send, DoorOpen
 ]);
 
 /// Our icons first, then the component library's own.

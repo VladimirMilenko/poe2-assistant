@@ -20,6 +20,7 @@ pub struct MainView {
     pub char_input: Entity<TextareaState>,
     pub item_input: Entity<TextareaState>,
     pub key_input: Entity<InputState>,
+    pub session_input: Entity<InputState>,
     pub log_input: Entity<InputState>,
     pub level_input: Entity<InputState>,
     pub gear_input: Entity<TextareaState>,
@@ -81,13 +82,14 @@ impl MainView {
         let item_input = ta("Hover an item in game, press Ctrl+C, paste it here (Ctrl+V)", &st.candidate, window, cx);
         let gear_input = ta("Optional: paste items you wear (one Ctrl+C each, separated by an empty line)", "", window, cx);
         let key_input = cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-…").masked(true));
+        let session_input = cx.new(|cx| InputState::new(window, cx).placeholder("POESESSID value").masked(true));
         let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("…\\Path of Exile 2\\logs\\Client.txt"));
         let level_input = cx.new(|cx| InputState::new(window, cx).default_value(format!("{}", st.level)));
         let tree_view = cx.new(|cx| TreeView::new(store.clone(), cx));
         let chat_input = ta("Ask anything about your character, gear, skills or the build — or paste an item and ask about it", "", window, cx);
         let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name for this setup"));
         let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo on GitHub, or a folder with a newer build").default_value(crate::selfupdate::source().unwrap_or_default()));
-        MainView { store, plan_input, char_input, item_input, key_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default() }
+        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default() }
     }
 
     /// Left navigation: brand, character card, grouped pages, status + overlay toggle at the bottom.

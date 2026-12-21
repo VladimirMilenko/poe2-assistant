@@ -24,6 +24,20 @@ pub fn set_api_key(k: Option<&str>) {
     write(&c);
 }
 
+/// Your pathofexile.com website session (the POESESSID cookie), for whispering / travelling from the app and for the
+/// trade site's logged-in limits. Kept only in config.local.json and sent only to www.pathofexile.com.
+pub fn trade_session() -> Option<String> {
+    read().get("poesessid").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+pub fn set_trade_session(v: Option<&str>) {
+    let mut c = read();
+    match v.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => c.insert("poesessid".into(), Value::String(v.into())),
+        None => c.remove("poesessid"),
+    };
+    write(&c);
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEntry {
     pub at: i64,
