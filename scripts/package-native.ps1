@@ -12,9 +12,16 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
 Pop-Location
 
 $out = Join-Path $root "dist-native\PoE2 Assistant"
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+# Never delete the folder: a copy in use keeps its state (.cache), login (config.local.json) and Path of Building (vendor) there.
 New-Item -ItemType Directory -Force (Join-Path $out "data") | Out-Null
-Copy-Item (Join-Path $root "rust\target\release\poe2-helper.exe") (Join-Path $out "PoE2 Assistant.exe")
+$exe = Join-Path $out "PoE2 Assistant.exe"
+if (Test-Path $exe) {
+  # a running exe can't be overwritten but can be renamed; the new one is used from the next start
+  $old = Join-Path $out "PoE2 Assistant.old.exe"
+  if (Test-Path $old) { Remove-Item -Force $old -ErrorAction SilentlyContinue }
+  Move-Item -Force $exe $old
+}
+Copy-Item (Join-Path $root "rust\target\release\poe2-helper.exe") $exe
 # version.txt: the app's self-update compares it (folder update source)
 $ver = (Select-String -Path (Join-Path $root "rust\Cargo.toml") -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 [System.IO.File]::WriteAllText((Join-Path $out "version.txt"), $ver)
@@ -34,5 +41,12 @@ Your settings stay in this folder (config.local.json, .cache). Logs: .cache\poe2
 
 $zip = Join-Path $root "dist-native\PoE2-Assistant.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path $out -DestinationPath $zip
+# zip only the app files - never the state, login or downloaded engine sitting next to them
+$stage = Join-Path $env:TEMP ("poe2-pack-" + [guid]::NewGuid())
+$sdir = Join-Path $stage "PoE2 Assistant"
+New-Item -ItemType Directory -Force (Join-Path $sdir "data") | Out-Null
+Copy-Item $exe, (Join-Path $out "README.txt"), (Join-Path $out "version.txt") $sdir
+Get-ChildItem (Join-Path $out "data") -File | Where-Object { $_.Name -in @("gamedata.json", "README.txt") } | Copy-Item -Destination (Join-Path $sdir "data")
+Compress-Archive -Path $sdir -DestinationPath $zip
+Remove-Item -Recurse -Force $stage
 Write-Host "Packed: $zip"
