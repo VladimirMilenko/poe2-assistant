@@ -92,9 +92,14 @@ pub fn category(ty: &str, sub: &str) -> Option<&'static str> {
     })
 }
 
-/// Trade search for the slot's realistic rare. Returns the URL (open it in the browser).
-pub fn search_url(slot: &EngineSlot, level: f64, league: &str, ids: &HashMap<String, String>) -> Option<String> {
-    let query = slot_query(slot, level, ids)?;
+/// Trade search for the slot's realistic rare, to open in the browser. It's a weighted search — every stat weighted by
+/// what one point is worth to this character, best first — which the site allows in a logged-in browser (not to this
+/// app). `budget`: price cap in Exalted Orbs. Falls back to the plain search when the slot has no weights.
+pub fn search_url(slot: &EngineSlot, level: f64, league: &str, ids: &HashMap<String, String>, budget: Option<f64>) -> Option<String> {
+    let mut query = weighted_query(slot, level, ids).or_else(|| slot_query(slot, level, ids))?;
+    if let Some(b) = budget {
+        query["query"]["filters"]["trade_filters"] = json!({ "filters": { "price": { "max": b.max(1.0), "option": "exalted" } } });
+    }
     Some(format!(
         "https://www.pathofexile.com/trade2/search/poe2/{}?q={}",
         urlencoding::encode(if league.is_empty() { "Standard" } else { league }),
@@ -162,6 +167,35 @@ pub fn ranked_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>
     let mut q = slot_query(slot, level, ids)?;
     q["query"]["filters"]["trade_filters"] = json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
     q["sort"] = json!({ format!("stat.{top}"): "desc" });
+    Some(q)
+}
+
+/// Every stat of the slot's realistic rare, weighted by the value of one point to this character; sorted by the sum.
+pub fn weighted_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) -> Option<Value> {
+    let ideal = slot.ideal.as_ref()?;
+    let mut filters: Vec<Value> = vec![];
+    for a in &ideal.affixes {
+        for (i, line) in a.text.split(" / ").enumerate() {
+            let w = a.weights.get(i).copied().unwrap_or(0.0);
+            if w <= 0.0 {
+                continue;
+            }
+            let t = templ(line);
+            let Some(id) = pseudo(&t.key).or_else(|| ids.get(&norm(&t.key)).cloned()) else { continue };
+            // weights in "per point × 100", rounded: readable on the site
+            let w = ((w * 100.0 * 100.0).round() / 100.0).max(0.01);
+            match filters.iter_mut().find(|f| f["id"] == *id) {
+                Some(f) => f["value"]["weight"] = json!(f["value"]["weight"].as_f64().unwrap_or(0.0).max(w)),
+                None => filters.push(json!({ "id": id, "value": { "weight": w } })),
+            }
+        }
+    }
+    if filters.is_empty() {
+        return None;
+    }
+    let mut q = slot_query(slot, level, ids)?;
+    q["query"]["stats"] = json!([{ "type": "weight", "value": { "min": 0.01 }, "filters": filters }]);
+    q["sort"] = json!({ "statgroup.0": "desc" });
     Some(q)
 }
 
@@ -554,9 +588,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let url = search_url(&slot, 32.0, "Dawn of the Hunt", &ids).unwrap();
-        let q: Value = serde_json::from_str(&urlencoding::decode(url.split("?q=").nth(1).unwrap()).unwrap()).unwrap();
+        let url = search_url(&slot, 32.0, "Dawn of the Hunt", &ids, Some(5.0)).unwrap();
+        let w: Value = serde_json::from_str(&urlencoding::decode(url.split("?q=").nth(1).unwrap()).unwrap()).unwrap();
         assert!(url.contains("/poe2/Dawn%20of%20the%20Hunt?"));
+        // the browser link: weighted sum of every stat, best first, under the budget
+        assert_eq!(w["query"]["stats"][0]["type"], "weight");
+        assert_eq!(w["query"]["stats"][0]["filters"][1]["value"]["weight"], 30.0);
+        assert_eq!(w["sort"]["statgroup.0"], "desc");
+        assert_eq!(w["query"]["filters"]["trade_filters"]["filters"]["price"]["max"], 5.0);
+        let q = slot_query(&slot, 32.0, &ids).unwrap();
         assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.helmet");
         assert_eq!(q["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"], 32);
         let f = q["query"]["stats"][0]["filters"].as_array().unwrap();

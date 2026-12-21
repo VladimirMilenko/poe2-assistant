@@ -551,7 +551,7 @@ impl MainView {
                                 .ghost()
                                 .icon(Ico::ExternalLink)
                                 .label("Open trade site")
-                                .tooltip("Opens the official trade site: this item type, your level, the mods above")
+                                .tooltip("Opens the trade site in your browser, ranked by what each stat is worth to your build (weighted search — needs you logged in on the site)")
                                 .loading(trade_busy.as_deref() == Some(slot))
                                 .on_click(on(&store, move |s, cx| s.open_trade(sl.clone(), cx))),
                         );

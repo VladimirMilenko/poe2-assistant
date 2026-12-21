@@ -1298,11 +1298,12 @@ impl Store {
         let Some(e) = self.analysis.as_ref().and_then(|a| a.items.as_ref()?.slots.get(&slot).cloned()) else { return };
         let level = self.analysis.as_ref().map(|a| a.level()).unwrap_or(1.0);
         let league = self.league();
+        let budget = (!self.ssf_mode()).then_some(self.st.shop_budget);
         self.trade_busy = Some(slot);
         cx.notify();
         let rx = bg(move || {
             let league = league.unwrap_or_else(crate::trade::current_league);
-            crate::trade::stat_ids().map(|ids| crate::trade::search_url(&e, level, &league, &ids))
+            crate::trade::stat_ids().map(|ids| crate::trade::search_url(&e, level, &league, &ids, budget))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await;

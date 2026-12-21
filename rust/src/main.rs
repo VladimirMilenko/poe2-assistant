@@ -320,7 +320,7 @@ mod selftest {
             Ok(ids) => {
                 println!("trade: {} stat ids", ids.len());
                 for (slot, e) in a.items.as_ref().map(|i| i.slots.iter().collect::<Vec<_>>()).unwrap_or_default() {
-                    let Some(url) = crate::trade::search_url(e, a.level(), &std::env::var("POE2_LEAGUE").unwrap_or("Standard".into()), &ids) else { continue };
+                    let Some(url) = crate::trade::search_url(e, a.level(), &std::env::var("POE2_LEAGUE").unwrap_or("Standard".into()), &ids, None) else { continue };
                     let q = urlencoding::decode(url.split("?q=").nth(1).unwrap()).unwrap().to_string();
                     let n = serde_json::from_str::<serde_json::Value>(&q).unwrap()["query"]["stats"][0]["filters"].as_array().map_or(0, |f| f.len());
                     match crate::trade::search(&std::env::var("POE2_LEAGUE").unwrap_or("Standard".into()), &serde_json::from_str(&q).unwrap()) {
