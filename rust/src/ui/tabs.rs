@@ -673,7 +673,7 @@ impl MainView {
                     for (i, b) in p.best.iter().enumerate() {
                         let picked = p.pick.iter().any(|x| x.slot == b.slot);
                         let whisper = b.whisper.clone();
-                        let url = b.url.clone();
+                        let url = b.seller_url.clone();
                         rows = rows.child(
                             row()
                                 .gap_3()
@@ -693,7 +693,7 @@ impl MainView {
                                         .disabled(whisper.is_empty()).when(whisper.is_empty(), |b| b.cursor_not_allowed())
                                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
                                 )
-                                .child(Button::new(SharedString::from(format!("tr-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open the search on the trade site").on_click(move |_, _, cx| cx.open_url(&url))),
+                                .child(Button::new(SharedString::from(format!("tr-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).label("Go to seller").tooltip("Opens this listing on the trade site — Travel to Hideout or Whisper from there").on_click(move |_, _, cx| cx.open_url(&url))),
                         );
                     }
                     cardx = cardx.child(rows);
@@ -1593,6 +1593,7 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
     let mut rows = col().gap_0();
     for (i, b) in f.buys.iter().take(6).enumerate() {
         let whisper = b.whisper.clone();
+        let go = b.seller_url.clone();
         rows = rows.child(
             row()
                 .gap_3()
@@ -1609,7 +1610,8 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
                         .tooltip(format!("Copy the message to {} — paste it in the game chat", if b.seller.is_empty() { "the seller" } else { b.seller.as_str() }))
                         .disabled(whisper.is_empty()).when(whisper.is_empty(), |b| b.cursor_not_allowed())
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
-                ),
+                )
+                .child(Button::new(SharedString::from(format!("fu-go-{slot}-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).label("Go to seller").tooltip("Opens this listing on the trade site — Travel to Hideout or Whisper from there").on_click(move |_, _, cx| cx.open_url(&go))),
         );
     }
     col().gap_2().px_3().py_2().rounded(px(R_CTRL)).bg(c(PANEL2)).child(head).child(rows).into_any_element()

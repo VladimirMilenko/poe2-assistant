@@ -30,6 +30,8 @@ pub struct Buy {
     pub seller: String,
     /// the slot's search on the trade site
     pub url: String,
+    /// the trade site narrowed to this seller's item: one click to Travel to Hideout / Whisper there
+    pub seller_url: String,
 }
 impl Buy {
     pub fn per_ex(&self) -> f64 {
@@ -168,7 +170,16 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         whisper: l["listing"]["whisper"].as_str().unwrap_or("").to_string(),
         seller: l["listing"]["account"]["lastCharacterName"].as_str().or(l["listing"]["account"]["name"].as_str()).unwrap_or("").to_string(),
         url: url.to_string(),
+        seller_url: seller_url(url, &l["listing"]["account"]["name"], &l["item"]),
     })
+}
+
+/// The trade site showing just this seller's listings of this item's base (usually exactly the one).
+fn seller_url(search_url: &str, account: &Value, item: &Value) -> String {
+    let (Some(acc), Some(base)) = (account.as_str(), item["baseType"].as_str().or(item["typeLine"].as_str())) else { return search_url.to_string() };
+    let Some((site, _id)) = search_url.rsplit_once('/') else { return search_url.to_string() };
+    let q = serde_json::json!({ "query": { "status": { "option": "any" }, "type": base, "filters": { "trade_filters": { "filters": { "account": { "input": acc } } } } }, "sort": { "price": "asc" } });
+    format!("{site}?q={}", urlencoding::encode(&q.to_string()))
 }
 
 /// Upgrades on trade for one slot, tried on your character.
@@ -303,7 +314,15 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
 mod tests {
     use super::*;
     fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new() }
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new() }
+    }
+    #[test]
+    fn seller_link_narrows_to_the_listing() {
+        let u = seller_url("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123", &serde_json::json!("Seller#1234"), &serde_json::json!({ "baseType": "Iron Cap" }));
+        assert!(u.starts_with("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q="));
+        let q: Value = serde_json::from_str(&urlencoding::decode(u.split("?q=").nth(1).unwrap()).unwrap()).unwrap();
+        assert_eq!(q["query"]["type"], "Iron Cap");
+        assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["account"]["input"], "Seller#1234");
     }
     #[test]
     fn fills_budget_by_value_per_orb() {
