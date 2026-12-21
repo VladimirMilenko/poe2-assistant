@@ -114,7 +114,7 @@ impl MainView {
                     bx = bx.child(row().items_start().gap_3().child(icon(if ch.ok { Ico::CircleCheck } else { Ico::CircleAlert }, 16., if ch.ok { tone(Tone::Green) } else { tone(Tone::Orange) })).child(div().w(px(110.)).flex_none().text_sm().text_color(c(TEXT)).child(ch.label)).child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(ch.text.clone())));
                 }
                 let q = format!("I'm about to fight the main boss of act {act}. Which boss is it, what are its dangerous attacks and damage types, and is my character ready? Use my numbers.");
-                bx = bx.child(row().pt_2().border_t_1().border_color(c(BORDER)).child(Button::new("boss-coach").small().outline().icon(Ico::MessageCircle).label(format!("Ask the coach about the act {act} boss")).on_click(on(&store, move |s, cx| {
+                bx = bx.child(row().pt_2().border_t_1().border_color(c(BORDER)).child(Button::new("boss-coach").cursor_pointer().small().outline().icon(Ico::MessageCircle).label(format!("Ask the coach about the act {act} boss")).on_click(on(&store, move |s, cx| {
                     s.set_tab(Tab::Coach, cx);
                     s.chat_send(q.clone(), cx);
                 }))));
@@ -260,7 +260,7 @@ impl MainView {
                 .child(title("Ask the coach anything about your character"))
                 .child(text("The coach (Claude) answers questions like \"is this ring better than mine?\", \"which support should I drop?\" or \"what should I take next on the tree?\" — and checks its answers by running Path of Building on your character."))
                 .child(muted("Add an Anthropic API key in Setup to use it."))
-                .child(Button::new("to-setup").label("Open Setup").on_click(on(&store, |s, cx| s.set_tab(Tab::Setup, cx))))
+                .child(Button::new("to-setup").cursor_pointer().label("Open Setup").on_click(on(&store, |s, cx| s.set_tab(Tab::Setup, cx))))
                 .into_any_element();
         }
         let mut log = col().gap_2();
@@ -284,7 +284,7 @@ impl MainView {
             log = log.child(row().child(Spinner::new()).child(muted("Thinking — and testing things in Path of Building…")));
         }
         let input = self.chat_input.clone();
-        let send = Button::new("chat-send").primary().label("Ask").loading(s.chat_busy).on_click({
+        let send = Button::new("chat-send").cursor_pointer().primary().label("Ask").loading(s.chat_busy).on_click({
             let store = store.clone();
             move |_, window, cx| {
                 let q = input.read(cx).value().to_string();
@@ -298,16 +298,16 @@ impl MainView {
             for ad in crate::assess::build_advice(a).into_iter().take(3) {
                 let q = format!("Explain this and how to do it step by step: {}", ad.title);
                 let (lvl, _) = impact_level(ad.score);
-                quick = quick.child(Button::new(SharedString::from(format!("q-{}", ad.id))).xsmall().ghost().label(format!("{} ({lvl})", ad.title)).on_click(on(&store, move |s, cx| s.chat_send(q.clone(), cx))));
+                quick = quick.child(Button::new(SharedString::from(format!("q-{}", ad.id))).cursor_pointer().xsmall().ghost().label(format!("{} ({lvl})", ad.title)).on_click(on(&store, move |s, cx| s.chat_send(q.clone(), cx))));
             }
             if let Some((sv, d)) = crate::assess::stat_values(a).into_iter().next() {
                 let q = format!("My best stat seems to be \"{}\" ({}). Where and how do I get more of it?", sv.roll_text, summary(&d));
-                quick = quick.child(Button::new("q-stat").xsmall().ghost().label("Where do I get my best stat?").on_click(on(&store, move |s, cx| s.chat_send(q.clone(), cx))));
+                quick = quick.child(Button::new("q-stat").cursor_pointer().xsmall().ghost().label("Where do I get my best stat?").on_click(on(&store, move |s, cx| s.chat_send(q.clone(), cx))));
             }
         }
         col()
             .gap_3()
-            .child(row().justify_between().child(h2("Ask the coach")).child(Button::new("chat-clear").xsmall().ghost().label("New conversation").on_click(on(&store, |s, cx| s.chat_clear(cx)))))
+            .child(row().justify_between().child(h2("Ask the coach")).child(Button::new("chat-clear").cursor_pointer().xsmall().ghost().label("New conversation").on_click(on(&store, |s, cx| s.chat_clear(cx)))))
             .child(muted(format!("Claude ({}) with your full analysis; it measures what-ifs (items, supports, passives) in Path of Building before answering.", crate::ai::model())))
             .child(log)
             .child(quick)
@@ -328,15 +328,15 @@ impl MainView {
             list_ = list_.child(
                 row()
                     .gap_0()
-                    .child(Button::new(SharedString::from(format!("pf-{}", p.name))).small().selected(active).label(format!("{}{}", p.name, if p.use_account { p.character.as_ref().map(|c| format!(" · {c}")).unwrap_or_default() } else { String::new() })).on_click(on(&store, move |s, cx| s.switch_profile(&n, cx))))
-                    .child(Button::new(SharedString::from(format!("pfx-{}", p.name))).xsmall().ghost().label("✕").tooltip("Forget this setup").on_click(on(&store, move |s, cx| s.delete_profile(&n2, cx)))),
+                    .child(Button::new(SharedString::from(format!("pf-{}", p.name))).cursor_pointer().small().selected(active).label(format!("{}{}", p.name, if p.use_account { p.character.as_ref().map(|c| format!(" · {c}")).unwrap_or_default() } else { String::new() })).on_click(on(&store, move |s, cx| s.switch_profile(&n, cx))))
+                    .child(Button::new(SharedString::from(format!("pfx-{}", p.name))).cursor_pointer().xsmall().ghost().label("✕").tooltip("Forget this setup").on_click(on(&store, move |s, cx| s.delete_profile(&n2, cx)))),
             );
         }
         card()
             .child(h2("Saved setups"))
             .child(muted("Keep several build + character combinations (an alt, a second build) and switch with one click."))
             .when(!s.st.profiles.is_empty(), |d| d.child(list_))
-            .child(row().child(div().w(px(260.)).child(gpui_kit::component::input::Input::new(&self.profile_input))).child(Button::new("pf-save").small().label("Save current setup").on_click({
+            .child(row().child(div().w(px(260.)).child(gpui_kit::component::input::Input::new(&self.profile_input))).child(Button::new("pf-save").cursor_pointer().small().label("Save current setup").on_click({
                 let store = store.clone();
                 move |_, window, cx| {
                     let n = input.read(cx).value().to_string();
@@ -351,10 +351,10 @@ impl MainView {
         let store = self.store.clone();
         let f = s.st.filter.clone();
         let mut bases = row().flex_wrap().child(muted("Put it on top of:"));
-        bases = bases.child(Button::new("fb-none").xsmall().label("nothing (show everything else)").selected(f.base.is_none()).on_click(on(&store, |s, cx| s.set_filter(|f| f.base = None, cx))));
+        bases = bases.child(Button::new("fb-none").cursor_pointer().xsmall().label("nothing (show everything else)").selected(f.base.is_none()).on_click(on(&store, |s, cx| s.set_filter(|f| f.base = None, cx))));
         for name in crate::filter::existing_filters().into_iter().take(12) {
             let n = name.clone();
-            bases = bases.child(Button::new(SharedString::from(format!("fb-{name}"))).xsmall().label(name.trim_end_matches(".filter").to_string()).selected(f.base.as_deref() == Some(&name)).on_click(on(&store, move |s, cx| {
+            bases = bases.child(Button::new(SharedString::from(format!("fb-{name}"))).cursor_pointer().xsmall().label(name.trim_end_matches(".filter").to_string()).selected(f.base.as_deref() == Some(&name)).on_click(on(&store, move |s, cx| {
                 let n = n.clone();
                 s.set_filter(move |f| f.base = Some(n), cx)
             })));
@@ -362,20 +362,20 @@ impl MainView {
         card()
             .child(h2("Loot filter for your build"))
             .child(muted("Highlights rares on your build's best bases, item types you wear, crafting bases, uncut gems, useful runes and levelling currency — on top of the filter you already use. It's rewritten as you level and your build changes."))
-            .child(gpui_kit::component::switch::Switch::new("filter-on").checked(f.enabled).label("Keep a build-aware loot filter updated").on_click(on(&store, |s, cx| {
+            .child(gpui_kit::component::switch::Switch::new("filter-on").cursor_pointer().checked(f.enabled).label("Keep a build-aware loot filter updated").on_click(on(&store, |s, cx| {
                 let v = !s.st.filter.enabled;
                 s.set_filter(move |f| f.enabled = v, cx)
             })))
             .when(f.enabled, |d| {
                 d.child(bases)
-                    .child(gpui_kit::component::switch::Switch::new("filter-hide").checked(f.hide_clutter).label("Also hide plain/magic gear of item types my build never uses").on_click(on(&store, |s, cx| {
+                    .child(gpui_kit::component::switch::Switch::new("filter-hide").cursor_pointer().checked(f.hide_clutter).label("Also hide plain/magic gear of item types my build never uses").on_click(on(&store, |s, cx| {
                         let v = !s.st.filter.hide_clutter;
                         s.set_filter(move |f| f.hide_clutter = v, cx)
                     })))
                     .child(muted(format!("File: {}\\{} — select \"PoE2 Assistant\" once in the game (Options → Game → Item Filter). After an update, the game picks it up when you reload the filter or change zones.", crate::filter::filter_dir().display(), crate::filter::FILE_NAME)))
                     .children(f.last_written.map(|t| muted(format!("Last written {}", ago(t)))))
                     .children(s.filter_error.clone().map(|e| text(e).text_color(tone(Tone::Red))))
-                    .child(Button::new("filter-now").xsmall().label("Write it now").on_click(on(&store, |s, cx| s.refresh_filter(true, cx))))
+                    .child(Button::new("filter-now").cursor_pointer().xsmall().label("Write it now").on_click(on(&store, |s, cx| s.refresh_filter(true, cx))))
             })
     }
 
@@ -390,7 +390,7 @@ impl MainView {
             (_, true) => row().child(Spinner::new()).child(muted("Working…")).into_any_element(),
             (Some(r), _) => row()
                 .child(pill(format!("{} available", r.version), Tone::Blue))
-                .child(Button::new("app-up").small().primary().label("Update and restart").on_click(on(&store, |s, cx| s.apply_app_update(cx))))
+                .child(Button::new("app-up").cursor_pointer().small().primary().label("Update and restart").on_click(on(&store, |s, cx| s.apply_app_update(cx))))
                 .into_any_element(),
             (None, _) => muted(if crate::selfupdate::source().is_some() { "No newer version found." } else { "Set where updates come from to get them automatically." }).into_any_element(),
         };
@@ -398,7 +398,7 @@ impl MainView {
             .child(h2("App"))
             .child(row().child(icon(Ico::Gem, 14., c(GOLD))).child(text(format!("PoE2 Assistant {}", crate::selfupdate::VERSION))))
             .child(title("Updates"))
-            .child(row().child(div().w(px(420.)).child(gpui_kit::component::input::Input::new(&self.update_input))).child(Button::new("app-src").small().label("Save & check").on_click({
+            .child(row().child(div().w(px(420.)).child(gpui_kit::component::input::Input::new(&self.update_input))).child(Button::new("app-src").cursor_pointer().small().label("Save & check").on_click({
                 let store = store.clone();
                 move |_, _, cx| {
                     let v = input.read(cx).value().to_string();
@@ -420,7 +420,7 @@ impl MainView {
                 let st1 = store.clone();
                 let mk = move |id: &'static str, label: String, sel: bool, ssf_v: Option<Option<bool>>, hc_v: Option<Option<bool>>| {
                     let st = st1.clone();
-                    Button::new(id).xsmall().when(sel, |b| b.primary()).when(!sel, |b| b.ghost()).label(label).on_click(move |_, _, cx| {
+                    Button::new(id).cursor_pointer().xsmall().when(sel, |b| b.primary()).when(!sel, |b| b.ghost()).label(label).on_click(move |_, _, cx| {
                         st.update(cx, |s, cx| {
                             let ssf = ssf_v.unwrap_or(s.st.ssf);
                             let hc = hc_v.unwrap_or(s.st.hardcore);
@@ -447,30 +447,30 @@ impl MainView {
                             .child(mk("pm-hc", "Hardcore".into(), hc == Some(true), None, Some(Some(true)))),
                     )
             })
-            .child(gpui_kit::component::switch::Switch::new("up-alert").checked(s.st.upgrade_alert).label("Chime and flash the overlay when a copied item is an upgrade").on_click(on(&store, |s, cx| {
+            .child(gpui_kit::component::switch::Switch::new("up-alert").cursor_pointer().checked(s.st.upgrade_alert).label("Chime and flash the overlay when a copied item is an upgrade").on_click(on(&store, |s, cx| {
                 s.st.upgrade_alert = !s.st.upgrade_alert;
                 s.save(cx);
             })))
             .child(title("Windows"))
-            .child(gpui_kit::component::switch::Switch::new("autostart").checked(autostart).label("Start with Windows (in the tray)").on_click(on(&store, move |s, cx| {
+            .child(gpui_kit::component::switch::Switch::new("autostart").cursor_pointer().checked(autostart).label("Start with Windows (in the tray)").on_click(on(&store, move |s, cx| {
                 match crate::winsys::set_autostart(!autostart) {
                     Ok(()) => s.toast(if autostart { "Won't start with Windows" } else { "Starts with Windows, in the tray" }, Tone::Green, cx),
                     Err(e) => s.toast(format!("{e:#}"), Tone::Red, cx),
                 }
                 cx.notify();
             })))
-            .child(gpui_kit::component::switch::Switch::new("game-ov").checked(s.st.overlay_with_game).label("Show the overlay while the game runs, hide it when it closes").on_click(on(&store, |s, cx| {
+            .child(gpui_kit::component::switch::Switch::new("game-ov").cursor_pointer().checked(s.st.overlay_with_game).label("Show the overlay while the game runs, hide it when it closes").on_click(on(&store, |s, cx| {
                 s.st.overlay_with_game = !s.st.overlay_with_game;
                 s.save(cx);
             })))
-            .child(gpui_kit::component::switch::Switch::new("to-tray").checked(s.st.close_to_tray).label("Closing the window keeps the app running in the tray").on_click(on(&store, |s, cx| {
+            .child(gpui_kit::component::switch::Switch::new("to-tray").cursor_pointer().checked(s.st.close_to_tray).label("Closing the window keeps the app running in the tray").on_click(on(&store, |s, cx| {
                 s.st.close_to_tray = !s.st.close_to_tray;
                 s.save(cx);
             })))
             .child(row().child(dot(if s.game_running { Tone::Green } else { Tone::Gray })).child(muted(if s.game_running { "Path of Exile 2 is running" } else { "Path of Exile 2 isn't running" })))
             .child(
                 row()
-                    .child(Button::new("startmenu").small().outline().icon(Ico::Monitor).label(if menu { "Start-menu entry ✓" } else { "Add to Start menu" }).on_click(on(&store, move |s, cx| {
+                    .child(Button::new("startmenu").cursor_pointer().small().outline().icon(Ico::Monitor).label(if menu { "Start-menu entry ✓" } else { "Add to Start menu" }).on_click(on(&store, move |s, cx| {
                         if menu {
                             crate::winsys::remove_start_menu();
                             s.toast("Removed from the Start menu", Tone::Gray, cx);
@@ -482,8 +482,8 @@ impl MainView {
                         }
                         cx.notify();
                     })))
-                    .child(Button::new("diag").small().outline().icon(Ico::ClipboardCopy).label("Copy diagnostics").tooltip("Version, status and the last log lines — for a bug report (no keys)").on_click(on(&store, |s, cx| s.copy_diagnostics(cx))))
-                    .child(Button::new("logdir").small().ghost().icon(Ico::FolderOpen).label("Open log folder").on_click(|_, _, cx| cx.open_url(&format!("file:///{}", crate::paths::state_dir().display().to_string().replace('\\', "/"))))),
+                    .child(Button::new("diag").cursor_pointer().small().outline().icon(Ico::ClipboardCopy).label("Copy diagnostics").tooltip("Version, status and the last log lines — for a bug report (no keys)").on_click(on(&store, |s, cx| s.copy_diagnostics(cx))))
+                    .child(Button::new("logdir").cursor_pointer().small().ghost().icon(Ico::FolderOpen).label("Open log folder").on_click(|_, _, cx| cx.open_url(&format!("file:///{}", crate::paths::state_dir().display().to_string().replace('\\', "/"))))),
             )
     }
 
@@ -496,12 +496,12 @@ impl MainView {
             (Some(Ok(st)), _) if st.available => row()
                 .child(pill("update available", Tone::Blue))
                 .child(muted(format!("{} → {}", st.current, st.latest)))
-                .child(Button::new("pob-up").small().primary().label("Update now").loading(u.applying).on_click(on(&store, |s, cx| s.apply_update(cx))))
+                .child(Button::new("pob-up").cursor_pointer().small().primary().label("Update now").loading(u.applying).on_click(on(&store, |s, cx| s.apply_update(cx))))
                 .into_any_element(),
             (Some(Ok(st)), _) => row().child(dot(Tone::Green)).child(muted(format!("Path of Building is up to date ({})", st.current))).into_any_element(),
             (Some(Err(e)), _) => muted(format!("Update check: {e}")).into_any_element(),
             (None, _) => div().into_any_element(),
         };
-        row().child(status).child(Button::new("pob-check").xsmall().ghost().label("Check again").on_click(on(&store, |s, cx| s.check_update(cx))))
+        row().child(status).child(Button::new("pob-check").cursor_pointer().xsmall().ghost().label("Check again").on_click(on(&store, |s, cx| s.check_update(cx))))
     }
 }

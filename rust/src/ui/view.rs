@@ -244,10 +244,10 @@ impl MainView {
         let mut actions = row().flex_none();
         if s.svc.account.connected() && s.st.use_account {
             let st2 = store.clone();
-            actions = actions.child(Button::new("sync").small().outline().icon(Ico::RefreshCw).label(if s.syncing { "Updating…" } else { "Update from game" }).loading(s.syncing).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.sync_now(cx))));
+            actions = actions.child(Button::new("sync").cursor_pointer().small().outline().icon(Ico::RefreshCw).label(if s.syncing { "Updating…" } else { "Update from game" }).loading(s.syncing).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.sync_now(cx))));
         }
         let st2 = store.clone();
-        actions = actions.child(Button::new("recalc").small().ghost().label("Recalculate").loading(s.busy).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.analyze(cx))));
+        actions = actions.child(Button::new("recalc").cursor_pointer().small().ghost().label("Recalculate").loading(s.busy).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.analyze(cx))));
         row()
             .justify_between()
             .items_end()

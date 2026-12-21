@@ -77,7 +77,7 @@ fn empty_state(msg: &str, store: &Entity<Store>) -> AnyElement {
     card()
         .items_start()
         .child(title(msg.to_string()))
-        .child(Button::new("go-setup").primary().label("Open Setup").on_click(on(store, |s, cx| s.set_tab(Tab::Setup, cx))))
+        .child(Button::new("go-setup").cursor_pointer().primary().label("Open Setup").on_click(on(store, |s, cx| s.set_tab(Tab::Setup, cx))))
         .into_any_element()
 }
 
@@ -91,7 +91,7 @@ impl MainView {
             _ if s.error.is_some() => Err(card()
                 .child(title("Something went wrong"))
                 .child(text(s.error.clone().unwrap_or_default()))
-                .child(Button::new("retry").label("Try again").on_click(on(&self.store, |s, cx| s.analyze(cx))))
+                .child(Button::new("retry").cursor_pointer().label("Try again").on_click(on(&self.store, |s, cx| s.analyze(cx))))
                 .into_any_element()),
             _ => Err(empty_state("Tell the assistant about your character first.", &self.store)),
         }
@@ -108,7 +108,7 @@ impl MainView {
                 .child(col().child(text("1. Load the build you're following (a .build file from the in-game planner, or a Path of Building code / link)."))
                     .child(text("2. Connect your PoE account so it can follow your character automatically — or paste a PoB code."))
                     .child(text("3. Play. Press Ctrl+C on an item in game to see if it's an upgrade (in this window and in the overlay).")))
-                .child(Button::new("start").primary().label("Start setup").on_click(on(&self.store, |s, cx| s.set_tab(Tab::Setup, cx))))
+                .child(Button::new("start").cursor_pointer().primary().label("Start setup").on_click(on(&self.store, |s, cx| s.set_tab(Tab::Setup, cx))))
                 .into_any_element();
         }
         let a = match self.need_analysis(cx) {
@@ -124,16 +124,16 @@ impl MainView {
         // journey alerts: unspent passive points, a recent death
         let mut alerts = col().gap_2();
         if let Some(pc) = crate::journey::points_check(&a, &s.st.act, &s.rewards_done()).filter(|p| p.unspent > 0) {
-            alerts = alerts.child(accent_card(Tone::Orange).child(row().justify_between().child(row().gap_3().child(icon(Ico::CircleAlert, 18., tone(Tone::Orange))).child(title("You probably have passive points to spend")).child(pill(format!("{} point{}", pc.unspent, if pc.unspent > 1 { "s" } else { "" }), Tone::Orange))).child(Button::new("al-pts").xsmall().ghost().label("Passive tree →").on_click(on(&store, |s, cx| s.set_tab(Tab::Passives, cx))))));
+            alerts = alerts.child(accent_card(Tone::Orange).child(row().justify_between().child(row().gap_3().child(icon(Ico::CircleAlert, 18., tone(Tone::Orange))).child(title("You probably have passive points to spend")).child(pill(format!("{} point{}", pc.unspent, if pc.unspent > 1 { "s" } else { "" }), Tone::Orange))).child(Button::new("al-pts").cursor_pointer().xsmall().ghost().label("Passive tree →").on_click(on(&store, |s, cx| s.set_tab(Tab::Passives, cx))))));
         }
         if let Some((t, tn)) = s.area_level.and_then(|al| crate::extras::level_gap(a.level(), al)) {
             alerts = alerts.child(accent_card(tn).child(row().gap_3().child(icon(Ico::Gauge, 18., tone(tn))).child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).child(t))));
         }
         if let Some(Ok(u)) = s.update.status.as_ref().filter(|u| matches!(u, Ok(x) if x.available)) {
-            alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(col().gap_0p5().child(title("Path of Building has an update")).child(muted(format!("Usually game data after a patch ({} → {}). Updating recalculates everything.", u.current, u.latest))))).child(Button::new("al-pob").small().primary().label("Update & recalculate").loading(s.update.applying).on_click(on(&store, |s, cx| s.apply_update(cx))))));
+            alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(col().gap_0p5().child(title("Path of Building has an update")).child(muted(format!("Usually game data after a patch ({} → {}). Updating recalculates everything.", u.current, u.latest))))).child(Button::new("al-pob").cursor_pointer().small().primary().label("Update & recalculate").loading(s.update.applying).on_click(on(&store, |s, cx| s.apply_update(cx))))));
         }
         if let Some(r) = &s.app_update {
-            alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(title(format!("PoE2 Assistant {} is available", r.version)))).child(Button::new("al-app").small().label("Update and restart").loading(s.app_update_busy).on_click(on(&store, |s, cx| s.apply_app_update(cx))))));
+            alerts = alerts.child(accent_card(Tone::Blue).child(row().justify_between().child(row().gap_3().child(icon(Ico::Download, 18., tone(Tone::Blue))).child(title(format!("PoE2 Assistant {} is available", r.version)))).child(Button::new("al-app").cursor_pointer().small().label("Update and restart").loading(s.app_update_busy).on_click(on(&store, |s, cx| s.apply_app_update(cx))))));
         }
         if let Some(d) = s.st.journal.deaths.first().filter(|d| crate::account::now_ms() - d.at < 30 * 60_000) {
             alerts = alerts.child(
@@ -202,7 +202,7 @@ impl MainView {
                                 .justify_between()
                                 .items_start()
                                 .child(title(ad.title.clone()).flex_1().min_w_0())
-                                .child(row().flex_none().child(pill(lvl, tn)).child(Button::new(SharedString::from(format!("adv-{}", ad.id))).xsmall().ghost().label(tab.label()).icon(Ico::ArrowRight).on_click(on(&store, move |s, cx| s.set_tab(tab, cx))))),
+                                .child(row().flex_none().child(pill(lvl, tn)).child(Button::new(SharedString::from(format!("adv-{}", ad.id))).cursor_pointer().xsmall().ghost().label(tab.label()).icon(Ico::ArrowRight).on_click(on(&store, move |s, cx| s.set_tab(tab, cx))))),
                         )
                         .children(ad.why.clone().map(|w| muted(w)))
                         .children(ad.how.clone().map(|h| div().px_3().py_2().rounded(px(R_CTRL)).bg(c(PANEL2)).child(row().items_start().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(GOLD)).flex_none().child("How")).child(text(h)))))
@@ -237,7 +237,7 @@ impl MainView {
                 .children(co.warnings.iter().map(|w| row().child(pill("!", Tone::Orange)).child(text(w.clone()))))
                 .into_any_element(),
             (Some(Err(e)), _, _) => text(format!("Coach error: {e}")).text_color(tone(Tone::Red)).into_any_element(),
-            (None, _, true) => Button::new("coach").label("Ask the AI coach for a game plan").on_click(on(&store, |s, cx| s.ask_coach(cx))).into_any_element(),
+            (None, _, true) => Button::new("coach").cursor_pointer().label("Ask the AI coach for a game plan").on_click(on(&store, |s, cx| s.ask_coach(cx))).into_any_element(),
             (None, _, false) => muted("Optional: add an Anthropic API key in Setup and an AI coach (Claude) will turn all of this into a short game plan.").into_any_element(),
         };
 
@@ -248,7 +248,7 @@ impl MainView {
             .child(col().gap_3().child(eyebrow("Quick checks")).child(health_row))
             .child(col().gap_3().child(col().gap_1().child(h2("What to do next")).child(muted("Ordered by how much it helps — every number is calculated by Path of Building on your character."))).child(todo))
             .child(card().child(eyebrow("Your gear at a glance")).child(gear))
-            .child(card().child(row().justify_between().child(title("AI coach")).when(s.coach.is_some(), |r| r.child(Button::new("coach2").xsmall().ghost().label("Ask again").on_click(on(&store, |s, cx| s.ask_coach(cx)))))).child(coach))
+            .child(card().child(row().justify_between().child(title("AI coach")).when(s.coach.is_some(), |r| r.child(Button::new("coach2").cursor_pointer().xsmall().ghost().label("Ask again").on_click(on(&store, |s, cx| s.ask_coach(cx)))))).child(coach))
             .into_any_element()
     }
 
@@ -257,7 +257,7 @@ impl MainView {
         let s = self.store.read(cx);
         let store = self.store.clone();
         let input = self.item_input.clone();
-        let check_btn = Button::new("check").primary().label("Check").loading(s.checking || s.bulk_busy).on_click({
+        let check_btn = Button::new("check").cursor_pointer().primary().label("Check").loading(s.checking || s.bulk_busy).on_click({
             let store = store.clone();
             move |_, _, cx| {
                 let t = input.read(cx).value().to_string();
@@ -267,12 +267,12 @@ impl MainView {
         let kept = s.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").count();
         let mut extra_btns = row().gap_2();
         if s.st.use_account {
-            extra_btns = extra_btns.child(Button::new("scan-bag").small().outline().icon(Ico::Backpack).label("Scan my backpack").disabled(s.bulk_busy).tooltip("Checks every item in your character's backpack (from your last account sync)").on_click(on(&store, |s, cx| s.scan_backpack(cx))));
+            extra_btns = extra_btns.child(Button::new("scan-bag").cursor_pointer().small().outline().icon(Ico::Backpack).label("Scan my backpack").disabled(s.bulk_busy).when(s.bulk_busy, |b| b.cursor_not_allowed()).tooltip("Checks every item in your character's backpack (from your last account sync)").on_click(on(&store, |s, cx| s.scan_backpack(cx))));
         }
         if kept > 0 {
-            extra_btns = extra_btns.child(Button::new("recheck-kept").small().ghost().icon(Ico::RefreshCw).label(format!("Re-check {kept} kept item{}", if kept > 1 { "s" } else { "" })).disabled(s.bulk_busy).on_click(on(&store, |s, cx| s.recheck_all_kept(cx))));
+            extra_btns = extra_btns.child(Button::new("recheck-kept").cursor_pointer().small().ghost().icon(Ico::RefreshCw).label(format!("Re-check {kept} kept item{}", if kept > 1 { "s" } else { "" })).disabled(s.bulk_busy).when(s.bulk_busy, |b| b.cursor_not_allowed()).on_click(on(&store, |s, cx| s.recheck_all_kept(cx))));
         }
-        let watch = Switch::new("watch").checked(s.st.watch).label("Check items I copy in game (Ctrl+C) automatically").on_click(on(&store, |s, cx| {
+        let watch = Switch::new("watch").cursor_pointer().checked(s.st.watch).label("Check items I copy in game (Ctrl+C) automatically").on_click(on(&store, |s, cx| {
             let v = !s.st.watch;
             s.set_watch(v, cx)
         }));
@@ -333,8 +333,8 @@ impl MainView {
         let Some(cb) = &a.combat else { return muted("No combat data.").into_any_element() };
         let mode = s.st.combat_mode.clone();
         let modes = row()
-            .child(Button::new("m-clear").label("Clearing packs").selected(mode != "boss").on_click(on(&store, |s, cx| s.set_combat_mode("clear", cx))))
-            .child(Button::new("m-boss").label("Fighting a boss").selected(mode == "boss").on_click(on(&store, |s, cx| s.set_combat_mode("boss", cx))));
+            .child(Button::new("m-clear").cursor_pointer().label("Clearing packs").selected(mode != "boss").on_click(on(&store, |s, cx| s.set_combat_mode("clear", cx))))
+            .child(Button::new("m-boss").cursor_pointer().label("Fighting a boss").selected(mode == "boss").on_click(on(&store, |s, cx| s.set_combat_mode("boss", cx))));
         let caps = &cb.capabilities;
         let mut shares: Vec<(&String, &f64)> = caps.shares.iter().filter(|x| *x.1 > 0.01).collect();
         shares.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
@@ -368,7 +368,7 @@ impl MainView {
                     .py_1()
                     .child(
                         row()
-                            .child(Switch::new(SharedString::from(format!("sit-{}", si.var))).checked(si.on).on_click(on(&store, move |s, cx| s.toggle_situation(&var, !on_, auto, cx))))
+                            .child(Switch::new(SharedString::from(format!("sit-{}", si.var))).cursor_pointer().checked(si.on).on_click(on(&store, move |s, cx| s.toggle_situation(&var, !on_, auto, cx))))
                             .child(text(si.label.clone()))
                             .when(si.your_build, |r| r.child(pill("your build does this", Tone::Teal)))
                             .when(si.overridden, |r| r.child(pill("changed by you", Tone::Yellow))),
@@ -535,18 +535,18 @@ impl MainView {
                     let busy_here = slot_busy.as_deref() == Some(slot);
                     actions = actions
                         .child(
-                            Button::new(SharedString::from(format!("find-{slot}")))
+                            Button::new(SharedString::from(format!("find-{slot}"))).cursor_pointer()
                                 .small()
                                 .outline()
                                 .icon(Ico::ShoppingCart)
                                 .label(if busy_here { "Searching…".to_string() } else { format!("Find upgrades ≤ {} ex", trim_num(shop_budget)) })
                                 .tooltip("Searches the trade site for this slot and tries each listing on your character with Path of Building — no browser needed. Budget: the Shopping list's.")
                                 .loading(busy_here)
-                                .disabled(slot_busy.is_some())
+                                .disabled(slot_busy.is_some()).when(slot_busy.is_some(), |b| b.cursor_not_allowed())
                                 .on_click(on(&store, move |s, cx| s.find_slot_upgrades(sl2.clone(), cx))),
                         )
                         .child(
-                            Button::new(SharedString::from(format!("trade-{slot}")))
+                            Button::new(SharedString::from(format!("trade-{slot}"))).cursor_pointer()
                                 .small()
                                 .ghost()
                                 .icon(Ico::ExternalLink)
@@ -559,7 +559,7 @@ impl MainView {
                 if !e.regex.is_empty() {
                     let rx = e.regex.clone();
                     actions = actions.child(
-                        Button::new(SharedString::from(format!("cp-{slot}")))
+                        Button::new(SharedString::from(format!("cp-{slot}"))).cursor_pointer()
                             .small()
                             .ghost()
                             .label("Copy vendor search")
@@ -626,7 +626,7 @@ impl MainView {
         for b in [5.0, 10.0, 25.0, 50.0, 100.0] {
             let sel = (budget - b).abs() < 0.01;
             chips = chips.child(
-                Button::new(SharedString::from(format!("budget-{b}")))
+                Button::new(SharedString::from(format!("budget-{b}"))).cursor_pointer()
                     .xsmall()
                     .when(sel, |x| x.primary())
                     .when(!sel, |x| x.ghost())
@@ -650,7 +650,7 @@ impl MainView {
                             .child(div().text_xs().text_color(c(FAINT)).child("Budget"))
                             .child(chips)
                             .child(div().text_xs().text_color(c(FAINT)).child("Exalted"))
-                            .child(Button::new("shop-go").small().primary().icon(Ico::ShoppingCart).label(if s.shop_busy { "Searching…" } else { "Find buys" }).disabled(s.shop_busy).on_click(on(&store, |s, cx| s.find_buys(cx)))),
+                            .child(Button::new("shop-go").cursor_pointer().small().primary().icon(Ico::ShoppingCart).label(if s.shop_busy { "Searching…" } else { "Find buys" }).disabled(s.shop_busy).when(s.shop_busy, |b| b.cursor_not_allowed()).on_click(on(&store, |s, cx| s.find_buys(cx)))),
                     ),
             );
         if s.shop_busy {
@@ -684,16 +684,16 @@ impl MainView {
                                 .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
                                 .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
                                 .child(
-                                    Button::new(SharedString::from(format!("wh-{i}")))
+                                    Button::new(SharedString::from(format!("wh-{i}"))).cursor_pointer()
                                         .xsmall()
                                         .outline()
                                         .icon(Ico::ClipboardCopy)
                                         .label("Whisper")
                                         .tooltip("Copy the message to the seller — paste it in the game chat")
-                                        .disabled(whisper.is_empty())
+                                        .disabled(whisper.is_empty()).when(whisper.is_empty(), |b| b.cursor_not_allowed())
                                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
                                 )
-                                .child(Button::new(SharedString::from(format!("tr-{i}"))).xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open the search on the trade site").on_click(move |_, _, cx| cx.open_url(&url))),
+                                .child(Button::new(SharedString::from(format!("tr-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open the search on the trade site").on_click(move |_, _, cx| cx.open_url(&url))),
                         );
                     }
                     cardx = cardx.child(rows);
@@ -717,7 +717,7 @@ impl MainView {
                 .justify_between()
                 .gap_3()
                 .child(row().gap_3().child(icon(Ico::Crown, 18., tone(Tone::Orange))).child(col().gap_0p5().child(h2("Uniques worth getting")).child(muted(if ssf { "Every unique you can wear now, tried on your character — the ones to look out for." } else { "Every unique you can wear now, tried on your character — the upgrades, with what they cost." }))))
-                .child(Button::new("uniq-go").small().outline().icon(Ico::Crown).label(if s.uniques_busy { "Trying uniques…" } else { "Find uniques" }).disabled(s.uniques_busy).on_click(on(&store, |s, cx| s.find_uniques(cx)))),
+                .child(Button::new("uniq-go").cursor_pointer().small().outline().icon(Ico::Crown).label(if s.uniques_busy { "Trying uniques…" } else { "Find uniques" }).disabled(s.uniques_busy).when(s.uniques_busy, |b| b.cursor_not_allowed()).on_click(on(&store, |s, cx| s.find_uniques(cx)))),
         );
         if s.uniques_busy {
             cardx = cardx.child(row().gap_2().child(Spinner::new().small()).child(muted("Path of Building is trying each unique in your gear…")));
@@ -743,7 +743,7 @@ impl MainView {
                                     None => String::new(),
                                 }))
                             })
-                            .when_some(url, |r, url| r.child(Button::new(SharedString::from(format!("ut-{i}"))).xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open on the trade site").on_click(move |_, _, cx| cx.open_url(&url)))),
+                            .when_some(url, |r, url| r.child(Button::new(SharedString::from(format!("ut-{i}"))).cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).tooltip("Open on the trade site").on_click(move |_, _, cx| cx.open_url(&url)))),
                     );
                 }
                 cardx = cardx.child(rows);
@@ -1166,12 +1166,12 @@ impl MainView {
                 row()
                     .child(dot(Tone::Green))
                     .child(text(s.analysis.as_ref().and_then(|a| a.plan.as_ref()).map(|p| p.name.clone()).unwrap_or_else(|| if s.st.plan_label.is_empty() { "Build loaded".into() } else { s.st.plan_label.clone() })))
-                    .child(Button::new("plan-clear").xsmall().ghost().label("Remove").on_click(on(&store, |s, cx| s.set_plan_text(String::new(), String::new(), cx))))
+                    .child(Button::new("plan-clear").cursor_pointer().xsmall().ghost().label("Remove").on_click(on(&store, |s, cx| s.set_plan_text(String::new(), String::new(), cx))))
                     .into_any_element()
             })
-            .child(row().child(Button::new("plan-file").primary().label("Load a .build file…").on_click(on(&store, |s, cx| s.load_build_file(cx)))).child(muted("from the in-game build planner (Documents\\My Games\\Path of Exile 2\\BuildPlanner)")))
+            .child(row().child(Button::new("plan-file").cursor_pointer().primary().label("Load a .build file…").on_click(on(&store, |s, cx| s.load_build_file(cx)))).child(muted("from the in-game build planner (Documents\\My Games\\Path of Exile 2\\BuildPlanner)")))
             .child(Textarea::new(&self.plan_input).h(px(80.)))
-            .child(row().child(Button::new("plan-apply").label("Use this code / link").loading(s.plan_busy).on_click({
+            .child(row().child(Button::new("plan-apply").cursor_pointer().label("Use this code / link").loading(s.plan_busy).on_click({
                 let store = store.clone();
                 move |_, window, cx| {
                     let t = plan_input.read(cx).value().to_string();
@@ -1183,16 +1183,16 @@ impl MainView {
         // 2. your character
         let mut acc = col().gap_2();
         if connected {
-            acc = acc.child(row().child(dot(Tone::Green)).child(text("PoE account connected")).child(Button::new("logout").xsmall().ghost().label("Disconnect").on_click(on(&store, |s, cx| s.logout(cx)))));
+            acc = acc.child(row().child(dot(Tone::Green)).child(text("PoE account connected")).child(Button::new("logout").cursor_pointer().xsmall().ghost().label("Disconnect").on_click(on(&store, |s, cx| s.logout(cx)))));
             if s.chars.is_empty() {
-                acc = acc.child(Button::new("chars").small().label(if s.chars_busy { "Loading characters…" } else { "Show my characters" }).loading(s.chars_busy).on_click(on(&store, |s, cx| s.load_characters(cx))));
+                acc = acc.child(Button::new("chars").cursor_pointer().small().label(if s.chars_busy { "Loading characters…" } else { "Show my characters" }).loading(s.chars_busy).on_click(on(&store, |s, cx| s.load_characters(cx))));
             } else {
                 let mut grid = div().flex().flex_row().flex_wrap().gap_2();
                 for ch in s.chars.iter().take(24) {
                     let name = ch.name.clone();
                     let selected = poe.character.as_deref() == Some(&ch.name) && s.st.use_account;
                     grid = grid.child(
-                        Button::new(SharedString::from(format!("ch-{}", ch.name)))
+                        Button::new(SharedString::from(format!("ch-{}", ch.name))).cursor_pointer()
                             .small()
                             .selected(selected)
                             .label(format!("{} · {} {} · {}", ch.name, ch.class, ch.level, ch.league))
@@ -1204,7 +1204,7 @@ impl MainView {
             if s.st.use_account {
                 acc = acc
                     .child(
-                        Switch::new("autosync")
+                        Switch::new("autosync").cursor_pointer()
                             .checked(poe.auto_sync)
                             .label("Update by itself (on level-up, zone changes and every few minutes)")
                             .on_click(on(&store, |s, cx| {
@@ -1219,14 +1219,14 @@ impl MainView {
             }
         } else {
             acc = acc
-                .child(row().child(Button::new("login").primary().label("Connect my PoE account").on_click(on(&store, |s, cx| s.login(cx)))).child(muted("Same login Path of Building uses. Read-only; the token stays on this PC.")))
+                .child(row().child(Button::new("login").cursor_pointer().primary().label("Connect my PoE account").on_click(on(&store, |s, cx| s.login(cx)))).child(muted("Same login Path of Building uses. Read-only; the token stays on this PC.")))
                 .when(s.svc.account.login_pending(), |d| d.child(muted("Waiting for the browser…")));
         }
         let char_input = self.char_input.clone();
         let level_input = self.level_input.clone();
         let mut acts = row().child(muted("Act:"));
         for (v, l) in [("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("endgame", "Maps")] {
-            acts = acts.child(Button::new(SharedString::from(format!("act-{v}"))).xsmall().label(l).selected(s.st.act == v).on_click(on(&store, move |s, cx| {
+            acts = acts.child(Button::new(SharedString::from(format!("act-{v}"))).cursor_pointer().xsmall().label(l).selected(s.st.act == v).on_click(on(&store, move |s, cx| {
                 s.st.act = v.into();
                 s.save(cx);
                 s.analyze(cx);
@@ -1240,7 +1240,7 @@ impl MainView {
             .child(Textarea::new(&self.char_input).h(px(70.)))
             .child(
                 row()
-                    .child(Button::new("char-apply").small().label("Use this code").on_click({
+                    .child(Button::new("char-apply").cursor_pointer().small().label("Use this code").on_click({
                         let store = store.clone();
                         move |_, _, cx| {
                             let t = char_input.read(cx).value().to_string();
@@ -1256,7 +1256,7 @@ impl MainView {
             )
             .child(acts.child(muted("— later acts lower your resistances")))
             .when(!s.st.use_account, |d| {
-                d.child(row().child(muted("Level:")).child(div().w(px(80.)).child(Input::new(&self.level_input))).child(Button::new("lvl").xsmall().label("Set").on_click({
+                d.child(row().child(muted("Level:")).child(div().w(px(80.)).child(Input::new(&self.level_input))).child(Button::new("lvl").cursor_pointer().xsmall().label("Set").on_click({
                     let store = store.clone();
                     move |_, _, cx| {
                         let v: f64 = level_input.read(cx).value().trim().parse().unwrap_or(1.0);
@@ -1269,7 +1269,7 @@ impl MainView {
                 })))
             })
             .when(!s.st.gear.is_empty(), |d| {
-                d.child(row().child(muted(format!("{} pasted item(s) are worn on top of your character.", s.st.gear.len()))).child(Button::new("gear-clear").xsmall().ghost().label("Clear").on_click(on(&store, |s, cx| {
+                d.child(row().child(muted(format!("{} pasted item(s) are worn on top of your character.", s.st.gear.len()))).child(Button::new("gear-clear").cursor_pointer().xsmall().ghost().label("Clear").on_click(on(&store, |s, cx| {
                     s.st.gear.clear();
                     s.save(cx);
                     s.analyze(cx);
@@ -1289,7 +1289,7 @@ impl MainView {
                 row()
                     .child(if s.key_present { pill("key saved", Tone::Green) } else { pill("no key", Tone::Gray) })
                     .child(div().w(px(320.)).child(Input::new(&self.key_input)))
-                    .child(Button::new("key").small().label("Save key").on_click({
+                    .child(Button::new("key").cursor_pointer().small().label("Save key").on_click({
                         let store = store.clone();
                         move |_, window, cx| {
                             let k = key_input.read(cx).value().to_string();
@@ -1297,14 +1297,14 @@ impl MainView {
                             store.update(cx, |s, cx| s.set_api_key(k, cx));
                         }
                     }))
-                    .when(s.key_present, |r| r.child(Button::new("key-rm").xsmall().ghost().label("Remove").on_click(on(&store, |s, cx| s.set_api_key(String::new(), cx))))),
+                    .when(s.key_present, |r| r.child(Button::new("key-rm").cursor_pointer().xsmall().ghost().label("Remove").on_click(on(&store, |s, cx| s.set_api_key(String::new(), cx))))),
             )
             .child(title("Game log"))
             .child(match &log.file {
                 Some(f) if log.watching => row().child(dot(Tone::Green)).child(muted(format!("Following {}", f.display()))).into_any_element(),
                 _ => row().child(dot(Tone::Orange)).child(muted("Looking for the game's log… (start the game once if it's not found)")).into_any_element(),
             })
-            .child(row().child(div().w(px(420.)).child(Input::new(&self.log_input))).child(Button::new("log").small().label("Use this file").on_click({
+            .child(row().child(div().w(px(420.)).child(Input::new(&self.log_input))).child(Button::new("log").cursor_pointer().small().label("Use this file").on_click({
                 let store = store.clone();
                 move |_, _, cx| {
                     let p = log_input.read(cx).value().to_string();
@@ -1322,7 +1322,7 @@ impl MainView {
                 pob.boot_ms.lock().unwrap().map(|m| format!(" · started in {:.1} s", m as f64 / 1000.0)).unwrap_or_default()
             )))
             .children(pob.last_error.lock().unwrap().clone().map(|e| text(e).text_color(tone(Tone::Red))))
-            .child(row().child(muted(if s.data_ready { "Item data loaded." } else { "Item data not loaded yet." })).child(Button::new("data").xsmall().label("Rebuild item data from PoB").loading(s.data_busy).on_click(on(&store, |s, cx| s.rebuild_data(cx)))))
+            .child(row().child(muted(if s.data_ready { "Item data loaded." } else { "Item data not loaded yet." })).child(Button::new("data").cursor_pointer().xsmall().label("Rebuild item data from PoB").loading(s.data_busy).on_click(on(&store, |s, cx| s.rebuild_data(cx)))))
             .child(muted("Hotkeys: Ctrl+Shift+Space shows/hides the overlay · Ctrl+Shift+X checks the item on the clipboard."));
 
         let extras = extras.child(self.update_row(cx));
@@ -1348,7 +1348,7 @@ fn bulk_card(b: &super::store::Bulk, s: &Store, store: &Entity<Store>) -> Div {
     let ups = b.rows.iter().filter(|r| r.kind.map_or(false, |k| k.is_upgrade())).count();
     let mut d = card()
         .gap_0()
-        .child(row().justify_between().pb_2().child(col().gap_0p5().child(h2(src)).child(muted(format!("{} item{} checked · {} upgrade{}{}", b.rows.len(), if b.rows.len() == 1 { "" } else { "s" }, ups, if ups == 1 { "" } else { "s" }, if b.failed > 0 { format!(" · {} couldn't be read", b.failed) } else { String::new() })))).child(Button::new("bulk-x").xsmall().ghost().label("Clear").on_click(on(store, |s, cx| {
+        .child(row().justify_between().pb_2().child(col().gap_0p5().child(h2(src)).child(muted(format!("{} item{} checked · {} upgrade{}{}", b.rows.len(), if b.rows.len() == 1 { "" } else { "s" }, ups, if ups == 1 { "" } else { "s" }, if b.failed > 0 { format!(" · {} couldn't be read", b.failed) } else { String::new() })))).child(Button::new("bulk-x").cursor_pointer().xsmall().ghost().label("Clear").on_click(on(store, |s, cx| {
             s.bulk = None;
             cx.notify();
         }))));
@@ -1528,11 +1528,11 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
             col()
                 .gap_1()
                 .child(row().child(div().min_w_0().text_sm().text_color(c(TEXT)).child(format!("{} listed", p.total))).child(muted(format!("— {}", p.basis))))
-                .child(row().child(muted(format!("Cheapest: {listed}"))).child(Button::new("trade-open").xsmall().ghost().icon(Ico::ExternalLink).label("Open on trade").on_click(move |_, _, cx| cx.open_url(&url))))
+                .child(row().child(muted(format!("Cheapest: {listed}"))).child(Button::new("trade-open").cursor_pointer().xsmall().ghost().icon(Ico::ExternalLink).label("Open on trade").on_click(move |_, _, cx| cx.open_url(&url))))
                 .into_any_element()
         }
-        (Some(Err(e)), _) => row().child(muted(e.clone())).child(Button::new("price-retry").xsmall().ghost().label("Try again").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
-        (None, _) if !s.ssf_mode() && matches!(ch.compare.item.rarity.as_str(), "RARE" | "UNIQUE" | "MAGIC") => row().child(Button::new("price").small().outline().icon(Ico::ShoppingCart).label("Price check").tooltip("Search the trade site for similar items (2 requests)").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
+        (Some(Err(e)), _) => row().child(muted(e.clone())).child(Button::new("price-retry").cursor_pointer().xsmall().ghost().label("Try again").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
+        (None, _) if !s.ssf_mode() && matches!(ch.compare.item.rarity.as_str(), "RARE" | "UNIQUE" | "MAGIC") => row().child(Button::new("price").cursor_pointer().small().outline().icon(Ico::ShoppingCart).label("Price check").tooltip("Search the trade site for similar items (2 requests)").on_click(on(store, |s, cx| s.price_check(cx)))).into_any_element(),
         _ => div().into_any_element(),
     };
     d = d.child(
@@ -1558,7 +1558,7 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
             .children(o.cons.iter().map(|p| text(format!("− {p}"))))
             .into_any_element(),
         (Some(Err(e)), _) => text(e.clone()).text_color(tone(Tone::Red)).into_any_element(),
-        (None, _) if s.key_present => Button::new("ai-item").small().ghost().label("Ask the AI coach about it").on_click(on(store, |s, cx| s.ask_item_ai(cx))).into_any_element(),
+        (None, _) if s.key_present => Button::new("ai-item").cursor_pointer().small().ghost().label("Ask the AI coach about it").on_click(on(store, |s, cx| s.ask_item_ai(cx))).into_any_element(),
         _ => div().into_any_element(),
     };
     d.child(ai)
@@ -1583,7 +1583,7 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
             format!("{} upgrade{} among the {} cheapest of {} listed under {} Exalted — biggest gain first.", f.buys.len(), if f.buys.len() == 1 { "" } else { "s" }, f.tried, f.total, trim_num(f.budget))
         }))
         .child(
-            Button::new(SharedString::from(format!("fu-open-{slot}")))
+            Button::new(SharedString::from(format!("fu-open-{slot}"))).cursor_pointer()
                 .xsmall()
                 .ghost()
                 .icon(Ico::ExternalLink)
@@ -1601,13 +1601,13 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str) -> AnyElement {
                 .child(col().gap_0p5().flex_1().min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(b.name.clone())).child(div().min_w_0().text_xs().text_color(tone(Tone::Green)).child(b.impact.clone())))
                 .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("{} ex", trim_num(b.price))))
                 .child(
-                    Button::new(SharedString::from(format!("fu-wh-{slot}-{i}")))
+                    Button::new(SharedString::from(format!("fu-wh-{slot}-{i}"))).cursor_pointer()
                         .xsmall()
                         .outline()
                         .icon(Ico::ClipboardCopy)
                         .label("Whisper")
                         .tooltip(format!("Copy the message to {} — paste it in the game chat", if b.seller.is_empty() { "the seller" } else { b.seller.as_str() }))
-                        .disabled(whisper.is_empty())
+                        .disabled(whisper.is_empty()).when(whisper.is_empty(), |b| b.cursor_not_allowed())
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()))),
                 ),
         );
