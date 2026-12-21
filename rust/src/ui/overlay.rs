@@ -397,8 +397,42 @@ mod native {
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
             SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize);
             SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // exactly the primary screen, in physical pixels (sizing through display scale came out at 2/3 of a 150% screen)
+            let (w, hgt) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, w, hgt, SWP_NOACTIVATE);
+            if std::env::var("POE2_OVERLAY_ACCENT").is_err() {
+                no_accent(h);
+            }
         }
+    }
+
+    /// gpui makes "transparent" windows with a DWM accent gradient, which leaves a faint dark tint over everything
+    /// under the overlay. The content is already transparent (premultiplied alpha), so switch the accent off.
+    #[cfg(windows)]
+    unsafe fn no_accent(h: HWND) {
+        #[repr(C)]
+        struct AccentPolicy {
+            state: u32,
+            flags: u32,
+            color: u32,
+            animation: u32,
+        }
+        #[repr(C)]
+        struct CompData {
+            attrib: u32,
+            data: *mut core::ffi::c_void,
+            size: usize,
+        }
+        type SetWca = unsafe extern "system" fn(HWND, *mut CompData) -> BOOL;
+        let user32 = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"user32.dll".as_ptr() as *const u8);
+        if user32.is_null() {
+            return;
+        }
+        let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr() as *const u8) else { return };
+        let f: SetWca = std::mem::transmute(f);
+        let mut accent = AccentPolicy { state: 0, flags: 0, color: 0, animation: 0 };
+        let mut d = CompData { attrib: 19 /* WCA_ACCENT_POLICY */, data: &mut accent as *mut _ as *mut _, size: std::mem::size_of::<AccentPolicy>() };
+        f(h, &mut d);
     }
     #[cfg(windows)]
     pub fn set_click_through(hwnd: isize, on: bool) {
