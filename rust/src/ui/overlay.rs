@@ -27,8 +27,8 @@ pub struct OverlayView {
     which: Card,
     /// the card's size as laid out (the window is resized to it)
     rect: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    /// dragging: cursor on screen and card position when it started (logical px)
-    drag: Option<((f32, f32), (f32, f32))>,
+    /// Windows is moving the card (its own smooth move loop, like dragging a title bar)
+    drag: bool,
     dismissed: Option<std::time::Instant>,
     /// last time the mouse was over the item card: it stays up while you read it
     hover_at: Option<std::time::Instant>,
@@ -70,23 +70,26 @@ impl OverlayView {
         cx.spawn(async move |this, cx| {
             let mut placed: Option<(i32, i32, i32, i32)> = None;
             loop {
-                let dragging = this.update(cx, |v, _| v.drag.is_some()).unwrap_or(false);
-                cx.background_executor().timer(Duration::from_millis(if dragging { 15 } else { 60 })).await;
+                cx.background_executor().timer(Duration::from_millis(60)).await;
                 let r = this.update(cx, |v, cx| {
-                    // dragging follows the cursor on screen (the window moves under it)
-                    if let Some((start, from)) = v.drag {
-                        match native::cursor_screen(scale) {
-                            Some(p) if native::left_button_down() => {
-                                let pos = (from.0 + p.0 - start.0, from.1 + p.1 - start.1);
-                                v.store.update(cx, |s, _| match v.which {
+                    // while Windows moves the card, leave the window alone; when it's dropped, remember where
+                    if v.drag {
+                        if native::left_button_down() {
+                            return;
+                        }
+                        v.drag = false;
+                        if let (Some((x, y)), Some(p)) = (native::client_origin(v.hwnd), placed) {
+                            let pos = (x as f32 / scale, y as f32 / scale);
+                            v.store.update(cx, |s, cx| {
+                                match v.which {
                                     Card::Hud => s.st.hud_pos = Some(pos),
                                     Card::Verdict => s.st.verdict_pos = Some(pos),
-                                });
-                            }
-                            _ => {
-                                v.drag = None;
-                                v.store.update(cx, |s, cx| s.save(cx));
-                            }
+                                }
+                                s.save(cx);
+                            });
+                            // it's already there: don't move it again over rounding
+                            let (x, y) = v.pos(cx);
+                            placed = Some(((x * scale).round() as i32, (y * scale).round() as i32, p.2, p.3));
                         }
                     }
                     if v.which == Card::Verdict && native::cursor_over(v.hwnd) {
@@ -136,7 +139,7 @@ impl OverlayView {
             }
         })
         .detach();
-        OverlayView { store, which, rect: Default::default(), drag: None, dismissed: None, hover_at: None, was_visible: false, hwnd }
+        OverlayView { store, which, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: false, hwnd }
     }
 
     /// Where the card goes on screen (logical px).
@@ -185,6 +188,7 @@ impl OverlayView {
                     .cursor_pointer()
                     .hover(|d| d.bg(ca(0xffffff, 0.08)))
                     .child(icon(Ico::Close, 12., c(FAINT)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if which == Card::Hud {
                             this.store.update(cx, |s, cx| {
@@ -199,11 +203,10 @@ impl OverlayView {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, _: &MouseDownEvent, _, _| {
                     let _ = which;
-                    if let Some(p) = native::cursor_screen(window.scale_factor()) {
-                        this.drag = Some((p, this.pos(cx)));
-                    }
+                    this.drag = true;
+                    native::begin_move(this.hwnd);
                 }),
             )
     }
@@ -448,6 +451,28 @@ mod native {
             SetWindowPos(h_, HWND_TOPMOST, x - ox, y - oy, w + fw, h + fh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
+    /// Hand the drag to Windows (as if the title bar was grabbed): smooth, no per-frame work on our side.
+    #[cfg(windows)]
+    pub fn begin_move(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            PostMessageW(hwnd as HWND, WM_SYSCOMMAND, (SC_MOVE | 2) as usize, 0);
+        }
+    }
+    /// Top-left of the drawing area on screen, physical px.
+    #[cfg(windows)]
+    pub fn client_origin(hwnd: isize) -> Option<(i32, i32)> {
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            (windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd as HWND, &mut p) != 0).then_some((p.x, p.y))
+        }
+    }
     #[cfg(windows)]
     pub fn hide(hwnd: isize) {
         if hwnd != 0 {
@@ -489,6 +514,12 @@ mod native {
     pub fn place(_: isize, _: (i32, i32, i32, i32)) {}
     #[cfg(not(windows))]
     pub fn hide(_: isize) {}
+    #[cfg(not(windows))]
+    pub fn begin_move(_: isize) {}
+    #[cfg(not(windows))]
+    pub fn client_origin(_: isize) -> Option<(i32, i32)> {
+        None
+    }
     #[cfg(not(windows))]
     pub fn cursor_screen(_: f32) -> Option<(f32, f32)> {
         None
