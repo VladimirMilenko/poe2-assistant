@@ -259,8 +259,19 @@ impl MainView {
     }
 
     fn toasts(&self, s: &Store) -> impl IntoElement {
+        let store = self.store.clone();
         div().absolute().bottom_4().right_4().flex().flex_col().gap_2().w(px(380.)).children(s.toasts.iter().map(|t| {
+            // long messages (errors from the trade site, file paths) wrap inside the card and are capped
+            let mut msg: String = t.text.chars().take(260).collect();
+            if t.text.chars().count() > 260 {
+                msg.push('…');
+            }
+            let id = t.id;
+            let st2 = store.clone();
             row()
+                .items_start()
+                .gap_3()
+                .w_full()
                 .px_4()
                 .py_3()
                 .rounded(px(R_CARD))
@@ -268,9 +279,17 @@ impl MainView {
                 .border_1()
                 .border_color(c(BORDER_STRONG))
                 .shadow_lg()
-                .child(dot(t.tone))
-                .child(text(t.text.clone()))
+                .overflow_hidden()
+                .cursor_pointer()
+                .child(div().pt(px(6.)).flex_none().child(dot(t.tone)))
+                .child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).line_height(px(20.)).child(msg))
                 .id(t.id as usize)
+                .on_click(move |_, _, cx| {
+                    st2.update(cx, |s, cx| {
+                        s.toasts.retain(|x| x.id != id);
+                        cx.notify();
+                    })
+                })
         }))
     }
 }

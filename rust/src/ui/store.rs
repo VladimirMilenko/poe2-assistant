@@ -139,7 +139,8 @@ impl Store {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             let ok = this.update(cx, |s, cx| {
                 let n = s.toasts.len();
-                s.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(6));
+                // longer messages and errors stay up longer
+                s.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.tone == Tone::Red || t.text.len() > 90 { 10 } else { 6 }));
                 if n != s.toasts.len() {
                     cx.notify();
                 }
@@ -216,6 +217,10 @@ impl Store {
         })
         .detach();
         s.check_app_update(false, cx);
+        #[cfg(debug_assertions)]
+        if let Ok(t) = std::env::var("POE2_TOAST") {
+            s.toast(t, Tone::Red, cx); // debug builds: preview a notification
+        }
         s.check_update(cx);
         if configured {
             s.analyze(cx);

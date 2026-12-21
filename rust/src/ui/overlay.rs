@@ -156,7 +156,7 @@ impl Render for OverlayView {
         if !s.overlay_visible {
             return root;
         }
-        let card_style = |d: Div| d.flex().flex_col().gap_1().p_2().w(px(330.)).bg(ca(0x14110e, 0.93)).border_1().border_color(ca(BORDER, 0.9)).rounded_md().shadow_lg();
+        let card_style = |d: Div| d.flex().flex_col().gap_1().p_2().w(px(330.)).overflow_hidden().bg(ca(0x14110e, 0.93)).border_1().border_color(ca(BORDER, 0.9)).rounded_md().shadow_lg();
 
         // HUD
         if s.st.hud {
@@ -166,7 +166,7 @@ impl Render for OverlayView {
             match s.analysis.as_ref().filter(|a| a.you.is_some()) {
                 Some(a) => {
                     let you = a.you();
-                    hud = hud.child(row().justify_between().child(text(format!("{} {}", you.state.who(), you.state.level))).child(muted(format!("{} DPS · {} life", crate::assess::fmt_num(Some(dps_of(&you.state.stats)), 0), crate::assess::fmt_num(you.state.stats.get("Life"), 0)))));
+                    hud = hud.child(row().justify_between().flex_wrap().child(text(format!("{} {}", you.state.who(), you.state.level))).child(muted(format!("{} DPS · {} life", crate::assess::fmt_num(Some(dps_of(&you.state.stats)), 0), crate::assess::fmt_num(you.state.stats.get("Life"), 0)))));
                     if let Some((d, at)) = s.death.as_ref().filter(|d| d.1.elapsed() < Duration::from_secs(120)) {
                         let _ = at;
                         hud = hud.child(
@@ -184,18 +184,18 @@ impl Render for OverlayView {
                     if let Some(al) = s.area_level {
                         let gap = al as f64 - you.state.level;
                         if gap >= 3.0 {
-                            hud = hud.child(row().gap_1().child(dot(Tone::Orange)).child(div().text_xs().text_color(c(TEXT)).child(format!("Area level {al} — {gap:.0} above you, play carefully"))));
+                            hud = hud.child(row().gap_1().items_start().child(div().mt(px(4.)).flex_none().child(dot(Tone::Orange))).child(div().flex_1().min_w_0().text_xs().text_color(c(TEXT)).child(format!("Area level {al} — {gap:.0} above you, play carefully"))));
                         }
                     }
                     let problems: Vec<_> = health_checks(a).into_iter().filter(|h| !h.ok).collect();
                     if !problems.is_empty() {
-                        hud = hud.child(div().flex().flex_col().gap_0p5().children(problems.into_iter().map(|h| row().gap_1().child(dot(Tone::Orange)).child(div().text_xs().text_color(c(TEXT)).child(format!("{}: {}", h.label, h.text))))));
+                        hud = hud.child(div().flex().flex_col().gap_0p5().children(problems.into_iter().map(|h| row().gap_1().items_start().child(div().mt(px(4.)).flex_none().child(dot(Tone::Orange))).child(div().flex_1().min_w_0().text_xs().text_color(c(TEXT)).child(format!("{}: {}", h.label, h.text))))));
                     }
                     let adv = build_advice(a);
                     hud = hud.child(div().text_xs().text_color(c(MUTED)).child("Next:"));
                     for ad in adv.iter().take(3) {
                         let (_, tn) = impact_level(ad.score);
-                        hud = hud.child(row().gap_1().items_start().child(div().mt(px(4.)).child(dot(tn))).child(div().text_xs().text_color(c(TEXT)).child(ad.title.clone())));
+                        hud = hud.child(row().gap_1().items_start().child(div().mt(px(4.)).flex_none().child(dot(tn))).child(div().flex_1().min_w_0().text_xs().text_color(c(TEXT)).child(ad.title.clone())));
                     }
                     if s.busy {
                         hud = hud.child(muted("updating…"));

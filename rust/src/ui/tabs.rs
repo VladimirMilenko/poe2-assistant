@@ -1227,21 +1227,25 @@ pub fn verdict_card(ch: &super::store::Check, s: &Store, store: &Entity<Store>, 
         .child(
             row()
                 .gap_4()
-                .child(art_tile(s.art_for(&[ch.compare.item.display_name().as_str(), ch.compare.item.base_name.as_str()]), slot_icon(&v.slot), 52.))
+                .child(art_tile(s.art_for(&[ch.compare.item.display_name().as_str(), ch.compare.item.base_name.as_str()]), slot_icon(&v.slot), if full { 52. } else { 40. }))
                 .child(
                     col()
+                        .flex_1()
+                        .min_w_0()
                         .gap_1()
-                        .child(row().child(div().text_lg().text_color(tone(tn)).child(arrow)).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(tone(tn)).child(t)))
-                        .child(row().child(item_line(&ch.compare.item)).child(div().text_xs().text_color(c(FAINT)).child(format!("for your {}", slot_name(&v.slot))))),
+                        .child(row().items_start().child(div().flex_none().text_lg().text_color(tone(tn)).child(arrow)).child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(tone(tn)).child(t)))
+                        .child(row().flex_wrap().child(item_line(&ch.compare.item).flex_wrap()).child(div().text_xs().text_color(c(FAINT)).child(format!("for your {}", slot_name(&v.slot))))),
                 ),
         )
         .child(impact_pills(&v.delta))
-        .children(v.reasons.iter().map(|r| muted(r.clone())))
+        .children(v.reasons.iter().map(|r| muted(r.clone()).min_w_0()))
         .when(ch.craft.iter().any(|l| !full || !is_vendor_line(l)), |d| {
             d.child(col().gap_1().pt_2().border_t_1().border_color(c(BORDER)).child(eyebrow("Crafting")).children(ch.craft.iter().filter(|l| !full || !is_vendor_line(l)).map(|r| row().items_start().gap_2().child(icon(Ico::Hammer, 13., c(FAINT))).child(div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(r.clone())))))
         });
     if !full {
-        return d;
+        // overlay: just the decision, one line
+        let (dt, dtn, dico, _) = decision(ch, v);
+        return d.child(row().gap_2().pt_1().border_t_1().border_color(c(BORDER)).child(icon(dico, 14., tone(dtn))).child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(tone(dtn)).child(dt)));
     }
     if let Some(r) = v.vs_realistic {
         d = d.child(muted(format!("About {:.0}% as good as a typical rare for your level in that slot.", (r * 100.0).clamp(0.0, 999.0))));
