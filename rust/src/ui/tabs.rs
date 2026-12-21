@@ -123,7 +123,7 @@ impl MainView {
 
         // journey alerts: unspent passive points, a recent death
         let mut alerts = col().gap_2();
-        if let Some(pc) = crate::journey::points_check(&a, &s.st.act, &s.st.campaign_done).filter(|p| p.unspent > 0) {
+        if let Some(pc) = crate::journey::points_check(&a, &s.st.act, &s.rewards_done()).filter(|p| p.unspent > 0) {
             alerts = alerts.child(accent_card(Tone::Orange).child(row().justify_between().child(row().gap_3().child(icon(Ico::CircleAlert, 18., tone(Tone::Orange))).child(title("You probably have passive points to spend")).child(pill(format!("{} point{}", pc.unspent, if pc.unspent > 1 { "s" } else { "" }), Tone::Orange))).child(Button::new("al-pts").xsmall().ghost().label("Passive tree →").on_click(on(&store, |s, cx| s.set_tab(Tab::Passives, cx))))));
         }
         if let Some((t, tn)) = s.area_level.and_then(|al| crate::extras::level_gap(a.level(), al)) {
@@ -758,7 +758,7 @@ impl MainView {
         let Some(misc) = s.misc.clone() else {
             return div().into_any_element();
         };
-        let Some(u) = crate::extras::utility_advice(a, &misc, s.st.campaign_done.contains("a2-relics") as usize) else {
+        let Some(u) = crate::extras::utility_advice(a, &misc, s.rewards_done().contains("a2-relics") as usize) else {
             return card().child(h2("Charms and flasks")).child(muted("Connect your PoE account (Setup) to see the charms and flasks you have equipped.")).into_any_element();
         };
         let tile = |e: &crate::extras::Equipped| {

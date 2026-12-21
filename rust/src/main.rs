@@ -112,6 +112,8 @@ mod selftest {
             level: 32.0,
             act: "3".into(),
             combat: crate::assistant::CombatReq { mode: "clear".into(), overrides: Default::default() },
+            // --account: the character last synced from the PoE account (state dir), instead of a file
+            character_json: std::env::args().any(|x| x == "--account").then(crate::config::stored_character).flatten().map(|c| c.json),
             ..Default::default()
         };
         let a = match s.assistant.analyze(&req) {
@@ -123,6 +125,7 @@ mod selftest {
         };
         let you = a.you();
         println!("analysis ok ({} ms): {} level {} — DPS {:.0}, life {:.0}", t0.elapsed().as_millis(), you.state.who(), you.state.level, crate::combat::dps_of(&you.state.stats), you.state.stats.g("Life"));
+        println!("campaign rewards seen on the character: {:?}", crate::journey::inferred(&a));
         if let Some(p) = &a.plan {
             println!("plan: {} ({} nodes)", p.name, p.details.node_ids.len());
         }

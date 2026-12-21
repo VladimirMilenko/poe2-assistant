@@ -54,6 +54,59 @@ pub const CAMPAIGN: &[Reward] = &[
     r("a6-doryani", 6, "The Ziggurat Refuge", "Doryani, after the campaign", Grant::Points(2), "+2 passive points"),
 ];
 
+/// Reward passives the game puts on your tree when you get a campaign reward (PoB tree 1.0, `isQuestReward`).
+pub const QUEST_NODES: &[(i64, &str)] = &[
+    (34570, "a1-beira"),     // Head of the Winter Wolf
+    (17386, "a1-candlemass"), // Candlemass' Essence
+    (46213, "a1-mist"),      // Gembloom Skull
+    (22820, "a2-relics"),    // Clan Relics
+    (49308, "a2-sisters"),   // Sisters of Garukhan
+    (14354, "a3-ignagduk"),  // Gemrot Skull
+    (52660, "a3-venom"),     // Venom Draught
+    (49123, "a3-blackjaw"),  // The Flame Core
+    (9654, "a4-silent"),     // Eye of Hinekora
+    (7855, "a4-tattoos"),    // Tattoo of Ngamahu
+    (30762, "a4-tattoos"),   // Tattoo of Tawhoa
+    (61559, "a4-tattoos"),   // Tattoo of Tasalio
+    (64768, "a4-justice"),   // Goddess of Justice
+    (61963, "a4-shark"),     // Karui Lesson
+    (48343, "a5-supply"),    // Mysterious Vial
+    (55625, "a5-blight"),    // Gemcrust Skull
+    // other reward passives (interludes): not in the checklist, but not regular points either
+    (7753, ""),
+    (44745, ""),
+    (57906, ""),
+];
+
+/// Campaign rewards your character shows it has: reward passives on its tree, and passive-point rewards in campaign
+/// order for as many points as the tree has beyond what your level gives. `(id, exact)`; exact = seen on the tree.
+pub fn inferred(a: &Analysis) -> Vec<(&'static str, bool)> {
+    let Some(you) = a.you.as_ref() else { return vec![] };
+    let ids = &you.details.node_ids;
+    let mut out: Vec<(&'static str, bool)> = vec![];
+    for (n, id) in QUEST_NODES {
+        if !id.is_empty() && ids.contains(n) && !out.iter().any(|o| o.0 == *id) {
+            out.push((id, true));
+        }
+    }
+    let c = &you.details.counts;
+    let regular = (c.normal + c.notable + c.keystone) as i64 - quest_nodes_on(a);
+    let mut proven = (regular - (you.state.level as i64 - 1).max(0)).max(0);
+    for r in CAMPAIGN {
+        if let Grant::Points(n) = r.grant {
+            if proven >= n as i64 {
+                proven -= n as i64;
+                out.push((r.id, false));
+            }
+        }
+    }
+    out
+}
+/// How many reward passives are on the tree (they are free and don't use passive points).
+fn quest_nodes_on(a: &Analysis) -> i64 {
+    a.you.as_ref().map_or(0, |y| y.details.node_ids.iter().filter(|n| QUEST_NODES.iter().any(|q| q.0 == **n)).count() as i64)
+}
+
 pub fn act_num(act: &str) -> u32 {
     if act == "endgame" {
         7
@@ -79,7 +132,7 @@ pub struct PointsCheck {
 pub fn points_check(a: &Analysis, act: &str, done: &BTreeSet<String>) -> Option<PointsCheck> {
     let you = a.you.as_ref()?;
     let c = &you.details.counts;
-    let allocated = (c.normal + c.notable + c.keystone) as i64;
+    let allocated = (c.normal + c.notable + c.keystone) as i64 - quest_nodes_on(a);
     let from_level = (you.state.level as i64 - 1).max(0);
     let ticked: i64 = CAMPAIGN.iter().filter(|r| done.contains(r.id)).map(|r| if let Grant::Points(n) = r.grant { n as i64 } else { 0 }).sum();
     let quest_proven = (allocated - from_level).max(0);

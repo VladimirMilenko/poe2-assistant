@@ -160,7 +160,7 @@ impl MainView {
                 let active = s.tab == t;
                 let st2 = store.clone();
                 let badge = match t {
-                    Tab::Journey => s.analysis.as_ref().and_then(|a| crate::journey::points_check(a, &s.st.act, &s.st.campaign_done)).filter(|p| p.unspent > 0).map(|p| p.unspent.to_string()),
+                    Tab::Journey => s.analysis.as_ref().and_then(|a| crate::journey::points_check(a, &s.st.act, &s.rewards_done())).filter(|p| p.unspent > 0).map(|p| p.unspent.to_string()),
                     _ => None,
                 };
                 nav = nav.child(

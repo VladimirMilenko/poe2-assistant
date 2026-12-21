@@ -22,7 +22,7 @@ impl MainView {
         let mut out = col().gap_6();
 
         // passive points
-        if let Some(pc) = a.as_ref().and_then(|a| points_check(a, &s.st.act, &s.st.campaign_done)) {
+        if let Some(pc) = a.as_ref().and_then(|a| points_check(a, &s.st.act, &s.rewards_done())) {
             let num = |label: &str, v: String| col().gap_0p5().child(div().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v)).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(label.to_string()));
             let mut bx = card()
                 .gap_4()
@@ -107,7 +107,7 @@ impl MainView {
         if let Some(a) = &a {
             let act = act_num(&s.st.act);
             if (1..=6).contains(&act) {
-                let util = s.misc.as_ref().and_then(|m| crate::extras::utility_advice(a, m, s.st.campaign_done.contains("a2-relics") as usize));
+                let util = s.misc.as_ref().and_then(|m| crate::extras::utility_advice(a, m, s.rewards_done().contains("a2-relics") as usize));
                 let checks = crate::extras::boss_prep(a, util.as_ref());
                 let mut bx = card().gap_2();
                 for ch in &checks {
@@ -178,14 +178,18 @@ impl MainView {
 
         // campaign checklist
         let cur = act_num(&s.st.act);
+        let all_done = s.rewards_done();
+        let auto = s.analysis.as_ref().map(|a| crate::journey::inferred(a)).unwrap_or_default();
         let mut camp = card().gap_1();
         for act in 1..=6u32 {
             let rows: Vec<_> = CAMPAIGN.iter().filter(|r| r.act == act).collect();
-            let done = rows.iter().filter(|r| s.st.campaign_done.contains(r.id)).count();
+            let done = rows.iter().filter(|r| all_done.contains(r.id)).count();
             camp = camp.child(row().when(act > 1, |r| r.pt_4()).pb_1().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(format!("Act {act}"))).child(div().text_xs().text_color(c(FAINT)).child(format!("{done} of {} done", rows.len()))).when(act == cur, |r| r.child(pill("You're here", Tone::Gold))));
             for r in rows {
                 let id = r.id;
-                let ticked = s.st.campaign_done.contains(id);
+                let ticked = all_done.contains(id);
+                // shown by your character: on its tree, or passive points your tree proves you got
+                let seen = auto.iter().find(|x| x.0 == id).filter(|_| !s.st.campaign_done.contains(id)).map(|x| x.1);
                 let missed = !ticked && act < cur;
                 camp = camp.child(
                     row()
@@ -214,11 +218,12 @@ impl MainView {
                             Grant::Other => c(MUTED),
                         }).child(r.text))
                         .when(missed, |d| d.child(div().text_xs().text_color(tone(Tone::Yellow)).child("Missed?")))
+                        .when_some(seen, |d, exact| d.child(div().flex_none().text_xs().text_color(c(FAINT)).child(if exact { "on your tree" } else { "from your point count" })))
                         .on_click(on(&store, move |s, cx| s.toggle_reward(id, cx))),
                 );
             }
         }
-        out = out.child(col().gap_3().child(col().gap_1().child(h2("Permanent campaign rewards")).child(muted("They last forever and are easy to miss: 24 passive points, 100 spirit and resistances (PoE2 1.0). Tick what you've done."))).child(camp));
+        out = out.child(col().gap_3().child(col().gap_1().child(h2("Permanent campaign rewards")).child(muted("They last forever and are easy to miss: 24 passive points, 100 spirit and resistances (PoE2 1.0). Ticked automatically from your character where it shows (reward passives on your tree, and passive points beyond your level); tick the rest yourself."))).child(camp));
 
         // journal
         let j = &s.st.journal;

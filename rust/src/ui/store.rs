@@ -457,7 +457,7 @@ impl Store {
                 self.toast("Waiting for your character to be calculated…", Tone::Gray, cx);
                 return;
             };
-            let charms: Vec<String> = self.misc.as_ref().and_then(|m| crate::extras::utility_advice(&a, m, self.st.campaign_done.contains("a2-relics") as usize)).map(|u| u.charms.iter().map(|c| c.base.clone()).collect()).unwrap_or_default();
+            let charms: Vec<String> = self.misc.as_ref().and_then(|m| crate::extras::utility_advice(&a, m, (self.st.campaign_done.contains("a2-relics") || crate::journey::inferred(&a).iter().any(|r| r.0 == "a2-relics")) as usize)).map(|u| u.charms.iter().map(|c| c.base.clone()).collect()).unwrap_or_default();
             let r = crate::waystone::assess(crate::waystone::parse(&raw), &a.you().state.stats, a.level(), &charms);
             self.way = Some((r, Instant::now(), from_game));
             self.check = None;
@@ -1415,6 +1415,15 @@ impl Store {
     }
 
     // ───────── campaign checklist ─────────
+
+    /// Rewards ticked by hand plus the ones your character shows it has.
+    pub fn rewards_done(&self) -> std::collections::BTreeSet<String> {
+        let mut d = self.st.campaign_done.clone();
+        if let Some(a) = &self.analysis {
+            d.extend(crate::journey::inferred(a).into_iter().map(|r| r.0.to_string()));
+        }
+        d
+    }
 
     pub fn toggle_reward(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.st.campaign_done.remove(id) {
