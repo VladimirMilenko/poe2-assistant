@@ -207,7 +207,7 @@ pub fn figure(value: impl IntoElement, what: impl IntoElement, hex: u32) -> Div 
 }
 /// Figures side by side; they wrap when the window is narrow.
 pub fn figures(items: impl IntoIterator<Item = Div>) -> Div {
-    div().flex().flex_row().flex_wrap().gap_x(px(S48)).gap_y(px(S24)).min_w_0().children(items)
+    div().flex().flex_row().flex_wrap().gap_x(px(S32)).gap_y(px(S24)).min_w_0().children(items)
 }
 /// What a change is worth: gains in green, what it costs after them. Short form: damage, tankiness and speed, without
 /// the crumbs. `all`: resistances and requirements too.
@@ -237,6 +237,13 @@ pub fn gain_or(d: &Delta, all: bool, none: &'static str) -> Div {
     }
     base.children(good.into_iter().map(|t| (t, GOOD)).chain(bad.into_iter().map(|t| (t, SOFT))).map(|(t, h)| div().min_w_0().text_color(c(h)).child(if t.starts_with('-') { t.replacen('-', "−", 1) } else { t })))
 }
+/// The same from stored text ("damage +12%, tankiness -2%"): "+12% damage  −2% tankiness". Small.
+pub fn gain_text(t: &str) -> Div {
+    div().flex().flex_row().flex_wrap().gap_x(px(S12)).min_w_0().text_size(px(T_SMALL)).line_height(px(19.)).font_features(tabular()).children(t.split(", ").map(|p| {
+        let (what, n) = p.rsplit_once(' ').filter(|(_, n)| n.starts_with(['+', '-'])).unwrap_or((p, ""));
+        div().min_w_0().text_color(c(if n.starts_with('+') { GOOD } else { SOFT })).child(if n.is_empty() { what.to_string() } else { format!("{} {what}", n.replace('-', "−")) })
+    }))
+}
 /// `gain` at the end of a row, aligned right.
 pub fn gain_end(d: &Delta, all: bool) -> Div {
     gain(d, all).flex_none().max_w(px(236.)).justify_end().text_right()
@@ -246,6 +253,7 @@ pub fn note(tn: Tone, t: impl IntoElement) -> Div {
     row().items_start().gap(px(S12)).child(div().size(px(6.)).mt(px(8.5)).rounded_full().flex_none().bg(tone(tn))).child(div().flex_1().min_w_0().text_size(px(T_BODY)).line_height(px(22.)).text_color(c(INK)).child(t))
 }
 /// Work in progress, said quietly.
+#[allow(dead_code)]
 pub fn working(t: impl IntoElement) -> Div {
     row().gap(px(S8)).child(gpui_kit::component::spinner::Spinner::new().small()).child(small(t))
 }

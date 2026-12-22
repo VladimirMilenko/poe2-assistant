@@ -3,6 +3,8 @@
 //!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
 //!   --state noplan|loading|error|full   other situations (full = made-up search results, alerts and saved setups)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
+//!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
+//!   --click 900,455/300,520   click these points (px) on the first tab before its picture is taken
 //! Tabs: home item journey coach gear skills tree combat stats setup hud verdict. No trade or update requests are made.
 use gpui_kit::*;
 use std::time::{Duration, Instant};
@@ -136,6 +138,10 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
         let s2 = store.clone();
         let main = match cx.update(|cx| gpui_kit::open_window(hidden(w, h), cx, move |window, cx| cx.new(|cx| {
             let mut v = view::MainView::new(s2, window, cx);
+            let light: Vec<i64> = arg("--light").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+            if !light.is_empty() {
+                v.tree_view.update(cx, |t, cx| t.show(light, cx));
+            }
             v.expanded.extend(arg("--open").unwrap_or_default().split(',').map(String::from));
             v
         }))).await {
@@ -153,6 +159,7 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
                 break;
             }
         }
+        println!("fonts: {} / {}", super::display_font(), super::text_font());
         println!("ready after {} ms", t0.elapsed().as_millis());
         store.update(cx, |s, cx| {
             let raw = s.st.candidate.clone();
@@ -168,6 +175,7 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
                 s.toast("Copied. Paste it in the game's chat.", crate::assess::Tone::Green, cx);
             }
         });
+        let mut clicks: Vec<Point<Pixels>> = arg("--click").unwrap_or_default().split('/').filter_map(|p| p.split_once(',').and_then(|(x, y)| Some(point(px(x.parse().ok()?), px(y.parse().ok()?))))).collect();
         for t in &tabs {
             if t == "hud" || t == "verdict" {
                 let s2 = store.clone();
@@ -187,6 +195,15 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
                 s.tab = tab; // not set_tab: that starts trade searches on Gear
                 cx.notify();
             });
+            for p in clicks.drain(..) {
+                snap(main.0, (w, h), dir.join("click-before.png"), cx).await;
+                let _ = main.0.update(cx, |_, w, cx| {
+                    let m = Modifiers::default();
+                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: None, modifiers: m }), cx);
+                    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1, first_mouse: false }), cx);
+                    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1 }), cx);
+                });
+            }
             for y in &scrolls {
                 SCROLL.store(*y, std::sync::atomic::Ordering::Relaxed);
                 let name = if *y == 0 { format!("{t}.png") } else { format!("{t}-{y}.png") };

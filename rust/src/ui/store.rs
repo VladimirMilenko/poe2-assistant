@@ -140,6 +140,11 @@ pub struct Store {
     pub game_running: bool,
 }
 
+/// Screenshots (`--shots`) never touch the network or keep made-up state, whatever gets clicked.
+fn offline() -> bool {
+    cfg!(feature = "shots") && std::env::args().any(|a| a == "--shots")
+}
+
 impl Store {
     pub fn new(svc: Arc<Services>, cx: &mut Context<Self>) -> Self {
         let st = AppState::load();
@@ -274,7 +279,9 @@ impl Store {
         cx.notify();
     }
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        self.st.save();
+        if !offline() {
+            self.st.save();
+        }
         cx.notify();
     }
     pub fn set_tab(&mut self, t: Tab, cx: &mut Context<Self>) {
@@ -292,6 +299,9 @@ impl Store {
 
     /// Search the trade site for one slot and try the listings on your character — results show in the slot.
     pub fn find_slot_upgrades(&mut self, slot: String, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.slot_busy.is_some() || self.analysis.is_none() {
             return;
         }
@@ -595,6 +605,9 @@ impl Store {
     }
 
     pub fn ask_item_ai(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let (Some(key), Some(a), Some(c)) = (config::api_key(), self.analysis.clone(), self.check.as_mut()) else {
             self.toast("Add an Anthropic API key in Setup to use the AI coach.", Tone::Orange, cx);
             return;
@@ -618,6 +631,9 @@ impl Store {
     }
 
     pub fn ask_coach(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let (Some(key), Some(a)) = (config::api_key(), self.analysis.clone()) else {
             self.toast("Add an Anthropic API key in Setup to use the AI coach.", Tone::Orange, cx);
             return;
@@ -641,6 +657,9 @@ impl Store {
 
     /// Re-read the character's picture links and download missing pictures in the background.
     pub fn refresh_art(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let idx = crate::art::character_index();
         let urls: Vec<String> = idx.values().filter(|u| crate::art::cached(u).is_none()).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         self.art_idx = Arc::new(idx);
@@ -760,6 +779,9 @@ impl Store {
     }
 
     pub fn load_characters(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.chars_busy {
             return;
         }
@@ -791,6 +813,9 @@ impl Store {
         self.sync_now(cx);
     }
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.syncing {
             return;
         }
@@ -816,6 +841,9 @@ impl Store {
         .detach();
     }
     pub fn login(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         match self.svc.begin_login() {
             Ok(url) => {
                 cx.open_url(&url);
@@ -842,6 +870,9 @@ impl Store {
     }
     /// Whisper the seller (the game sends it) or travel to their hideout, through the trade site.
     pub fn use_trade_token(&mut self, token: String, travel: bool, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let rx = bg(move || crate::trade::use_token(&token));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await;
@@ -940,6 +971,9 @@ impl Store {
         cx.notify();
     }
     pub fn check_app_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.app_update_busy || crate::selfupdate::source().is_none() {
             if manual {
                 self.toast("Set an update source first.", Tone::Gray, cx);
@@ -973,6 +1007,9 @@ impl Store {
         .detach();
     }
     pub fn apply_app_update(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let Some(rel) = self.app_update.clone() else { return };
         self.app_update_busy = true;
         cx.notify();
@@ -1166,6 +1203,9 @@ impl Store {
     // ───────── price check ─────────
 
     pub fn price_check(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let (Some(c), Some(gd)) = (self.check.as_mut(), self.svc.assistant.gd.read().unwrap().clone()) else { return };
         if c.price_busy {
             return;
@@ -1279,6 +1319,9 @@ impl Store {
     /// League of the synced character; None = look up the current league.
     /// Shopping list: search the trade site slot by slot and rank buys by gain per Exalted Orb (about a minute).
     pub fn find_buys(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.shop_busy || self.analysis.is_none() {
             return;
         }
@@ -1328,6 +1371,9 @@ impl Store {
     }
     /// Uniques you can wear now that are upgrades, priced on trade (unless solo self-found).
     pub fn find_uniques(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.uniques_busy || self.analysis.is_none() {
             return;
         }
@@ -1365,6 +1411,9 @@ impl Store {
             .and_then(|v| v["character"]["league"].as_str().or(v["league"].as_str()).map(String::from))
     }
     pub fn open_trade(&mut self, slot: String, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let Some(e) = self.analysis.as_ref().and_then(|a| a.items.as_ref()?.slots.get(&slot).cloned()) else { return };
         let level = self.analysis.as_ref().map(|a| a.level()).unwrap_or(1.0);
         let league = self.league();
@@ -1394,12 +1443,11 @@ impl Store {
     // ───────── Path of Building updates ─────────
 
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
-        if self.update.checking || !crate::paths::pob_installed() {
+        if offline() {
             return;
         }
-        #[cfg(feature = "shots")]
-        if std::env::args().any(|a| a == "--shots") {
-            return; // screenshots stay offline
+        if self.update.checking || !crate::paths::pob_installed() {
+            return;
         }
         self.update.checking = true;
         let rx = bg(crate::update::check);
@@ -1422,6 +1470,9 @@ impl Store {
         .detach();
     }
     pub fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         if self.update.applying {
             return;
         }
@@ -1452,6 +1503,9 @@ impl Store {
     // ───────── chat coach ─────────
 
     pub fn chat_send(&mut self, question: String, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
         let question = question.trim().to_string();
         if question.is_empty() || self.chat_busy {
             return;

@@ -309,6 +309,7 @@ impl MainView {
             .gap_3()
             .child(row().justify_between().child(h2("Ask the coach")).child(Button::new("chat-clear").cursor_pointer().xsmall().ghost().label("New conversation").on_click(on(&store, |s, cx| s.chat_clear(cx)))))
             .child(muted(format!("Claude ({}) with your full analysis; it measures what-ifs (items, supports, passives) in Path of Building before answering.", crate::ai::model())))
+            .children(self.game_plan(s))
             .child(log)
             .child(quick)
             .child(card().child(Textarea::new(&self.chat_input).h(px(90.))).child(row().justify_end().child(send)))

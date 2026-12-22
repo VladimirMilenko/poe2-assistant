@@ -119,7 +119,7 @@ impl MainView {
         let me = cx.entity();
         let store = self.store.clone();
         if !store.read(cx).st.configured() {
-            let step = |i: &str, t: &str, d: &str| plain_row().items_start().child(body(i.to_string()).w(px(12.)).flex_none().text_color(c(FAINT))).child(col().flex_1().gap(px(2.)).child(body(t.to_string())).child(small(d.to_string())));
+            let step = |i: &str, t: &str, d: &str| plain_row().items_start().gap(px(S12)).child(body(i.to_string()).w(px(12.)).flex_none().text_color(c(FAINT))).child(col().flex_1().gap(px(2.)).child(body(t.to_string())).child(small(d.to_string())));
             return page()
                 .child(empty("Know what to do next", "Your character, compared with the build you follow: what to wear, which gems to use, where the next points go, and whether that drop is any good."))
                 .child(rows([
@@ -182,19 +182,21 @@ impl MainView {
             )
         });
         out = out.child(first);
-        if let (Some(p), false) = (&plan, later.is_empty()) {
-            let _ = p;
+        if !later.is_empty() {
             out = out.child(section("After that", Some("These cost gold, or need an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
         }
 
-        out = out.child(self.standing(s, &a, plan.as_deref(), &store));
+        out = out.child(self.standing(&a, plan.as_deref(), &store));
 
         // tips the plan doesn't measure
         if plan.is_some() {
             let covered = ["gems", "supports", "passives-next", "passives-off", "res", "spirit"];
             let other: Vec<Todo> = tips.iter().filter(|t| !covered.contains(&t.id.as_str()) && !["gear-", "planitem-", "attr-"].iter().any(|p| t.id.starts_with(p))).map(Todo::from_advice).collect();
             if !other.is_empty() {
-                out = out.child(section("Also worth knowing", None).child(rows(other.iter().map(|t| self.todo_row(t, &me)))));
+                let n = if self.is_open("all-tips") { other.len() } else { 3 };
+                out = out.child(section("Also worth knowing", None).child(rows(other.iter().take(n).map(|t| self.todo_row(t, &me)))).when(n < other.len(), |d| {
+                    d.child(row().child(link("all-tips", format!("Show {} more", other.len() - n)).on_click(Self::toggler(&me, "all-tips"))))
+                }));
             }
         }
         if let Some(u) = self.updates(s) {
@@ -212,6 +214,7 @@ impl MainView {
                 &key,
                 col()
                     .gap(px(S12))
+                    .pt(px(S8))
                     .pb(px(S24))
                     .children(t.why.clone().map(|w| body(w).text_color(c(SOFT))))
                     .children(t.steps())
@@ -231,7 +234,7 @@ impl MainView {
     }
 
     /// Your numbers, what holds you back, and only the checks that fail.
-    fn standing(&self, s: &Store, a: &crate::model::Analysis, plan: Option<&BrainPlan>, store: &Entity<Store>) -> Div {
+    fn standing(&self, a: &crate::model::Analysis, plan: Option<&BrainPlan>, store: &Entity<Store>) -> Div {
         let st = &a.you().state.stats;
         let res = ["FireResist", "ColdResist", "LightningResist"].iter().map(|k| st.get(*k).unwrap_or(0.0)).fold(f64::MAX, f64::min);
         let n = |x: f64| fmt_num(Some(x), 0);
@@ -255,7 +258,6 @@ impl MainView {
                     .on_click(on(store, move |s, cx| s.set_tab(tab, cx)))
             })
             .collect();
-        let _ = s;
         section("Where you stand", None)
             .gap(px(S24))
             .child(figures(nums.into_iter().flatten()))
@@ -291,8 +293,7 @@ impl MainView {
     fn updates(&self, s: &Store) -> Option<Div> {
         let mut lines = vec![];
         let line = |t: String, d: &'static str, b: Button| plain_row().child(col().gap(px(0.)).flex_1().child(body(t)).child(label(d))).child(b);
-        if let Some(Ok(u)) = s.update.status.as_ref().filter(|u| matches!(u, Ok(x) if x.available)) {
-            let _ = u;
+        if matches!(&s.update.status, Some(Ok(u)) if u.available) {
             lines.push(line("New game data is available".into(), "Usually after a patch. Takes about a minute, then everything is recalculated.", quiet("al-pob", "Update").busy(s.update.applying).on_click(on(&self.store, |s, cx| s.apply_update(cx)))));
         }
         if let Some(r) = &s.app_update {

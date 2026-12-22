@@ -79,19 +79,15 @@ fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool) -> Di
 }
 /// Small icon button that opens a web page.
 fn site_button(id: String, tip: &'static str, url: String) -> Button {
-    Button::new(SharedString::from(id)).ghost().icon(Ico::ExternalLink).cursor_pointer().tooltip(tip).on_click(move |_, _, cx| cx.open_url(&url))
+    Button::new(SharedString::from(id)).ghost().icon(icon(Ico::ExternalLink, 16., c(SOFT))).cursor_pointer().mr(px(-S8)).tooltip(tip).on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 /// Something for sale: name, what it does for you, price, how to get it.
 fn buy_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: bool) -> Div {
-    let mut line = vec![(b.impact.clone(), GOOD)];
-    if with_slot {
-        line.insert(0, (format!("{}:  ", cap(&slot_name(&b.slot))), FAINT));
-    }
     plain_row()
         .flex_wrap()
         .gap_y(px(S8))
-        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).child(small(inks(&line))))
+        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)))
         .child(row().flex_none().gap(px(S16)).child(body(format!("{} ex", trim_num(b.price))).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session)))
 }
 
@@ -289,7 +285,7 @@ impl MainView {
             me2.update(cx, |this, _| this.open("shop"));
             st3.update(cx, |s, cx| s.find_buys(cx));
         });
-        let mut d = object()
+        let d = object()
             .child(col().gap(px(S4)).child(title("Find what to buy")).child(body("Tries what's for sale right now on your character, and picks the most improvement for your money.").text_color(c(SOFT))))
             .child(
                 div()
@@ -312,9 +308,9 @@ impl MainView {
             Some(Ok(p)) => {
                 // one line that says what to buy; the listings open under it
                 let spent: f64 = p.pick.iter().map(|b| b.price).sum();
-                let sum = if p.pick.is_empty() { "Better items found, but none within your budget".to_string() } else { format!("Buy {}, {} exalted in all", list(&p.pick.iter().map(|b| slot_name(&b.slot)).collect::<Vec<_>>()), trim_num(spent)) };
+                let sum = if p.pick.is_empty() { "Better items found, but none within your budget".to_string() } else { format!("Worth buying: {}, for {} exalted", list(&p.pick.iter().map(|b| slot_name(&b.slot)).collect::<Vec<_>>()), trim_num(spent)) };
                 let open = self.is_open("shop");
-                d = d.child(press_row("shop-open").child(body(sum).flex_1()).child(chevron(open)).on_click(Self::toggler(me, "shop")));
+                let mut results = col().gap(px(0.)).child(press_row("shop-open").child(body(sum).flex_1()).child(chevron(open)).on_click(Self::toggler(me, "shop")));
                 if open {
                     let is_pick = |b: &&Buy| p.pick.iter().any(|x| x.slot == b.slot);
                     let listed = |v: Vec<&Buy>, k: &str| rows(v.into_iter().enumerate().map(|(i, b)| buy_row(store, b, &format!("sl-{k}{i}"), s.session_present, true)));
@@ -326,9 +322,9 @@ impl MainView {
                     if !p.nothing.is_empty() {
                         l = l.child(label(format!("Nothing better under your budget for: {}.", list(&p.nothing.iter().map(|x| slot_name(x)).collect::<Vec<_>>()))));
                     }
-                    d = d.child(self.reveal("shop", l));
+                    results = results.child(self.reveal("shop", l));
                 }
-                d
+                d.child(results)
             }
         }
     }
@@ -354,7 +350,10 @@ impl MainView {
             Some(Ok(list)) => {
                 d = d.child(rows(list.iter().enumerate().map(|(i, u)| {
                     let price = match &u.price {
-                        Some((a, cur)) => format!("{} {}", trim_num(*a), crate::trade::currency_name(cur)),
+                        Some((a, cur)) => {
+                            let name = crate::trade::currency_name(cur);
+                            format!("{} {name}{}", trim_num(*a), if *a != 1.0 && name.ends_with("Orb") { "s" } else { "" })
+                        }
                         None if u.url.is_some() => "Not for sale".into(),
                         None => String::new(),
                     };
@@ -362,8 +361,8 @@ impl MainView {
                     plain_row()
                         .flex_wrap()
                         .gap_y(px(S8))
-                        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(u.name.clone())).child(label(format!("{}: {}{level}", cap(&slot_name(&u.slot)), u.base))).child(small(u.impact.clone()).text_color(c(GOOD))))
-                        .when(!ssf, |r| r.child(body(price).flex_none().font_features(tabular())))
+                        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(u.name.clone())).child(label(format!("{}: {}{level}", cap(&slot_name(&u.slot)), u.base))).child(gain_text(&u.impact)))
+                        .when(!ssf, |r| r.child(body(price).flex_none().when(u.price.is_none(), |d| d.text_color(c(FAINT))).font_features(tabular())))
                         .when_some(u.url.clone(), |r, url| r.child(site_button(format!("ut-{i}"), "Open on the trade site", url)))
                 })))
             }
@@ -447,6 +446,6 @@ fn stat_worth(sv: &[(crate::model::StatValue, Delta)]) -> Div {
         plain_row()
             .child(col().gap(px(0.)).flex_1().child(body(tidy(&v.roll_text))).when(!slots.is_empty(), |c_| c_.child(label(cap(&list(&slots))))))
             .child(progress((d.value / top) as f32, 96.))
-            .child(gain_end(d, true).w(px(150.)))
+            .child(gain_end(d, true).w(px(176.)))
     })))
 }

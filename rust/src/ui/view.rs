@@ -140,7 +140,8 @@ impl MainView {
             .flex_col()
             .gap(px(2.))
             .child(row().justify_between().child(body(name).flex_1().font_weight(FontWeight::MEDIUM)).when(several, |r| r.child(chevron(open))))
-            .child(label(about))
+            // two lines are kept free, so the pages below don't move when the character arrives
+            .child(label(about).min_h(px(38.)))
             .when(several, |d| d.cursor_pointer().hover(|d| d.bg(wash())).on_click(Self::toggler(me, "setups")));
         let setups = open.then(|| {
             self.reveal(
@@ -189,7 +190,7 @@ impl MainView {
         } else if s.error.is_some() {
             "Couldn't calculate".to_string()
         } else if s.brain_busy {
-            "Working out your plan…".to_string()
+            "Planning…".to_string()
         } else if s.analysis.is_none() {
             "Not set up yet".to_string()
         } else {
@@ -218,7 +219,7 @@ impl MainView {
         let foot = col()
             .gap(px(S8))
             .child(overlay)
-            .child(row().pl(px(BLEED)).pr(px(S4)).justify_between().child(label(status).when(s.error.is_some(), |d| d.text_color(c(BAD)))).child(refresh));
+            .child(row().h(px(32.)).pl(px(BLEED)).pr(px(S4)).justify_between().child(label(status).when(s.error.is_some(), |d| d.text_color(c(BAD)))).when(s.st.configured(), |d| d.child(refresh)));
 
         div()
             .id("rail")
