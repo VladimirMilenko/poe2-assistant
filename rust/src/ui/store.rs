@@ -59,6 +59,8 @@ pub struct Check {
     /// trade site prices for similar items (on demand)
     pub price: Option<Result<crate::trade::PriceInfo, String>>,
     pub price_busy: bool,
+    /// what could make it worth money
+    pub sale: crate::sale::Sale,
 }
 
 /// One item of a batch check (pasted items, the backpack, or kept items re-checked after a level-up).
@@ -73,6 +75,8 @@ pub struct BulkRow {
     pub impact: String,
     pub req_level: f64,
     pub waits: bool,
+    /// not for you, but others may pay for it
+    pub sells: bool,
 }
 pub struct Bulk {
     pub source: String,
@@ -915,7 +919,8 @@ impl Store {
                             crate::winsys::chime();
                             s.flash_at = Some(Instant::now());
                         }
-                        s.check = Some(Check { raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
+                        let sale = s.sale_of(&raw);
+                        s.check = Some(Check { sale, raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
                         s.st.save();
                     }
                     Ok(Err(e)) => {
@@ -1502,6 +1507,7 @@ impl Store {
         let svc = self.svc.clone();
         let req = self.request();
         let misc = self.misc.clone();
+        let gd = self.svc.assistant.gd.read().unwrap().clone().filter(|_| !self.ssf_mode());
         let owner = req.owner();
         let rx = bg(move || -> anyhow::Result<(Vec<BulkRow>, usize)> {
             let mut rows = vec![];
@@ -1524,6 +1530,7 @@ impl Store {
                                 impact: flask_impact.or_else(|| v.as_ref().map(|v| v.impact.clone())).unwrap_or_default(),
                                 req_level: c.item.req.level,
                                 waits: v.as_ref().map_or(false, |v| v.waits),
+                                sells: gd.as_ref().and_then(|gd| Some(crate::sale::read(&crate::engine::parse_item(&raw, gd)?, &raw, gd))).map_or(false, |s| s.could_sell()),
                                 raw: raw.clone(),
                             });
                             done = true;
@@ -1655,6 +1662,9 @@ impl Store {
     }
 
     // ───────── price check ─────────
+    pub fn sale_of(&self, raw: &str) -> crate::sale::Sale {
+        self.svc.assistant.gd.read().unwrap().as_ref().and_then(|gd| Some(crate::sale::read(&crate::engine::parse_item(raw, gd)?, raw, gd))).unwrap_or_default()
+    }
 
     pub fn price_check(&mut self, cx: &mut Context<Self>) {
         if offline() {

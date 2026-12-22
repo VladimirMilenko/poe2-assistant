@@ -212,7 +212,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             s.st.journal.levels = vec![(now - 50 * 60_000, 36), (now - 20 * 60_000, 37)];
             s.st.combat_overrides.insert("conditionEnemyShocked".into(), false);
             if let Some(ch) = s.check.as_mut() {
-                ch.price = Some(Ok(crate::trade::PriceInfo { total: 41, prices: vec![(3.0, "exalted".into()), (5.0, "exalted".into()), (8.0, "exalted".into())], url: "https://example.invalid".into(), basis: "4 of its 6 mods".into() }));
+                ch.price = Some(Ok(crate::trade::PriceInfo { total: 41, prices: vec![(3.0, "exalted".into()), (5.0, "exalted".into()), (8.0, "exalted".into())], url: "https://example.invalid".into(), basis: "with maximum life and fire resistance like yours".into(), range: Some((3.0, 8.0)), unit: ("exalted".into(), 1.0) }));
                 ch.ai = Some(Ok(serde_json::from_value(serde_json::json!({ "verdict": "skip", "confidence": "high", "summary": "The damage rolls are low for its level, and the rest doesn't help a crossbow build.", "pros": ["+2 to projectile skills"], "cons": ["Physical damage is far below what you have"] })).expect("demo opinion")));
             }
             for n in ["Witchhunter, FragRound", "Second build with quite a long name"] {

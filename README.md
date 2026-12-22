@@ -158,7 +158,7 @@ It's one `.exe`, with no Node, browser or Electron.
 
 **What to do with an item.**
 - Every check ends with one of: equip it, stash it until level N, sell it on trade, craft on it, or vendor it.
-- *Price check* searches the trade site for similar items (the same unique, or most of its mods at 85% of its rolls) and shows the cheapest listings.
+- *What it sells for* says what sets the item apart (top stats and how close they are to the best possible, or how good a unique's roll is), and on a click what others ask for one with stats like that. The backpack check lists what others may pay for.
 
 **Shopping list (Gear).**
 - Pick a budget (Exalted Orbs). For each slot, highest build priority first, it searches the trade site for the slot's realistic rare that you can wear now, at most your budget.

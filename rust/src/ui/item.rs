@@ -73,10 +73,12 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
     }
     let worse = if v.kind == VerdictKind::CantUse { format!("It can't go in your {slot} slot.") } else { format!("Worse than {than}.") };
     let price = ch.price.as_ref().and_then(|p| p.as_ref().ok());
-    // the 3rd-cheapest listing is a fairer price than the cheapest (often a typo or bait)
-    if let Some((amt, cur)) = price.and_then(|p| p.prices.get(2.min(p.prices.len().saturating_sub(1)))) {
-        if crate::trade::worth_trading(*amt, cur) {
-            return a("Sell it", INK, format!("{worse} Others ask about {} for one like it.", price_words(*amt, cur)), false);
+    if let Some(p) = price {
+        // (without a rate for what they ask: the 3rd-cheapest is a fairer price than the cheapest, often a typo or bait)
+        let one = p.prices.get(2.min(p.prices.len().saturating_sub(1)));
+        let asks = p.about().filter(|_| p.range.map_or(false, |r| r.1 >= 1.0)).or_else(|| one.filter(|_| p.range.is_none()).filter(|(n, c)| crate::trade::worth_trading(*n, c)).map(|(n, c)| format!("about {}", price_words(*n, c))));
+        if let Some(asks) = asks {
+            return a("Sell it", INK, format!("{worse} Others ask {asks} for one like it."), false);
         }
     }
     if let Some(tip) = ch.craft.iter().find(|c| !is_vendor_line(c)) {
@@ -85,7 +87,8 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
     let tail = if s.ssf_mode() {
         "Salvage it for quality currency, or sell it for gold.".to_string()
     } else if price.is_none() && can_price(ch, s) {
-        "It may still be worth something to another build.".into()
+        // (more in "What it sells for")
+        if ch.sale.could_sell() { "But others may pay for it.".into() } else { "It may still be worth something to another build.".to_string() }
     } else {
         ch.craft.first().map(|l| sentences(l)).unwrap_or_else(|| "Sell it to a vendor for gold.".into())
     };
@@ -416,12 +419,13 @@ impl MainView {
     /// Several items at once: what to wear, what to keep, and the rest.
     fn many_answer(&self, b: &Bulk, s: &Store, store: &Entity<Store>, me: &Entity<Self>) -> Div {
         // (best first: of several for one slot you wear one, so the others don't count)
-        let (mut wear, mut also, mut keep, mut leave): (Vec<(usize, &BulkRow)>, Vec<_>, Vec<_>, Vec<_>) = Default::default();
+        let (mut wear, mut also, mut keep, mut sell, mut leave): (Vec<(usize, &BulkRow)>, Vec<_>, Vec<_>, Vec<_>, Vec<_>) = Default::default();
         for x in b.rows.iter().enumerate() {
             match x.1.kind {
                 Some(k) if k.is_upgrade() && wear.iter().any(|w| w.1.slot == x.1.slot) => also.push(x),
                 Some(k) if k.is_upgrade() => wear.push(x),
                 Some(VerdictKind::KeepForLater) => keep.push(x),
+                _ if x.1.sells && crate::extras::asking_price(&x.1.raw).is_none() => sell.push(x),
                 _ => leave.push(x),
             }
         }
@@ -458,6 +462,7 @@ impl MainView {
             .when(n_wear > 0, |d| d.child(listed(wear)))
             .when(!also.is_empty(), |d| d.child(section("Also better", Some("For the same places. The ones above give more.".into())).child(listed(also))))
             .when(!keep.is_empty(), |d| if n_wear == 0 { d.child(listed(keep)) } else { d.child(section(if theirs { "Better, but not yet" } else { "Keep for later" }, None).child(listed(keep))) })
+            .when(!sell.is_empty(), |d| d.child(section("Others may pay for these", Some("They have stats close to the best there is. Open one to see what it sells for.".into())).child(listed(sell))))
             .when(n_leave > 0, |d| d.child(self.fold("bulk-rest", "Leave the rest", None, Some(small(plural(n_leave, "item"))), || listed(leave).into_any_element(), me)))
             .child(row().child(link("bulk-x", "Clear this list").on_click(on(store, |s, cx| {
                 s.bulk = None;
@@ -499,15 +504,17 @@ fn price_row(ch: &Check, s: &Store, store: &Entity<Store>) -> Option<Div> {
         (_, true) => action_row(name, "Looking at similar items on the trade site…", quiet("price", "Look it up").busy(true)),
         (Some(Ok(p)), _) => {
             let url = p.url.clone();
-            let about = if p.prices.is_empty() {
-                format!("Nobody sells one like it right now ({}).", p.basis)
-            } else {
-                format!("Cheapest of {} like it ({}): {}.", p.total, p.basis, list(&p.prices.iter().take(5).map(|(a, cur)| price_words(*a, cur)).collect::<Vec<_>>()))
+            // (the site stops counting there)
+            let of = if p.total >= 10_000 { "over 10,000".into() } else if p.total == 1 { "one".to_string() } else { super::tabs::gold(p.total as f64) };
+            let about = match p.about() {
+                _ if p.prices.is_empty() => format!("Nobody sells one {} right now.", p.basis),
+                Some(x) => format!("{}. That's what others ask for one {}{}.", cap(&x), p.basis, if p.total < 4 { format!(", but there's only {of} for sale") } else { format!(", {of} for sale") }),
+                None => format!("Cheapest of {of} {}: {}.", p.basis, list(&p.prices.iter().take(5).map(|(a, cur)| price_words(*a, cur)).collect::<Vec<_>>())),
             };
             action_row(name, about, quiet("trade-open", "See them").on_click(move |_, _, cx| cx.open_url(&url)))
         }
         (Some(Err(e)), _) => action_row(name, sentences(e), look("Try again")),
-        (None, _) if can_price(ch, s) || (!s.ssf_mode() && ch.compare.item.rarity == "MAGIC") => action_row(name, if listed { "Finds what similar items cost on the trade site." } else { "Finds similar items on the trade site." }, look("Look it up")),
+        (None, _) if can_price(ch, s) || (!s.ssf_mode() && ch.compare.item.rarity == "MAGIC") => action_row(name, ch.sale.words().unwrap_or_else(|| "Finds what similar items cost on the trade site.".into()), look("Look it up")),
         _ => return None,
     })
 }

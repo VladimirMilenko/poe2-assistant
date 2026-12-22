@@ -42,6 +42,7 @@ mod mapwords;
 mod model;
 mod paths;
 mod prices;
+mod sale;
 mod road;
 mod pob;
 mod service;

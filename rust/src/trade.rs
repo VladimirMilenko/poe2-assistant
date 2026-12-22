@@ -318,17 +318,64 @@ pub struct PriceInfo {
     pub prices: Vec<(f64, String)>,
     /// the same search on the trade site
     pub url: String,
-    /// how the search was built: "same unique" / "N of its M mods"
+    /// what they were looked for by: "with maximum life and fire resistance like yours"
     pub basis: String,
+    /// what the usual ones of them cost, in Exalted Orbs
+    pub range: Option<(f64, f64)>,
+    /// what most of them are sold for, and what one of it costs
+    pub unit: (String, f64),
+}
+impl PriceInfo {
+    /// "8 to 15 exalted"
+    pub fn about(&self) -> Option<String> {
+        self.range.map(|(l, h)| crate::prices::between(l, h, (&self.unit.0, self.unit.1)))
+    }
 }
 
-/// Trade query for items like this one: a unique by name; a rare / magic by item category and most of its explicit
-/// mods at 85% of its rolls.
+/// What the usual ones cost, of the cheapest listings in Exalted Orbs. The very cheapest is often a mistake or gone.
+fn usual(mut ex: Vec<f64>) -> Option<(f64, f64)> {
+    ex.sort_by(f64::total_cmp);
+    let last = ex.len().checked_sub(1)?;
+    Some(if last < 3 { (ex[0], ex[last]) } else { (ex[1], ex[last.min(5)]) })
+}
+
+/// Items of the same kind that are at least this good in what makes the price (`sale::search_by`). None: nothing to look for.
+fn like_query(item: &crate::engine::Item, by: &[crate::sale::By], corrupted: bool, gd: &crate::engine::GameData, ids: &HashMap<String, String>) -> Option<Value> {
+    use crate::sale::By;
+    let unique = item.rarity == "UNIQUE" && !item.name.is_empty();
+    let mut q = json!({ "query": { "status": { "option": INSTANT }, "filters": {} }, "sort": { "price": "asc" } });
+    if unique {
+        q["query"]["name"] = json!(item.name);
+        q["query"]["type"] = json!(item.base);
+    } else {
+        let b = &gd.bases[item.base_data?];
+        q["query"]["filters"]["type_filters"] = json!({ "filters": { "rarity": { "option": "nonunique" }, "category": { "option": category(&b.ty, &b.st)? } } });
+    }
+    // (nothing can be changed about a corrupted one, and it costs less)
+    if !corrupted {
+        q["query"]["filters"]["misc_filters"] = json!({ "filters": { "corrupted": { "option": "false" } } });
+    }
+    let (mut stats, mut n) = (vec![], 0);
+    for x in by {
+        match x {
+            By::Stat(key, least) => {
+                // (the total also counts what the item has from elsewhere, for the others as well)
+                let Some(id) = pseudo(key).filter(|_| !unique).or_else(|| ids.get(&norm(key)).cloned()) else { continue };
+                stats.push(json!({ "id": id, "value": { "min": least } }));
+            }
+            By::Total(what, least) => q["query"]["filters"]["equipment_filters"]["filters"][*what] = json!({ "min": least }),
+        }
+        n += 1;
+    }
+    if !stats.is_empty() {
+        q["query"]["stats"] = json!([{ "type": "and", "filters": stats }]);
+    }
+    (n > 0 || unique).then_some(q)
+}
+
+/// Trade query for items like this one by most of its explicit mods at 85% of its rolls: when nothing about it stands out.
 pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, ids: &HashMap<String, String>) -> (Value, String) {
     let status = json!({ "option": INSTANT });
-    if item.rarity == "UNIQUE" && !item.name.is_empty() {
-        return (json!({ "query": { "status": status, "name": item.name, "type": item.base }, "sort": { "price": "asc" } }), "the same unique".into());
-    }
     let mut filters: Vec<Value> = vec![];
     for m in item.mods.iter().filter(|m| m.kind == "explicit" && !m.key.is_empty()) {
         let Some(id) = pseudo(&m.key).or_else(|| ids.get(&norm(&m.key)).cloned()) else { continue };
@@ -355,7 +402,7 @@ pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, i
     if b.and_then(|b| category(&b.ty, &b.st)).is_none() && !item.base.is_empty() {
         q["query"]["type"] = json!(item.base);
     }
-    (q, format!("{need} of its {n} mods at similar rolls"))
+    (q, format!("with {need} of its {n} stats"))
 }
 
 pub(crate) fn trade_call(req: ureq::Request) -> ureq::Request {
@@ -544,15 +591,30 @@ fn paced(lane: &'static str, send: impl FnOnce() -> Result<ureq::Response, ureq:
 /// Fewer instant buyouts than this don't make a price: sellers in person count too then.
 const FEW: u64 = 3;
 
-/// Search the trade site for items like `raw` and read the cheapest listings (2 requests, 3 when hardly any is sold for instant
-/// buyout).
+/// Search the trade site for items like `raw` and read the cheapest listings: 2 requests, up to 4 when hardly anyone sells one like it.
 pub fn price_check(raw: &str, gd: &crate::engine::GameData, league: &str) -> Result<PriceInfo> {
     let item = crate::engine::parse_item(raw, gd).ok_or_else(|| anyhow::anyhow!("Couldn't read that item."))?;
     let ids = stat_ids()?;
-    let (q, basis) = similar_query(&item, gd, &ids);
+    let sale = crate::sale::read(&item, raw, gd);
+    let mut by = crate::sale::search_by(&item, raw, &sale, gd);
+    let corrupted = raw.lines().any(|l| l.trim() == "Corrupted");
+    let ask = |by: &[(crate::sale::By, String)]| {
+        let q = like_query(&item, &by.iter().map(|b| b.0.clone()).collect::<Vec<_>>(), corrupted, gd, &ids);
+        let names: Vec<String> = by.iter().map(|b| b.1.clone()).collect();
+        let basis = if names.is_empty() { "of any roll".to_string() } else { format!("with {} like yours", crate::assess::list(&names)) };
+        q.map(|q| (q, basis)).unwrap_or_else(|| similar_query(&item, gd, &ids))
+    };
+    let (mut q, mut basis) = ask(&by);
     let mut found = search(league, &q)?;
     if found.1 < FEW {
         found = search(league, &among(&q, EITHER))?;
+    }
+    // nobody sells one like it: by what matters most alone
+    if found.1 < FEW && (by.len() > 1 || item.rarity == "UNIQUE" && !by.is_empty()) {
+        by.truncate(if item.rarity == "UNIQUE" { 0 } else { by.len() - 1 });
+        (q, basis) = ask(&by);
+        let more = search(league, &among(&q, EITHER))?;
+        found = more;
     }
     let (id, total, hashes) = found;
     let mut prices = vec![];
@@ -563,7 +625,13 @@ pub fn price_check(raw: &str, gd: &crate::engine::GameData, league: &str) -> Res
         }
     }
     let lg = urlencoding::encode(if league.is_empty() { "Standard" } else { league }).to_string();
-    Ok(PriceInfo { total, prices, url: format!("https://www.pathofexile.com/trade2/search/poe2/{lg}/{id}"), basis })
+    crate::prices::refresh(league);
+    let rates = crate::prices::known(league);
+    let ex = prices.iter().filter_map(|(n, c)| if c == "exalted" { Some(*n) } else { Some(n * rates.as_ref()?.of(c)?) }).collect();
+    // (small change is said in Exalted Orbs)
+    let unit = ["exalted", "chaos", "divine"].into_iter().max_by_key(|u| (prices.iter().filter(|p| p.1 == *u).count(), *u == "exalted")).unwrap_or("exalted");
+    let unit = (unit.to_string(), rates.as_ref().and_then(|r| r.of(unit)).unwrap_or(1.0));
+    Ok(PriceInfo { total, prices, range: usual(ex), unit, url: format!("https://www.pathofexile.com/trade2/search/poe2/{lg}/{id}"), basis })
 }
 
 /// Currency name for display ("exalted" → "Exalted Orb").
@@ -618,6 +686,29 @@ pub fn worth_trading(amount: f64, c: &str) -> bool {
 mod tests {
     use super::*;
     use crate::model::{Affix, BaseInfo, IdealItem};
+    #[test]
+    fn the_usual_price() {
+        assert_eq!((usual(vec![]), usual(vec![5.0]), usual(vec![9.0, 2.0, 5.0])), (None, Some((5.0, 5.0)), Some((2.0, 9.0))));
+        // the very cheapest is left out, and so are the dear ones
+        assert_eq!(usual(vec![8.0, 1.0, 9.0, 10.0, 90.0, 11.0, 12.0, 13.0]), Some((8.0, 12.0)));
+    }
+    #[test]
+    fn looks_for_what_makes_the_price() {
+        use crate::sale::By;
+        let gd: crate::engine::GameData = crate::engine::GameData::new(serde_json::from_value(json!({ "meta": {}, "mods": [], "runes": [], "bases": [{ "n": "Silk Shoes", "ty": "Boots", "tags": ["boots"] }] })).unwrap());
+        let ids: HashMap<String, String> = [("#% increased movement speed", "explicit.stat_ms"), ("# to all attributes", "explicit.stat_all")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let item = crate::engine::parse_item("Rarity: Rare\nHate Pace\nSilk Shoes\n--------\n+110 to maximum Life\n30% increased Movement Speed", &gd).unwrap();
+        let q = like_query(&item, &[By::Stat("#% increased movement speed".into(), 27.0), By::Stat("+# to maximum life".into(), 101.0), By::Total("es", 138.0)], false, &gd, &ids).unwrap();
+        assert_eq!(q["query"]["stats"], json!([{ "type": "and", "filters": [{ "id": "explicit.stat_ms", "value": { "min": 27.0 } }, { "id": "pseudo.pseudo_total_life", "value": { "min": 101.0 } }] }]));
+        assert_eq!(q["query"]["filters"]["equipment_filters"]["filters"]["es"]["min"], 138.0);
+        assert_eq!((&q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], &q["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"]), (&json!("armour.boots"), &json!("false")));
+        assert!(like_query(&item, &[], false, &gd, &ids).is_none());
+        // a unique by its name, and by its roll when there are enough of them
+        let item = crate::engine::parse_item("Rarity: Unique\nAstramentis\nStellar Amulet\n--------\n+55 to all Attributes", &gd).unwrap();
+        let q = like_query(&item, &[By::Stat("+# to all attributes".into(), 50.0)], true, &gd, &ids).unwrap();
+        assert_eq!((&q["query"]["name"], &q["query"]["stats"][0]["filters"][0]["id"], q["query"]["filters"].get("misc_filters")), (&json!("Astramentis"), &json!("explicit.stat_all"), None));
+        assert!(like_query(&item, &[], true, &gd, &ids).is_some());
+    }
     #[test]
     fn builds_a_search() {
         let ids = parse_stats(&json!({ "result": [ { "label": "Explicit", "entries": [

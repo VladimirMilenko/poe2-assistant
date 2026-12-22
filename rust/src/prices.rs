@@ -83,6 +83,24 @@ fn read(v: &Value) -> Vec<(String, f64)> {
     out
 }
 
+/// What similar things cost, from the lower to the upper price in Exalted Orbs, said in the currency most of them are sold for
+/// (`unit`: its name and what it costs): "8 to 15 exalted", "about 2.5 divine".
+pub fn between(low: f64, high: f64, unit: (&str, f64)) -> String {
+    let (unit, one) = if unit.1 > 0.0 && high >= 0.95 * unit.1 { unit } else { ("exalted", 1.0) };
+    // no finer than the prices are sure: 1.5, 12, 340
+    let n = |x: f64| if x < 9.5 { (x * 2.0).round() / 2.0 } else if x < 100.0 { x.round() } else { (x / 10.0).round() * 10.0 };
+    let (l, h) = (n(low / one), n(high / one));
+    if h < 1.0 {
+        format!("less than 1 {unit}")
+    } else if l == h {
+        format!("about {h} {unit}")
+    } else if l < 0.5 {
+        format!("up to {h} {unit}")
+    } else {
+        format!("{l} to {h} {unit}")
+    }
+}
+
 /// "about 12 exalted", "less than 1 exalted"
 pub fn about(ex: f64) -> String {
     if ex < 0.95 {
@@ -97,6 +115,13 @@ pub fn about(ex: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_range_of_prices() {
+        let w = |l, h| between(l, h, ("exalted", 1.0));
+        assert_eq!([w(8.2, 15.4), w(0.2, 0.6), w(0.2, 3.0), w(12.0, 12.3), w(110.0, 344.0)], ["8 to 15 exalted", "less than 1 exalted", "up to 3 exalted", "about 12 exalted", "110 to 340 exalted"]);
+        let d = |l, h| between(l, h, ("divine", 300.0));
+        assert_eq!([d(400.0, 900.0), d(700.0, 760.0), d(20.0, 40.0)], ["1.5 to 3 divine", "about 2.5 divine", "20 to 40 exalted"]);
+    }
     #[test]
     fn reads_an_overview() {
         let v = serde_json::json!({
