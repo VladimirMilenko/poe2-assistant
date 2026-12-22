@@ -13,6 +13,7 @@ use crate::assess::{fmt_num, list};
 use crate::brain::{BossFight, BrainPlan, Insight, StepKind};
 use crate::combat::{ehp_of, tank_weight};
 use crate::model::{Analysis, Stats};
+use crate::road::Goal;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,7 +118,8 @@ impl Progress {
     pub fn enter(&mut self, code: &str, level: u32) {
         let id = code.strip_prefix("C_").unwrap_or(code);
         self.area = id.to_string();
-        let has_boss = all().iter().any(|b| b.area_id == id);
+        // (maps are another matter: levels go up and down there. See road.rs)
+        let has_boss = all().iter().any(|b| b.act < 7 && b.area_id == id);
         if id.ends_with("_town") || !(has_boss || crate::extras::act_of_area(id).is_some()) {
             return;
         }
@@ -130,11 +132,17 @@ impl Progress {
     }
     /// `done`: campaign rewards you have.
     fn is_past(&self, b: &Boss, act: u32, done: &BTreeSet<String>) -> bool {
-        act >= 7 || (b.act < act && !b.trial()) || self.past.contains(&b.key()) || REWARDS.iter().any(|r| r.1 == b.name && done.contains(r.0))
+        (act >= 7 && b.act < 7) || (b.act < act && !b.trial()) || self.past.contains(&b.key()) || REWARDS.iter().any(|r| r.1 == b.name && done.contains(r.0))
     }
-    /// The boss of the area you're in, or else the one that ends the act.
+    /// The boss of the area you're in, or else the one that ends the act. In maps: the next one on the main path.
     pub fn next(&self, act: u32, done: &BTreeSet<String>) -> Option<&'static Boss> {
-        let open = |b: &&Boss| !self.is_past(b, act, done);
+        if act >= 7 {
+            return match crate::road::goal(self) {
+                Goal::Boss(b) | Goal::Ask(b) => Some(b),
+                Goal::First | Goal::Done => None,
+            };
+        }
+        let open = |b: &&Boss| b.act < 7 && !self.is_past(b, act, done);
         all().iter().find(|b| b.area_id == self.area && open(b)).or_else(|| all().iter().filter(|b| b.last && open(b)).min_by_key(|b| b.act))
     }
     /// The boss the plan aims at.
@@ -384,9 +392,11 @@ mod tests {
             let sum: f64 = b.damage.iter().map(|d| d.1).sum();
             assert!(b.damage.is_empty() || (sum - 1.0).abs() < 1e-6, "{} adds up to {sum}", b.name);
             assert!(b.damage.iter().all(|d| TYPES.contains(&d.0.as_str())) && b.damage.windows(2).all(|w| w[0].1 >= w[1].1), "{}", b.name);
-            assert!(!b.about.contains('—') && (1..=6).contains(&b.act));
+            assert!(!b.about.contains('—') && (1..=7).contains(&b.act));
+            // in maps the waystone sets the level, and every place says how to get there
+            assert!((b.tier == 0 || b.level == 64 + b.tier && b.needs.contains("or higher")) && b.needs.is_empty() == (b.act < 7), "{}", b.name);
         }
-        assert_eq!((1..=6).map(|a| all().iter().filter(|b| b.last && b.act == a).count()).collect::<Vec<_>>(), [1; 6]);
+        assert_eq!((1..=7).map(|a| all().iter().filter(|b| b.last && b.act == a).count()).collect::<Vec<_>>(), [1, 1, 1, 1, 1, 1, 0]);
         let keys: BTreeSet<String> = all().iter().map(Boss::key).collect();
         assert_eq!(keys.len(), all().len());
         assert!(REWARDS.iter().all(|r| all().iter().any(|b| b.name == r.1) && crate::journey::CAMPAIGN.iter().any(|c| c.id == r.0)));
@@ -415,7 +425,21 @@ mod tests {
         assert_eq!(next(&p, 2), "Rathbreaker");
         p.enter("HideoutFelled", 65);
         assert_eq!(next(&p, 2), "Jamanra, the Abomination");
-        assert_eq!(next(&p, 7), "");
+        assert_eq!(next(&p, 7), "Precursor Separator");
+    }
+    #[test]
+    fn a_boss_in_maps_stays_the_aim_until_its_beaten() {
+        let west = all().iter().find(|b| b.name == "Precursor Separator").unwrap();
+        let mut p = Progress { aim: Some(west.key()), ..Default::default() };
+        let none = BTreeSet::new();
+        p.enter("MapUniqueReactor_01", 69);
+        p.enter("MapLoftySummit", 80);
+        assert!(p.leave(7, &none).is_none());
+        crate::road::beat(&mut p, west);
+        assert_eq!(p.leave(7, &none).unwrap().name, "Precursor Separator");
+        // Geonor of act 1 is past, the one in maps isn't
+        let of = |id: &str| all().iter().find(|b| b.name == "Count Geonor" && b.area_id == id).unwrap();
+        assert!(p.is_past(of("G1_15"), 7, &none) && !p.is_past(of("MapUberBoss_IronCitadel_Quest"), 7, &none));
     }
     #[test]
     fn trials_wait_and_areas_of_one_level_stay_open() {
