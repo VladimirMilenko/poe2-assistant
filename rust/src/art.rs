@@ -217,11 +217,6 @@ pub fn passive_icon(icon: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Make sure the passive sheets are present (old checkouts excluded them); harmless if git isn't there.
-pub fn ensure_tree_sheets() {
-    let _ = crate::update::add_sparse(&["/src/TreeData/*/skills_64_64_BC1.dds.zst", "/src/TreeData/*/skills_128_128_BC1.dds.zst"]);
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

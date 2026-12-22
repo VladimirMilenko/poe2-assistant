@@ -466,6 +466,13 @@ impl Store {
                 }
             }
             Event::Advice(c) => self.on_advice(c, cx),
+            Event::Engine { ready } => {
+                // (asked for before it was here)
+                if ready && self.st.configured() {
+                    self.analyze(cx);
+                }
+                cx.notify();
+            }
             Event::DataReady => {
                 self.data_ready = true;
                 cx.notify();
@@ -956,7 +963,6 @@ impl Store {
     fn load_tree_art(&mut self, cx: &mut Context<Self>) {
         let Some(tree) = self.tree.clone() else { return };
         let rx = bg(move || {
-            crate::art::ensure_tree_sheets();
             let mut m = std::collections::HashMap::new();
             let mut by_icon: std::collections::HashMap<String, Option<(std::path::PathBuf, Arc<gpui_kit::RenderImage>)>> = Default::default();
             for n in tree.nodes.iter().filter(|n| !n.ic.is_empty() && !matches!(n.t.as_str(), "mastery" | "classstart" | "ascendstart")) {

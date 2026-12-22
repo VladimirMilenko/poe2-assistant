@@ -67,8 +67,11 @@ pub fn pob_version() -> Option<String> {
     let re = regex::Regex::new(r#"<Version number="([^"]+)""#).ok()?;
     re.captures(&m).map(|c| c[1].to_string())
 }
-/// Short git commit of the vendored PoB checkout.
+/// The commit PoB is at, in short. (It was a git checkout up to v0.6.0.)
 pub fn pob_commit() -> Option<String> {
+    if let Some(c) = crate::update::commit(&pob_dir()) {
+        return Some(c);
+    }
     let git = pob_dir().join(".git");
     let head = std::fs::read_to_string(git.join("HEAD")).ok()?.trim().to_string();
     let hash = if let Some(r) = head.strip_prefix("ref: ") {

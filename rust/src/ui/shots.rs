@@ -238,6 +238,10 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             s.st = crate::config::AppState::default();
         }
         "ready" => s.st.filter.enabled = true,
+        "getting" | "nogetting" => {
+            stage(s, "new", cx);
+            crate::update::pretend(if state == "getting" { crate::update::Stage::Getting(610, 1436) } else { crate::update::Stage::Failed("Couldn't reach GitHub. Check your internet connection.".into()) });
+        }
         _ => {}
     }
 }

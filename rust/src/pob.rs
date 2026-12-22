@@ -395,7 +395,7 @@ impl PobEngine {
             if p.is_none() {
                 drop(p);
                 if !paths::pob_installed() {
-                    bail!("Path of Building isn't installed. Restart the app to download it (needs git: https://git-scm.com).");
+                    bail!("Path of Building isn't here yet. The app downloads it on its first start.");
                 }
                 self.spawn()?;
             }

@@ -31,6 +31,8 @@ pub enum Event {
     /// item-looking text copied in the game (Ctrl+C)
     Clipboard(String),
     DataReady,
+    /// Path of Building is being downloaded (`update::stage`), or is here now
+    Engine { ready: bool },
     /// the coach turned advice down or brought it back, because you asked it to
     Advice(crate::coach::AdviceChange),
 }
@@ -77,21 +79,7 @@ impl Services {
         let me = self.clone();
         std::thread::spawn(move || {
             me.load_game_data(false);
-            if !paths::pob_installed() {
-                // packaged app, first run: fetch the calculation engine
-                match crate::update::install() {
-                    Ok(()) => crate::logfile::log("Path of Building installed"),
-                    Err(e) => crate::logfile::log(format!("Path of Building install failed: {e:#}")),
-                }
-            }
-            if paths::pob_installed() {
-                if let Err(e) = me.pob.start() {
-                    crate::logfile::log(format!("PoB engine failed to start: {e:#}"));
-                }
-            }
-            if me.assistant.gd.read().unwrap().is_none() {
-                me.load_game_data(true);
-            }
+            me.start_engine();
         });
         let me = self.clone();
         std::thread::spawn(move || me.client_log_loop());
@@ -107,6 +95,26 @@ impl Services {
                 let _ = me.sync_character(false);
             }
         });
+    }
+
+    /// Start Path of Building. The first time it's downloaded; also when that failed and you try again.
+    pub fn start_engine(&self) {
+        let new = !paths::pob_installed();
+        if new {
+            match crate::update::install(&|| self.emit(Event::Engine { ready: false })) {
+                Ok(()) => crate::logfile::log("Path of Building downloaded"),
+                Err(e) => return crate::logfile::log(format!("Path of Building's download failed: {e:#}")),
+            }
+        }
+        if let Err(e) = self.pob.start() {
+            crate::logfile::log(format!("PoB engine failed to start: {e:#}"));
+        }
+        if self.assistant.gd.read().unwrap().is_none() {
+            self.load_game_data(true);
+        }
+        if new {
+            self.emit(Event::Engine { ready: true });
+        }
     }
 
     /// data/gamedata.json, or (missing / `rebuild`) exported from the installed PoB and saved.

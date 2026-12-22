@@ -1,5 +1,10 @@
 # Tests on every push; a tag like v0.4.0 builds, packages and publishes a release.
 # The packaged app updates itself from this repo's latest release (Setup → App).
+#
+# Signing: off until there is a certificate. With one from SignPath (https://signpath.org, free for open source), set
+#   secret   SIGNPATH_API_TOKEN
+#   variable SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT, SIGNPATH_POLICY
+# and the exe is signed before it's packed.
 name: build
 
 on:
@@ -10,6 +15,9 @@ on:
 
 permissions:
   contents: write
+  actions: read
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -31,11 +39,60 @@ jobs:
         run: |
           $v = (Select-String -Path rust\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} but Cargo.toml says $v" }
-      - name: Package
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build
+        working-directory: rust
         env:
           POE2_UPDATE_REPO: ${{ github.repository }}
-        run: powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1
+        run: cargo build --release
+      - name: First start on a computer without git
+        env:
+          POE2_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "first"
+          New-Item -ItemType Directory -Force "$dir\data" | Out-Null
+          Copy-Item rust\target\release\poe2-helper.exe $dir
+          Copy-Item data\gamedata.json "$dir\data"
+          $build = (Resolve-Path test\fixtures\sorc-spark.xml).Path
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          if (Get-Command git -ErrorAction SilentlyContinue) { throw "git is still there" }
+          $env:POE2_HOME = $dir
+          $p = Start-Process "$dir\poe2-helper.exe" -ArgumentList "--install", "--selftest", "`"$build`"", "`"$build`"" -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$dir\out.txt" -RedirectStandardError "$dir\err.txt"
+          Get-Content "$dir\out.txt" -TotalCount 3; Get-Content "$dir\out.txt" -Tail 3; Get-Content "$dir\err.txt" -Tail 10
+          if ($p.ExitCode -ne 0) { throw "the first start failed ($($p.ExitCode))" }
+      - name: Hand the exe over for signing
+        id: unsigned
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-exe
+          path: rust/target/release/poe2-helper.exe
+      - name: Sign
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Take the signed exe
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        run: |
+          $s = Get-AuthenticodeSignature signed\poe2-helper.exe
+          if ($s.Status -ne "Valid") { throw "the signature isn't valid: $($s.Status)" }
+          Copy-Item -Force signed\poe2-helper.exe rust\target\release\poe2-helper.exe
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1 -NoBuild
+      - name: Record how it was built
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist-native/PoE2-Assistant.zip
+            dist-native/PoE2 Assistant/PoE2 Assistant.exe
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         env:

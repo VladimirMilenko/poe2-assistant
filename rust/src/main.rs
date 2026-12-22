@@ -53,7 +53,7 @@ fn main() {
     if args.iter().any(|a| a == "--install") {
         // what the packaged app does on first start, headless
         let t = std::time::Instant::now();
-        match update::install() {
+        match update::install(&|| {}) {
             Ok(()) => {
                 println!("installed in {:.0}s, PoB ready: {}", t.elapsed().as_secs_f32(), paths::pob_installed());
                 if !args.iter().any(|a| a == "--selftest") {

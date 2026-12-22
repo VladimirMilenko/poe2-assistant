@@ -432,7 +432,7 @@ impl MainView {
         let help = || {
             let engine = format!(
                 "Path of Building {}, {}{}.",
-                crate::paths::pob_version().unwrap_or("?".into()),
+                crate::paths::pob_version().or_else(crate::paths::pob_commit).unwrap_or("?".into()),
                 if pob.running() { "running" } else { "not running" },
                 pob.boot_ms.lock().unwrap().map(|m| format!(", started in {:.1} s", m as f64 / 1000.0)).unwrap_or_default()
             );

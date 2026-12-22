@@ -6,7 +6,9 @@ Every number comes from **Path of Building Community (PoE2)'s own calculation en
 
 ![Home: the plan, with what each step gives](docs/screenshots/home.png)
 
-**[Download the latest version](https://github.com/VladimirMilenko/poe2-assistant/releases/latest)**: unzip it and run `PoE2 Assistant.exe`. You need [Git](https://git-scm.com/downloads/win), because the app fetches Path of Building on first start. The app isn't signed, so Windows may warn you the first time.
+**[Download the latest version](https://github.com/VladimirMilenko/poe2-assistant/releases/latest)**: unzip it and run `PoE2 Assistant.exe`. On its first start it downloads Path of Building (about 30 MB). The app isn't signed yet, so Windows may warn you the first time.
+
+To check that a download was built from this code by GitHub: `gh attestation verify PoE2-Assistant.zip --repo VladimirMilenko/poe2-assistant`.
 
 ## What it looks like
 
@@ -47,7 +49,7 @@ Every number comes from **Path of Building Community (PoE2)'s own calculation en
 
 - **Packaged app:** unzip `PoE2-Assistant.zip` (from the GitHub releases) and run `PoE2 Assistant.exe`. It updates itself from the latest release.
 - **From source:** double-click `start.cmd`, or run `cd rust && cargo run --release` (needs Rust: https://rustup.rs).
-- On first start the app downloads Path of Building (PoE2) and its LuaJIT runtime by itself (needs git), then exports the item data from it.
+- On first start the app downloads Path of Building (PoE2) and its LuaJIT runtime by itself, then exports the item data from it.
 
 Then, in Setup:
 
@@ -139,7 +141,7 @@ It's one `.exe`, with no Node, browser or Electron.
 
 **Path of Building updates.**
 - On start it checks the PoB checkout against its branch. Setup → *Update now* updates it, restarts the engine and rebuilds item data.
-- A packaged exe without PoB installs it by itself on first run (needs git).
+- A packaged exe without PoB downloads it by itself on first run: only the files it needs, each checked against GitHub's checksum. An update downloads only what changed (`rust/src/update.rs`).
 
 **Game art.**
 - Items and skill gems use their official pictures. The links come with your synced character, and the pictures are cached in `.cache/art`.
@@ -233,7 +235,7 @@ It's one `.exe`, with no Node, browser or Electron.
   - Add `--cover` to try every ascendancy passive, a jewel, a jewel with a radius and weapon set points, and compare with really taking them (about 40 s).
   - Add `--net` for the trade API (searches and a real price check) and the coach request shape.
 - `poe2-helper.exe --self-update`: headless update check and apply from the configured source.
-- **Releases:** bump `version` in `rust/Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub Actions tests, packages and publishes the release; installed apps pick it up within 6 hours (or Setup → App → *Check now*).
+- **Releases:** bump `version` in `rust/Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub Actions tests it, tries a first start without git, packages and publishes the release, and records how it was built; installed apps pick it up within 6 hours (or Setup → App → *Check now*).
 - `powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1`: builds a release and packs `dist-native\PoE2-Assistant.zip`. The zip holds the exe, the item data and a readme; PoB is downloaded on first start.
 
 ## Combat: how your damage actually works
@@ -325,6 +327,17 @@ The value of a change is `ln(DPS ratio) + w·ln(EHP ratio) + 1.5·Δmovement spe
 - `poe2-helper.exe --selftest --regress [--net]`: the full pipeline on the fixture character (see Testing and packaging).
 - Network check of build links: `POE2_BUILD_URLS="url1 url2" cargo test live_links -- --ignored --nocapture`.
 - Put your own plan and character in `test/fixtures/target.build` and `test/fixtures/user-build.txt` (both git-ignored) to run the self-test on them.
+
+## Privacy
+
+Everything is kept in the app's own folder. There is no server of ours, and nothing is collected. The app talks to:
+
+- **pathofexile.com:** your characters, if you connect your account; the trade site, when you search or press a seller's button. Your sign-in goes only there.
+- **poe.ninja:** prices, at most once an hour. It is told the league's name.
+- **github.com:** Path of Building, and new versions of the app.
+- **poe2db.tw:** pictures of items and gems.
+- **Build sites:** only for a link you paste.
+- **anthropic.com:** only if you enter an API key for the coach. It gets your question and your character's numbers.
 
 ## Licence
 

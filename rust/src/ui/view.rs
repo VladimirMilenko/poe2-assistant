@@ -324,6 +324,29 @@ pub fn ago_words(s: u64) -> String {
     }
 }
 
+impl MainView {
+    /// The first start: what the app calculates with is on its way, or didn't arrive.
+    fn engine_note(&self) -> Option<AnyElement> {
+        use crate::update::Stage;
+        let store = &self.store;
+        Some(match crate::update::stage() {
+            Stage::Idle => return None,
+            Stage::Getting(got, of) => {
+                let far = if of > 0 { format!("{}% of it is here.", got * 100 / of) } else { "It has just started.".into() };
+                note(Tone::Blue, format!("Getting Path of Building, which works out all the numbers. {far} It's about 30 MB, and only needed this once. You can set things up meanwhile.")).into_any_element()
+            }
+            Stage::Failed(e) => col()
+                .gap(px(S12))
+                .child(note(Tone::Orange, format!("Path of Building isn't here yet, so there are no numbers. {}", sentences(&e))))
+                .child(row().child(quiet("engine-again", "Try again").on_click(super::tabs::on(store, |s, _| {
+                    let svc = s.svc.clone();
+                    std::thread::spawn(move || svc.start_engine());
+                }))))
+                .into_any_element(),
+        })
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
@@ -383,7 +406,7 @@ impl Render for MainView {
                             .pt(px(MARGIN))
                             .pb(px(80.))
                             .map(shot_scroll)
-                            .child(col().gap(px(S32)).children(views).child(content)),
+                            .child(col().gap(px(S32)).children(self.engine_note()).children(views).child(content)),
                     ),
                 )
                 .vertical_scrollbar(&scroll)

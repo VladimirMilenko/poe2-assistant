@@ -1,15 +1,19 @@
 # Builds the native app and packs a portable folder + zip:  dist-native\PoE2 Assistant\  (exe, item data, readme)
-# On first start the exe downloads Path of Building by itself (needs git), so the package stays small.
-# Usage: powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1
+# On first start the exe downloads Path of Building by itself, so the package stays small.
+# Usage: powershell -ExecutionPolicy Bypass -File scripts\package-native.ps1 [-NoBuild]
+#   -NoBuild: pack rust\target\release\poe2-helper.exe as it is (the build server may have signed it)
+param([switch]$NoBuild)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
 if (-not (Test-Path $cargo)) { $cargo = "cargo" }
 
-Push-Location (Join-Path $root "rust")
-& $cargo build --release
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
-Pop-Location
+if (-not $NoBuild) {
+  Push-Location (Join-Path $root "rust")
+  & $cargo build --release
+  if ($LASTEXITCODE -ne 0) { Pop-Location; throw "cargo build failed" }
+  Pop-Location
+}
 
 $out = Join-Path $root "dist-native\PoE2 Assistant"
 # Never delete the folder: a copy in use keeps its state (.cache), login (config.local.json) and Path of Building (vendor) there.
@@ -32,7 +36,7 @@ else { Set-Content -Encoding utf8 (Join-Path $out "data\README.txt") "Item data 
 PoE2 Assistant (native)
 
 1. Start "PoE2 Assistant.exe". The first start downloads Path of Building's calculation engine
-   (needs git: https://git-scm.com) into a "vendor" folder here - that takes a minute.
+   (about 30 MB) into a "vendor" folder here - that takes a minute.
 2. Setup tab: load your build (.build file or PoB code / link) and connect your PoE account.
 3. Play. Ctrl+C on an item checks it; Ctrl+Shift+Space shows/hides the overlay.
 
