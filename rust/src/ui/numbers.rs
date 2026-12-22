@@ -18,13 +18,15 @@ impl MainView {
         let s = self.store.read(cx);
         let you = &a.you().state.stats;
         let build = a.plan.as_ref().map(|p| &p.state.stats);
+        let army = &a.you().state.army;
         let n = |x: f64| fmt_num(Some(x), 0);
         let head = page_head(
             says(&[(n(dps_of(you)), INK), (" damage, ".into(), SOFT), (n(ehp_of(you)), INK), (" tankiness".into(), SOFT)]),
             format!(
-                "{}{}",
+                "{}{}{}",
                 if s.st.combat_mode == "boss" { "Against a boss." } else { "While clearing packs." },
-                if build.is_some() { " On the right: the build when it's finished." } else { "" }
+                if build.is_some() { " On the right: the build when it's finished." } else { "" },
+                crate::army::explain(army).map_or(String::new(), |t| format!(" {t}")),
             ),
         );
         let plain = |s: &Stats, k: &str| fmt_num(s.get(k), 0);
@@ -43,7 +45,12 @@ impl MainView {
         let speed = |s: &Stats| s.get("EffectiveMovementSpeedMod").map(|m| minus_sign(&format!("{:+.0}%", (m - 1.0) * 100.0))).unwrap_or("–".into());
 
         let mut offence = vec![line("Damage per second", n(dps_of(you)), build.map(|b| n(dps_of(b))), false)];
-        offence.extend(of(&[("Hit chance", "HitChance"), ("Critical hit chance", "CritChance")], &pct, &|_| false));
+        if army.len() > 1 {
+            offence.extend(crate::army::lines(army).into_iter().map(|(who, d)| line(&who, n(d), build.map(|_| String::new()), false)));
+        }
+        if army.is_empty() {
+            offence.extend(of(&[("Hit chance", "HitChance"), ("Critical hit chance", "CritChance")], &pct, &|_| false));
+        }
         offence.push(line("Movement speed", speed(you), build.map(speed), false));
         let mut defence = vec![line("Tankiness", n(ehp_of(you)), build.map(|b| n(ehp_of(b))), false)];
         defence.extend(of(&[("Life", "Life"), ("Energy shield", "EnergyShield"), ("Armour", "Armour"), ("Evasion", "Evasion")], &plain, &|_| false));
@@ -92,14 +99,14 @@ impl MainView {
             .gap(px(S24))
             .child(page_head(
                 says(&[(n(dps_of(&cb.clear)), INK), (" damage on packs, ".into(), SOFT), (n(dps_of(&cb.boss)), INK), (" on a boss".into(), SOFT)]),
-                "Pick a fight. Every number in the app follows it.",
+                crate::army::sentence(&a.you().state.army).map_or(String::new(), |t| format!("{t} ")) + "Pick a fight. Every number in the app follows it.",
             ))
             .child(row().child(pick));
 
         let nums = [
             Some(figure(n(ehp_of(&cb.clear)), "tankiness in packs", INK)),
             Some(figure(n(ehp_of(&cb.boss)), "tankiness against a boss", INK)),
-            cb.profile.ailments.get("HitChance").map(|h| figure(format!("{h:.0}%"), "of your attacks hit", if h < 90.0 { WARN } else { INK })),
+            cb.profile.ailments.get("HitChance").map(|h| figure(format!("{h:.0}%"), if a.you().state.army.is_empty() { "of your attacks hit" } else { "of your minions' attacks hit" }, if h < 90.0 { WARN } else { INK })),
         ];
         let skill = section(cb.profile.skill.clone().unwrap_or_else(|| "Your main skill".into()), None)
             .child(body(what_it_does(&cb.capabilities)).max_w(px(620.)).text_color(c(SOFT)))

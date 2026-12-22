@@ -35,6 +35,12 @@ pub struct Buy {
     /// with your website session: the site's own tokens — travel to the seller's hideout / send the whisper in game
     pub hideout_token: Option<String>,
     pub whisper_token: Option<String>,
+    /// the site's id of the listing
+    pub listing: String,
+    /// gold it costs on top of the price: only what's sold for a fixed price, without the seller, has one
+    pub fee: Option<f64>,
+    /// the site said others want it too: the next press travels all the same
+    pub again: bool,
 }
 impl Buy {
     pub fn per_ex(&self) -> f64 {
@@ -134,6 +140,9 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
 
 /// Try one trade listing on your character; an upgrade becomes a Buy.
 fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, dbg: bool) -> Option<Buy> {
+    if l["gone"] == true {
+        return None; // sold since
+    }
     let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else {
         if dbg {
             eprintln!("[shop]   skipped: no text or not priced in exalted ({})", l["listing"]["price"]);
@@ -176,6 +185,9 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         seller_url: seller_url(url, &l["listing"]["account"]["name"], &l["item"]),
         hideout_token: l["listing"]["hideout_token"].as_str().map(String::from),
         whisper_token: l["listing"]["whisper_token"].as_str().map(String::from),
+        listing: l["id"].as_str().unwrap_or("").to_string(),
+        fee: l["listing"]["fee"].as_f64(),
+        again: false,
     })
 }
 
@@ -279,13 +291,13 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
             if let Some((ex, n)) = ninja.get(&p.name) {
                 p.price = Some(((ex * 10.0).round() / 10.0, "exalted".into()));
                 p.listed = *n;
-                let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name }, "sort": { "price": "asc" } });
+                let q = serde_json::json!({ "query": { "status": { "option": crate::trade::LISTED }, "name": p.name }, "sort": { "price": "asc" } });
                 p.url = Some(format!("https://www.pathofexile.com/trade2/search/poe2/{}?q={}", urlencoding::encode(if league.is_empty() { "Standard" } else { league }), urlencoding::encode(&q.to_string())));
             }
         }
         for p in picks.iter_mut().filter(|p| p.price.is_none()) {
             // by name only: unique names are unique, and PoB's base names don't always match the trade site's
-            let q = serde_json::json!({ "query": { "status": { "option": "online" }, "name": p.name }, "sort": { "price": "asc" } });
+            let q = serde_json::json!({ "query": { "status": { "option": crate::trade::LISTED }, "name": p.name }, "sort": { "price": "asc" } });
             match crate::trade::search(league, &q) {
                 Ok((id, total, hashes)) => {
                     p.listed = total;
@@ -319,7 +331,7 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
 mod tests {
     use super::*;
     fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None }
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false }
     }
     #[test]
     fn seller_link_narrows_to_the_listing() {

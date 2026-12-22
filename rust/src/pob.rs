@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use crate::paths;
 
 pub const BRIDGE_LUA: &str = include_str!("../../pob-bridge/bridge.lua");
+/// How many minions there are; loaded before the bridge, which uses it.
+pub const ARMY_LUA: &str = include_str!("../../pob-bridge/army.lua");
 /// Runs before PoB itself, to leave out loading only its window needs.
 pub const BOOT_LUA: &str = include_str!("../../pob-bridge/boot.lua");
 const MARK: u8 = 0x1e;
@@ -173,6 +175,7 @@ fn host_loop() -> Result<()> {
         ),
         "boot",
     )?;
+    lua.run(ARMY_LUA, "army")?;
     lua.run(BRIDGE_LUA, "bridge")?;
     let mut out = std::io::stdout().lock();
     host_write(&mut out, "READY", &t0.elapsed().as_millis().to_string());

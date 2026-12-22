@@ -110,12 +110,23 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 seller_url: "https://example.invalid".into(),
                 hideout_token: None,
                 whisper_token: None,
+                listing: String::new(),
+                fee: None,
+                again: false,
             };
+            // as with a trade site session: one to travel to, one that others want too, one to write to
+            s.session_present = true;
+            let token = || Some("made.up.token".to_string());
             let best = vec![
                 buy("Weapon 1", "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, "damage +64%, tankiness -2%"),
                 buy("Ring 1", "Doom Loop, Two-Stone Ring", 3.0, "damage +12%, tankiness +8%"),
                 buy("Belt", "Corpse Lash, Wide Belt", 9.5, "tankiness +11%"),
             ];
+            let best: Vec<Buy> = best
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| Buy { hideout_token: token().filter(|_| i < 2), whisper_token: token().filter(|_| i == 2), fee: Some(1200.0).filter(|_| i < 2), again: i == 1, ..b })
+                .collect();
             s.slot_finds.insert("Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), url: String::new() }));
             s.shop = Some(Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }));
             let uniq = |name: &str, base: &str, slot: &str, impact: &str, price: Option<(f64, String)>| UniquePick { name: name.into(), base: base.into(), slot: slot.into(), req: 28.0, value: 0.1, impact: impact.into(), kind: crate::assess::VerdictKind::Upgrade, price, listed: 12, url: Some("https://example.invalid".into()) };

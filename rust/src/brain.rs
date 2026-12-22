@@ -358,7 +358,7 @@ const DRY: f64 = 10.0;
 /// is switched off), and having the mana to keep attacking.
 pub fn worth(after: &Stats, before: &Stats) -> f64 {
     let mana = |s: &Stats| 0.01 * mana_lasts(s) + 0.03 * mana_lasts(s).min(DRY);
-    let mut v = value_of(after, before) + mana(after) - mana(before);
+    let mut v = value_of(after, before) + mana(after) - mana(before) + 0.5 * crate::army::room(after, before);
     let (a, b) = (short_of(after), short_of(before));
     for i in 0..3 {
         if b[i] > 0.0 {
@@ -1673,6 +1673,7 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         if s.why.is_empty() {
             s.why = why_gear(a, s.slot.as_deref(), &r, &before);
         }
+        s.add_note(crate::army::change(&a.you().state.army, &r, &before));
         if s.cost == Cost::Free {
             plan.free = r.clone();
         }
@@ -2083,7 +2084,7 @@ fn insights(a: &Analysis, p: &BrainPlan, t: &Tree, alone: &HashMap<i64, f64>, sk
     }
     let spirit = spirit_short(s);
     if spirit > 0.0 {
-        say(17.0, "One of your buffs is off".into(), format!("They need {spirit:.0} more spirit than you have. Turn one off, or find spirit on body armour, an amulet or a sceptre."));
+        say(17.0, if a.you().state.army.is_empty() { "One of your buffs is off" } else { "You don't have the spirit for all your minions and buffs" }.into(), format!("They need {spirit:.0} more spirit than you have. Turn one off, or find spirit on body armour, an amulet or a sceptre."));
     }
     let secs = mana_lasts(s);
     if !idle && secs < DRY {
@@ -2091,6 +2092,10 @@ fn insights(a: &Analysis, p: &BrainPlan, t: &Tree, alone: &HashMap<i64, f64>, sk
         say(16.0, "You run out of mana quickly".into(), format!("{}{then} Look for mana and mana regeneration on gear.", mana_words(s, skill)));
     } else if !idle && dries_up(p) {
         say(16.0, "You'll need more mana for this plan".into(), format!("After all the steps, {} Look for mana and mana regeneration on the gear you pick.", mana_words(&p.full, skill)));
+    }
+
+    for (w, title, text) in crate::army::insights(&a.you().state.army, s) {
+        say(w, title, text);
     }
 
     // resistances: how much of an elemental hit gets through

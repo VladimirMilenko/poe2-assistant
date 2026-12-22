@@ -330,7 +330,7 @@ fn hud_body(s: &Store) -> Div {
     out = out.child(
         row()
             .gap(px(S32))
-            .child(number(n(dps_of(st)), "damage"))
+            .child(number(n(dps_of(st)), &crate::army::short(&a.you().state.army).map_or("damage".to_string(), |w| format!("damage, {w}"))))
             .child(number(n(st.g("Life")), "life"))
             .child(number(n(ehp_of(st)), "tankiness")),
     );
