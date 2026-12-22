@@ -310,7 +310,7 @@ async fn settle(store: &Entity<Store>, secs: u64, cx: &mut AsyncApp) -> bool {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(secs) {
         cx.background_executor().timer(Duration::from_millis(100)).await;
-        if store.read_with(cx, |s, _| !s.busy && !crate::update::missing() && !s.brain_busy && !s.checking && !s.bulk_busy) {
+        if store.read_with(cx, |s, _| !s.busy && !crate::update::missing() && !s.brain_busy && !s.thinking_of_other() && !s.checking && !s.bulk_busy) {
             return true;
         }
     }
