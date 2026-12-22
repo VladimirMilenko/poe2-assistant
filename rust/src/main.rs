@@ -121,16 +121,20 @@ mod selftest {
             }
         }
         println!("game data ok ({} ms)", t0.elapsed().as_millis());
+        let act = std::env::var("POE2_ACT").unwrap_or_else(|_| "3".into());
         let req = Request {
             plan: std::fs::read_to_string(&plan).unwrap_or_default(),
             character: std::fs::read_to_string(&chr).unwrap_or_default().trim().to_string(),
             level: 32.0,
-            act: "3".into(),
+            // POE2_ACT=endgame: in maps
+            act: act.clone(),
             combat: crate::assistant::CombatReq { mode: "clear".into(), overrides: Default::default() },
             // --account: the character last synced from the PoE account (state dir), instead of a file
             character_json: std::env::args().any(|x| x == "--account").then(crate::config::stored_character).flatten().map(|c| c.json),
             // POE2_BOSS=Ketzuli: get ready for that fight
             boss: std::env::var("POE2_BOSS").ok().and_then(|n| crate::boss::all().iter().find(|b| b.name.contains(&n))).map(|b| b.fight()),
+            // POE2_MAPS=74: for maps of that level. POE2_MAPS_CHOICE=damage: more damage first, instead of resistances
+            maps: (act == "endgame").then(|| crate::maps::Maps::new(std::env::var("POE2_MAPS").ok().and_then(|l| l.parse().ok()).unwrap_or(69), (std::env::var("POE2_MAPS_CHOICE").as_deref() == Ok("damage")).then_some(crate::maps::Choice::Damage))),
             ..Default::default()
         };
         let a = match s.assistant.analyze(&req) {
@@ -221,7 +225,7 @@ mod selftest {
         }
         let ups = crate::journey::upcoming(&a);
         println!("upcoming: {}", ups.iter().filter(|u| u.kind != "support").take(8).map(|u| format!("lv{} {}", u.level, u.text)).collect::<Vec<_>>().join(" | "));
-        println!("points: {:?}", crate::journey::points_check(&a, "3", &Default::default()).map(|p| (p.allocated, p.from_level, p.unspent, p.maybe_missed.len())));
+        println!("points: {:?}", crate::journey::points_check(&a, &act, &Default::default()).map(|p| (p.allocated, p.from_level, p.unspent, p.maybe_missed.len())));
         println!("max hits: {:?}", ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|k| a.you().state.stats.get(&format!("{k}MaximumHitTaken"))));
         println!("post-mortem: {:?}", crate::journey::post_mortem(&a, Some(36)));
         let gd = s.assistant.gd.read().unwrap().clone();
@@ -551,6 +555,9 @@ mod selftest {
         println!("plan checks: {}", if fails == 0 { "ok" } else { "FAILED" });
         if std::env::args().any(|x| x == "--learn") {
             fails += crate::learn::selftest(s, req, a, &ctx, &p);
+        }
+        if req.maps.is_some() {
+            fails += crate::maps::selftest(s, req, &ctx, &p);
         }
         fails
     }

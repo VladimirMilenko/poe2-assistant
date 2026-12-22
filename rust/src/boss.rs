@@ -174,6 +174,10 @@ impl Drop for Aim {
         AIM.with(|a| a.replace(before));
     }
 }
+/// There's a fight to get ready for on this thread.
+pub fn aiming() -> bool {
+    AIM.with(|a| a.borrow().is_some())
+}
 /// What `brain::worth` adds for the fight; 0 when there is none.
 pub fn worth_of_fight(after: &Stats, before: &Stats) -> f64 {
     AIM.with(|a| a.borrow().as_ref().map_or(0.0, |f| fight_value(after, before, f)))
@@ -208,9 +212,9 @@ fn hit(s: &Stats, ty: &str) -> Option<f64> {
 }
 /// Hits of this mix that you survive: each type takes its share of the damage divided by the biggest hit of that type you survive,
 /// so your weakest of its main types counts most.
-fn holds(s: &Stats, damage: &[(String, f64)]) -> Option<f64> {
+pub fn holds<T: AsRef<str>>(s: &Stats, damage: &[(T, f64)]) -> Option<f64> {
     TYPES.iter().any(|t| hit(s, t).is_some()).then_some(())?;
-    (!damage.is_empty()).then(|| 1.0 / damage.iter().map(|(t, share)| hit(s, t).map_or(0.0, |h| share / h)).sum::<f64>().max(1e-9))
+    (!damage.is_empty()).then(|| 1.0 / damage.iter().map(|(t, share)| hit(s, t.as_ref()).map_or(0.0, |h| share / h)).sum::<f64>().max(1e-9))
 }
 
 const TYPES: [&str; 5] = ["Physical", "Fire", "Cold", "Lightning", "Chaos"];

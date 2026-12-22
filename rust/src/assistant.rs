@@ -47,6 +47,10 @@ pub fn sockets_from_account(json: Option<&str>) -> HashMap<String, usize> {
     out
 }
 
+/// What PoB says, or what you told the app when it doesn't know.
+fn level_of(st: &PobState, p: &Request) -> f64 {
+    if st.level > 0.0 { st.level } else { p.level.max(1.0) }
+}
 pub fn act_penalty(act: &str) -> f64 {
     match act {
         "2" => -10.0,
@@ -232,6 +236,10 @@ impl Request {
         h.update(serde_json::to_string(self).unwrap_or_default());
         hex::encode(&h.finalize()[..8])
     }
+    /// The key of what PoB has to load for it: what maps ask for changes the advice, not the character.
+    fn loads(&self) -> String {
+        Request { maps: None, ..self.clone() }.key()
+    }
     pub fn is_empty(&self) -> bool {
         self.plan.trim().is_empty() && self.character.trim().is_empty() && self.character_json.is_none()
     }
@@ -274,14 +282,23 @@ fn engine_id() -> String {
     format!("{}|{}|{}|{}", crate::paths::pob_version().unwrap_or_default(), crate::paths::pob_commit().unwrap_or_default(), hex::encode(&h.finalize()[..8]), env!("CARGO_PKG_VERSION"))
 }
 
+/// The character PoB holds.
+struct Held {
+    /// `Request::loads`
+    who: String,
+    /// the analyses made of it: with another way to plan in maps (`Request::maps`) it's still the same character
+    keys: Vec<String>,
+    /// the run of the engine it was loaded into (`PobEngine::run_id`)
+    run: u64,
+}
+
 pub struct Assistant {
     pub pob: Arc<PobEngine>,
     pub gd: RwLock<Option<Arc<GameData>>>,
     /// PoB holds ONE build at a time; an analysis loads the plan, then your character, then reads it. The app and the
     /// overlay can ask at once, so whole analyses / item checks run one after another.
     lock: Mutex<()>,
-    /// the analysis whose character PoB holds, and the run of the engine it was loaded into (`PobEngine::run_id`)
-    you_key: Mutex<Option<(String, u64)>>,
+    held: Mutex<Option<Held>>,
     pub last: Mutex<Option<Arc<Analysis>>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
     misc: Mutex<Option<Arc<crate::extras::Misc>>>,
@@ -291,13 +308,13 @@ pub struct Assistant {
 
 impl Assistant {
     pub fn new(pob: Arc<PobEngine>) -> Self {
-        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), held: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
     }
 
     /// Forget everything PoB-derived (after a PoB update/restart).
     pub fn reset(&self) {
         *self.last.lock().unwrap() = None;
-        *self.you_key.lock().unwrap() = None;
+        *self.held.lock().unwrap() = None;
         *self.tree.lock().unwrap() = None;
         *self.misc.lock().unwrap() = None;
         *self.plans.lock().unwrap() = None; // entries of another PoB version no longer match their key
@@ -306,7 +323,11 @@ impl Assistant {
     /// Does PoB still hold the character analysed under `key`? Not after another analysis, and not after the engine stopped:
     /// the next call starts a new one, and that one knows nobody.
     fn holds(&self, key: &str) -> bool {
-        self.you_key.lock().unwrap().as_ref().map_or(false, |(k, run)| k == key && self.pob.run_id() == Some(*run))
+        self.held.lock().unwrap().as_ref().map_or(false, |h| h.keys.iter().any(|k| k == key) && self.pob.run_id() == Some(h.run))
+    }
+    /// Does PoB hold the character `p` is about, whatever it's planned for?
+    fn holds_who(&self, p: &Request) -> bool {
+        self.held.lock().unwrap().as_ref().map_or(false, |h| h.who == p.loads() && self.pob.run_id() == Some(h.run))
     }
     /// Run `f` while no analysis or item check runs, and none can start (Path of Building is being replaced).
     pub fn alone<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -328,14 +349,69 @@ impl Assistant {
     /// Same request as the analysis PoB currently holds → reuse it.
     pub fn analyze(&self, p: &Request) -> Result<Arc<Analysis>> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let key = p.key();
-        if let Some(last) = self.last.lock().unwrap().clone() {
-            if self.holds(&key) {
+        let last = self.last.lock().unwrap().clone().filter(|_| self.holds_who(p));
+        if let Some(last) = last {
+            if last.key == Some(p.key()) {
                 return Ok(last);
             }
+            let a = self.for_other_maps(&last, p)?;
+            *self.last.lock().unwrap() = Some(a.clone());
+            return Ok(a);
         }
         let a = Arc::new(self.run_analysis(p)?);
         Ok(a)
+    }
+
+    /// The analysis of the same character for another `Request::maps`, while the last one stays the last one. Nothing is loaded:
+    /// PoB answers for both from then on. None: it holds something else by now.
+    pub fn analyze_aside(&self, shown: &Request, p: &Request) -> Result<Option<Arc<Analysis>>> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let last = self.last.lock().unwrap().clone().filter(|a| a.key == Some(shown.key()) && self.holds_who(p));
+        last.map(|a| self.for_other_maps(&a, p)).transpose()
+    }
+    /// `a`, made with `analyze_aside`, is the one everybody asks about from now on.
+    pub fn take_over(&self, p: &Request, a: &Arc<Analysis>) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.holds_who(p) {
+            self.remember(p.key());
+            *self.last.lock().unwrap() = Some(a.clone());
+        } else {
+            self.run_analysis(p)?;
+        }
+        Ok(())
+    }
+    /// PoB holds the character of this analysis, too.
+    fn remember(&self, key: String) {
+        if let Some(h) = self.held.lock().unwrap().as_mut().filter(|h| !h.keys.contains(&key)) {
+            h.keys.push(key);
+        }
+    }
+    /// `a` with the rares to look for chosen again for `p`. Everything else about a character is the same whatever maps ask for.
+    fn for_other_maps(&self, a: &Analysis, p: &Request) -> Result<Arc<Analysis>> {
+        let mut out = Analysis { maps: p.maps, key: Some(p.key()), ..a.clone() };
+        if let (Some(you), Some(c)) = (&a.you, &a.combat) {
+            let _aim = crate::boss::aim(p.boss.as_ref());
+            let _maps = crate::maps::aim(p.maps);
+            crate::maps::look(&you.state.stats);
+            let (lines, stats): (Vec<String>, Vec<Stats>) = c.probes.iter().map(|x| (x.line.clone(), x.stats.clone())).unzip();
+            self.find_rares(&mut out, you, level_of(&you.state, p), act_penalty(&p.act), &lines, &Probes { base: c.probe_base.clone(), lines: stats })?;
+        }
+        if !self.holds_who(p) {
+            bail!("Path of Building stopped while calculating. Try again.");
+        }
+        self.remember(p.key());
+        Ok(Arc::new(out))
+    }
+    /// Per-slot values: current vs empty vs realistic rare (rare built from real mod tiers, valued by PoB).
+    fn find_rares(&self, out: &mut Analysis, you: &You, level: f64, penalty: f64, lines: &[String], pr: &Probes) -> Result<()> {
+        let gd = self.gd.read().unwrap().clone();
+        let weights = probe_weights(lines, pr, gd.as_deref(), level);
+        out.items = self.item_layer(&you.details, &you.state.stats, out.plan.as_ref().map(|p| &p.details), level, penalty, &weights);
+        out.slots = Some(engine::choose_rares(&self.pob, gd.as_deref(), out.items.as_mut(), level, &you.details)?);
+        if let Some(gd) = &gd {
+            out.stat_values = stat_values(gd, lines, level, out.items.as_ref());
+        }
+        Ok(())
     }
 
     /// Compare a dropped item against the character currently loaded by analyze(). Err "stale" if PoB holds another build.
@@ -487,13 +563,14 @@ impl Assistant {
     fn run_analysis(&self, p: &Request) -> Result<Analysis> {
         let pob = &*self.pob;
         // from here on PoB holds something else, also when this fails halfway
-        *self.you_key.lock().unwrap() = None;
+        *self.held.lock().unwrap() = None;
         pob.start()?;
         let run = pob.run_id();
         let plan_src = detect_source(&p.plan);
         let char_src = p.character_json.clone().map(Source::Account).or_else(|| detect_source(&p.character));
         let penalty = act_penalty(&p.act);
         let _aim = crate::boss::aim(p.boss.as_ref());
+        let _maps = crate::maps::aim(p.maps);
         let mode = if p.boss.is_some() { "boss".to_string() } else if p.combat.mode.is_empty() { "clear".to_string() } else { p.combat.mode.clone() };
         let overrides = &p.combat.overrides;
         let mut out = Analysis { maps: p.maps, ..Default::default() };
@@ -533,6 +610,7 @@ impl Assistant {
         let mut values = preset.values.clone();
         values.insert("resistancePenalty".into(), json!(penalty));
         you_st = pob.call("setConfig", json!({ "values": values }))?;
+        crate::maps::look(&you_st.stats);
         let c1: CombatProfile = pob.call("combat", json!({}))?;
         let mut sets = vec![
             json!({ "name": "__clear", "values": preset_for(&c0, "clear", overrides).values }),
@@ -544,9 +622,7 @@ impl Assistant {
         let sc: Scenarios = pob.call("scenarios", json!({ "sets": sets }))?;
         let lines = probe_lines(&c1, &you_st.stats);
         let pr: Probes = pob.call("probeStats", json!({ "lines": lines }))?;
-        let level = if you_st.level > 0.0 { you_st.level } else { p.level.max(1.0) };
-        let gd = self.gd.read().unwrap().clone();
-        let weights = probe_weights(&lines, &pr, gd.as_deref(), level);
+        let level = level_of(&you_st, p);
         let mut situations = preset.situations.clone();
         for s in situations.iter_mut() {
             s.flipped = sc.sets.iter().find(|x| x.name == s.var).map(|x| x.stats.clone());
@@ -566,17 +642,13 @@ impl Assistant {
         // best notables within reach (only without a target build — with one, suggestions come from the build's notables)
         out.nearby = if plan_details.is_none() { Some(pob.call("nearbyNotables", json!({ "maxDist": 7, "limit": 45 }))?) } else { None };
 
-        // ── per-slot values: current vs empty vs realistic rare (rare built from real mod tiers, valued by PoB) ──
-        out.items = self.item_layer(&you_details, &you_st.stats, plan_details.as_ref(), level, penalty, &weights);
-        out.slots = Some(engine::choose_rares(pob, gd.as_deref(), out.items.as_mut(), level, &you_details)?);
-        if let Some(gd) = &gd {
-            out.stat_values = stat_values(gd, &lines, level, out.items.as_ref());
-        }
+        let you = You { state: you_st, details: you_details };
+        self.find_rares(&mut out, &you, level, penalty, &lines, &pr)?;
         // what each unique mod you wear is worth (shown as "you'd lose" when replacing it); optional
         out.unique_mods = pob.call("uniqueMods", json!({})).ok();
 
         // ── gem levels: what leveling gems would give ──
-        if let Some(main) = you_details.groups.iter().find(|g| g.main).or(you_details.groups.first()) {
+        if let Some(main) = you.details.groups.iter().find(|g| g.main).or(you.details.groups.first()) {
             if main.gems.iter().any(|g| g.can_level()) {
                 let cap = main.gems.iter().filter(|g| !g.support).map(|g| g.max_level.unwrap_or(g.level)).fold(1.0, f64::max);
                 let leveled: Vec<Gem> = main.gems.iter().map(|g| Gem { level: if g.support { g.level } else { g.max_level.unwrap_or(g.level) }, ..g.clone() }).collect();
@@ -590,13 +662,13 @@ impl Assistant {
 
         // ── divergence from plan ──
         if let Some(pd) = &plan_details {
-            out.divergence = Some(self.divergence(p, pd, &you_details, &you_st, out.plan.as_ref().unwrap())?);
+            out.divergence = Some(self.divergence(p, pd, &you.details, &you.state, out.plan.as_ref().unwrap())?);
         }
-        out.you = Some(You { state: you_st, details: you_details });
+        out.you = Some(you);
         // (some calls above may fail without harm; one that took the engine down leaves the rest measured on nobody)
         let run = run.filter(|r| pob.run_id() == Some(*r)).ok_or_else(|| anyhow!("Path of Building stopped while calculating. Try again."))?;
         let key = p.key();
-        *self.you_key.lock().unwrap() = Some((key.clone(), run));
+        *self.held.lock().unwrap() = Some(Held { who: p.loads(), keys: vec![key.clone()], run });
         out.key = Some(key);
         out.at = chrono::Utc::now().timestamp_millis();
         let out2 = out.clone();
