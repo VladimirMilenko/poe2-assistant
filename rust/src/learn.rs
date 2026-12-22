@@ -384,6 +384,9 @@ pub struct News {
 /// Which steps of the last plan were done on `a`, and what they gave. Needs the engine only when something was.
 pub fn judge(svc: &crate::service::Services, a: &Analysis, last: &Last) -> anyhow::Result<Vec<News>> {
     let you = &a.you().details;
+    // (in maps a step may have been for a resistance)
+    let _maps = crate::maps::aim(a.maps);
+    crate::maps::look(&a.you().state.stats);
     let found = last.done(you);
     // half of it is worth a word; a refund without the new points isn't finished, only worse
     let due: Vec<&(usize, &Ask, Progress)> = found.iter().filter(|(_, x, p)| p.done > x.told && (p.done >= p.of || (x.remove.is_empty() && p.done * 2 >= p.of))).collect();

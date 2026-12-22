@@ -553,11 +553,11 @@ mod selftest {
             let _ = std::fs::write(f, serde_json::json!({ "cases": cases, "full": p.full.0 }).to_string());
         }
         println!("plan checks: {}", if fails == 0 { "ok" } else { "FAILED" });
-        if std::env::args().any(|x| x == "--learn") {
-            fails += crate::learn::selftest(s, req, a, &ctx, &p);
-        }
         if req.maps.is_some() {
             fails += crate::maps::selftest(s, req, &ctx, &p);
+        }
+        if std::env::args().any(|x| x == "--learn") {
+            fails += crate::learn::selftest(s, req, a, &ctx, &p);
         }
         fails
     }

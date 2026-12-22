@@ -112,7 +112,7 @@ impl Outcomes {
     /// 10% more damage, resistances first at least 5 points more resistance in total. `now`: the character as it is.
     pub fn matter(&self, now: &Stats) -> bool {
         let (r, d) = (&self.resistances, &self.damage);
-        !gaps(now).is_empty() && d.damage >= 1.1 * r.damage && r.total() - d.total() >= CLEAR
+        !gaps(now).is_empty() && d.damage > 0.0 && d.damage >= 1.1 * r.damage && r.total() - d.total() >= CLEAR
     }
 }
 

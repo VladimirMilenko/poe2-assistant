@@ -405,41 +405,50 @@ fn sure(q: &Ask, title: String, how: Vec<String>, s: &Stats, price: Option<f64>,
 /// Runes and quality.
 fn upkeep(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
     let quality = quality_currency(w.base).filter(|_| w.quality < 20.0).and_then(|c| Some((c, w.with(&["Quality:"], &["Quality: 20".into()])?)));
+    let mut out = vec![];
+    if let Some((c, t)) = quality {
+        // each one gives 5% on a white item, 2% on a magic one and 1% on the rest (from player guides, so only "about")
+        let uses = ((20.0 - w.quality) / match w.rarity.as_str() { "NORMAL" => 5.0, "MAGIC" => 2.0, _ => 1.0 }).ceil();
+        if let Some(s) = try_on(std::slice::from_ref(&t))?.pop().flatten().filter(|s| worth(s, q.now) >= BETTER) {
+            let how = format!("Use {c}s on it until its quality is 20%. That takes about {uses:.0}.{}", if uses > 5.0 { " Each one adds little to an item like this." } else { "" });
+            out.push(sure(q, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, q.cost(&[(c, uses)]), t));
+        }
+    }
+    out.extend(new_runes(q, w, try_on)?);
+    Ok(out)
+}
+/// The best runes for the armour you wear, on their own.
+pub fn runes_for_worn(q: &Ask, try_on: &mut Try) -> Result<Option<Found>> {
+    match q.worn.and_then(|r| Worn::read(q.gd, r)).filter(|w| is_armour(&w.base.ty)) {
+        Some(w) => new_runes(q, &w, try_on),
+        None => Ok(None),
+    }
+}
+fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     let limit = if socket_limit(w.base) == 0 { 0 } else { socket_limit(w.base).max(w.sockets) };
     // free sockets first. Runes that are in already are lost when others go in, so that has to be clearly better
     let keep = if w.runes.len() < limit { w.runes.clone() } else { vec![] };
     let fill = limit - keep.len().min(limit);
     let runes = if fill > 0 { runes_for(q.gd, w.base, q.level, q.now) } else { vec![] };
     let sets: Vec<(&(&str, String), String)> = runes.iter().filter_map(|r| Some((r, w.with_runes(&[keep.clone(), vec![r.0.to_string(); fill]].concat())?))).collect();
-    let mut res = try_on(&quality.iter().map(|x| x.1.clone()).chain(sets.iter().map(|s| s.1.clone())).collect::<Vec<_>>())?.into_iter();
-    let mut out = vec![];
-    if let Some((c, t)) = quality {
-        // each one gives 5% on a white item, 2% on a magic one and 1% on the rest (from player guides, so only "about")
-        let uses = ((20.0 - w.quality) / match w.rarity.as_str() { "NORMAL" => 5.0, "MAGIC" => 2.0, _ => 1.0 }).ceil();
-        if let Some(s) = res.next().flatten().filter(|s| worth(s, q.now) >= BETTER) {
-            let how = format!("Use {c}s on it until its quality is 20%. That takes about {uses:.0}.{}", if uses > 5.0 { " Each one adds little to an item like this." } else { "" });
-            out.push(sure(q, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, q.cost(&[(c, uses)]), t));
-        }
-    }
+    let res = try_on(&sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>())?;
     let replaces = keep.is_empty() && !w.runes.is_empty();
     let best = sets.into_iter().zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
-    if let Some((((name, does), text), Some(s))) = best.filter(|b| q.value(&b.1) >= if replaces { 3.0 * BETTER } else { BETTER }) {
-        let orbs = limit.saturating_sub(w.sockets);
-        let mut how = vec![];
-        match orbs {
-            0 => {}
-            1 => how.push("Use an Artificer's Orb on it for a rune socket.".to_string()),
-            _ => how.push(format!("Use {} Artificer's Orbs on it, one for each rune socket.", number(orbs))),
-        }
-        let put = if fill > 1 { format!("{} {name}s", number(fill)) } else { article(name) };
-        how.push(format!("{}: {}.", if fill > 1 { "Each rune gives" } else { "The rune gives" }, tidy(does)));
-        if replaces {
-            how.push(if w.runes.len() > 1 { "The runes in it now are lost.".into() } else { format!("The {} in it now is lost.", w.runes[0]) });
-        }
-        let price = q.cost(&[(*name, fill as f64), ("Artificer's Orb", orbs as f64)][..if orbs > 0 { 2 } else { 1 }]);
-        out.push(sure(q, format!("Put {put} in your {}", called(&w.name)), how, &s, price, text));
+    let Some((((name, does), text), Some(s))) = best.filter(|b| q.value(&b.1) >= if replaces { 3.0 * BETTER } else { BETTER }) else { return Ok(None) };
+    let orbs = limit.saturating_sub(w.sockets);
+    let mut how = vec![];
+    match orbs {
+        0 => {}
+        1 => how.push("Use an Artificer's Orb on it for a rune socket.".to_string()),
+        _ => how.push(format!("Use {} Artificer's Orbs on it, one for each rune socket.", number(orbs))),
     }
-    Ok(out)
+    let put = if fill > 1 { format!("{} {name}s", number(fill)) } else { article(name) };
+    how.push(format!("{}: {}.", if fill > 1 { "Each rune gives" } else { "The rune gives" }, tidy(does)));
+    if replaces {
+        how.push(if w.runes.len() > 1 { "The runes in it now are lost.".into() } else { format!("The {} in it now is lost.", w.runes[0]) });
+    }
+    let price = q.cost(&[(*name, fill as f64), ("Artificer's Orb", orbs as f64)][..if orbs > 0 { 2 } else { 1 }]);
+    Ok(Some(sure(q, format!("Put {put} in your {}", called(&w.name)), how, &s, price, text)))
 }
 
 /// One more stat on the item you wear: an essence (sure) or an orb (luck). Neither takes anything off it.
