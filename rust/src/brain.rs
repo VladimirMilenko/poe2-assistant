@@ -504,7 +504,7 @@ impl Scores {
     }
 }
 const ON_BUILD: f64 = 0.002;
-const OFF_BUILD: f64 = 0.004;
+const OFF_BUILD: f64 = 0.015;
 
 /// Passives in reach, each measured alone on top of `on`. Passives with the same text are measured once.
 fn score_passives(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, reach: &HashSet<i64>) -> anyhow::Result<Scores> {
@@ -635,7 +635,7 @@ fn spend(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, gone: &[i64], s: &Sc
     Ok(Some(Spent { change: Change::nodes(&order, gone, &t.g, &s.attr), order, after, value }))
 }
 /// Give up refinements after this long; the plan is good, not perfect.
-const SOFT_SECS: f64 = 4.0;
+const SOFT_SECS: f64 = 3.5;
 
 /// Refund branches that do little and spend the points better, if it's clearly worth the gold.
 struct Respec {
@@ -1272,6 +1272,11 @@ fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, uns
     if toward.is_none() && unspent > n + 2 {
         d.step.why += &format!(" The {} after that depend on these, so they come next.", points(unspent - n));
     }
+    // requirements you don't meet yet
+    let (was, is) = (short_of(&start), short_of(&st.now));
+    for i in (0..3).filter(|i| was[*i] > 0.0 && is[*i] < was[*i]) {
+        d.step.why += &format!(" Your gems and gear need {:.0} {} and you have {:.0}: this gets you to {:.0}.", start.g(ATTRS[i].1), ATTRS[i].2, start.g(ATTRS[i].0), st.now.g(ATTRS[i].0));
+    }
     d.step.how.extend(off_build);
     d.keep = true;
     out.free.push(d);
@@ -1324,7 +1329,7 @@ fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut 
     if let Some(r) = rs {
         let n = r.gone.len();
         let g = goals(tree, &r.spent.order, &s);
-        let mut how = vec![format!("Refund {}", counted(tree, &r.gone))];
+        let mut how = refund_lines(tree, &r.gone);
         how.extend(take_lines(tree, &r.spent.order, &s));
         let why = format!("The {} you'd refund do{} almost nothing for {skill} or for staying alive.", points(n), if n == 1 { "es" } else { "" });
         let c = Change { remove: r.gone.clone(), ..r.spent.change.clone() };
@@ -1416,8 +1421,9 @@ fn assemble(lab: &mut Lab, base: &Stats, d: Drafts) -> anyhow::Result<(BrainPlan
         while !group.is_empty() && took < max {
             let res = lab.measure(&on, &group.iter().map(|d| d.change.clone()).collect::<Vec<_>>())?;
             let v = res.into_iter().enumerate().filter_map(|(i, r)| r.filter(|r| !breaks(r, &now)).map(|r| (i, worth(&r, &now), r)));
-            // (without sorting the group has one step)
-            let top = if sort { v.max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.cmp(&x.0))) } else { v.into_iter().next() };
+            // support gems come before gear: any uncut gem will do, a good rare takes luck. (Without sorting the group has one step.)
+            let rank = |x: &(usize, f64, Stats)| x.1 + if group[x.0].step.kind == StepKind::Supports { 10.0 } else { 0.0 };
+            let top = if sort { v.max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0))) } else { v.into_iter().next() };
             let Some((i, gain, r)) = top else { break };
             let d = group.remove(i);
             if gain >= 0.01 || (gain > -0.005 && (d.keep || fixes(&r, &now))) {
@@ -1452,6 +1458,110 @@ fn assemble(lab: &mut Lab, base: &Stats, d: Drafts) -> anyhow::Result<(BrainPlan
     }
     plan.full = before;
     Ok((plan, cum.iter().map(|c| c.json(lab.you, None)).collect()))
+}
+
+// ───────── for the coach ─────────
+
+/// The plan as text.
+pub fn plan_text(p: &BrainPlan) -> String {
+    let say = crate::assess::summary;
+    let mut l = vec![format!("Now: {}", crate::ai::stat_line(&p.now))];
+    for (i, s) in p.steps.iter().enumerate() {
+        let cost = match s.cost {
+            Cost::Free => "free, now".to_string(),
+            Cost::Gold(g) => format!("{g:.0} gold"),
+            Cost::Later => "with the next level-ups".into(),
+            Cost::Find => "has to be found, crafted or bought".into(),
+        };
+        l.push(format!("{}. {} [{cost}]: {} on top of the steps before. {} How: {}", i + 1, s.title, say(&s.gain), s.why, s.how.join(" | ")));
+    }
+    if p.steps.is_empty() {
+        l.push("Nothing measured better than what the character has now.".into());
+    }
+    l.push(format!("After the free steps: {}", crate::ai::stat_line(&p.free)));
+    l.push(format!("After everything: {}", crate::ai::stat_line(&p.full)));
+    l.extend(p.insights.iter().map(|i| format!("Observation: {}: {}", i.title, i.text)));
+    l.join("\n")
+}
+
+/// Several changes at once, by name: `items` = (slot or "", item text), `supports` = all supports of the main skill
+/// (None = as they are). Says what they do together and each part alone.
+pub fn what_if(svc: &crate::service::Services, a: &Analysis, passives: &[String], refund: &[String], items: &[(String, String)], supports: Option<&[String]>) -> anyhow::Result<String> {
+    let mut lab = Lab::new(svc, a)?;
+    let lab = &mut lab;
+    let none = Change::default();
+    let now = lab.one(&none, &none)?.ok_or_else(|| anyhow::anyhow!("PoB gave no numbers"))?;
+    let mut parts: Vec<(String, Change)> = vec![];
+    if !passives.is_empty() || !refund.is_empty() {
+        let tree = load_tree(lab, a, 60)?;
+        let is = |n: &GNode, name: &str| n.name.eq_ignore_ascii_case(name.trim());
+        let mut gone: HashSet<i64> = HashSet::new();
+        for name in refund {
+            let n = tree.g.nodes.iter().filter(|n| n.alloc && !n.free && is(n, name) && !gone.contains(&n.id)).min_by_key(|n| (tree.g.dependents(&tree.alloc, &HashSet::from([n.id])).len(), n.id)).ok_or_else(|| anyhow::anyhow!("The character doesn't have a passive called \"{name}\"."))?;
+            gone.insert(n.id);
+        }
+        gone = tree.g.dependents(&tree.alloc, &gone);
+        let mut rm: Vec<i64> = gone.iter().copied().collect();
+        rm.sort_unstable();
+        if !rm.is_empty() {
+            parts.push((format!("refund {} ({})", counted(&tree, &rm), points(rm.len())), Change { remove: rm.clone(), ..Default::default() }));
+        }
+        let mut have: HashSet<i64> = tree.alloc.difference(&gone).copied().collect();
+        let start = have.clone();
+        let mut add: Vec<i64> = vec![];
+        for name in passives {
+            let all: Vec<&GNode> = tree.g.nodes.iter().filter(|n| is(n, name)).collect();
+            if all.is_empty() {
+                anyhow::bail!("No passive called \"{name}\" can be reached.");
+            }
+            let path = all.iter().filter(|n| !have.contains(&n.id)).filter_map(|n| tree.g.path_to(&have, n.id)).min_by_key(|p| (p.len(), p.last().copied()));
+            let Some(path) = path else { continue }; // has it already
+            have.extend(&path);
+            add.extend(path);
+        }
+        if !add.is_empty() {
+            let s = Scores { attr: add.iter().map(|i| (*i, "Strength")).collect(), ..Default::default() };
+            let ch = Change::nodes(&add, &[], &tree.g, &s.attr);
+            // measured with the refund when the path needs it
+            parts.push((format!("take {} ({}{})", counted(&tree, &add), points(add.len()), if start.len() < tree.alloc.len() { " after the refund" } else { "" }), ch));
+        }
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    for (slot, raw) in items {
+        let c = svc.assistant.compare(&lab.key, raw)?;
+        if let Some(e) = c.error {
+            anyhow::bail!(e);
+        }
+        let ok: Vec<&crate::model::CompareRow> = c.results.iter().filter(|r| r.valid && !used.contains(&r.slot)).collect();
+        let r = ok.iter().find(|r| r.slot.eq_ignore_ascii_case(slot.trim())).or_else(|| ok.iter().max_by(|x, y| worth(&x.stats, &now).total_cmp(&worth(&y.stats, &now)))).ok_or_else(|| anyhow::anyhow!("{} can't be worn there.", c.item.display_name()))?;
+        used.insert(r.slot.clone());
+        let need = if c.item.req.level > a.level() { format!(", needs level {:.0}", c.item.req.level) } else { String::new() };
+        parts.push((format!("wear {} in {}{need}", c.item.display_name(), r.slot), Change::item(&r.slot, raw)));
+    }
+    if let Some(sup) = supports {
+        let g = main_group(lab.you).ok_or_else(|| anyhow::anyhow!("no main skill"))?;
+        let cur = &lab.you.groups[g].gems;
+        let gems = sup.iter().map(|n| cur.iter().find(|x| x.support && x.name.eq_ignore_ascii_case(n)).cloned().unwrap_or(Gem { name: n.clone(), level: 1.0, support: true, enabled: true, ..Default::default() })).collect();
+        parts.push((format!("supports {} instead of {}", list(sup), list(&cur.iter().filter(|x| x.support).map(|x| x.name.clone()).collect::<Vec<_>>())), Change { supports: Some(gems), ..Default::default() }));
+    }
+    if parts.is_empty() {
+        anyhow::bail!("Nothing to change: name passives, items or supports.");
+    }
+    let all = parts.iter().fold(none.clone(), |c, p| c.and(&p.1));
+    let mut cases: Vec<Change> = vec![all];
+    if parts.len() > 1 {
+        cases.extend(parts.iter().map(|p| p.1.clone()));
+    }
+    let res = lab.measure(&none, &cases)?;
+    let say = |r: &Option<Stats>| r.as_ref().map(|r| crate::assess::summary(&crate::assess::delta(r, &now))).unwrap_or_else(|| "Path of Building couldn't calculate this (check the exact names).".into());
+    let mut out = vec![format!("{}{}", if parts.len() > 1 { "All together: " } else { "" }, say(&res[0]))];
+    for (i, p) in parts.iter().enumerate() {
+        out.push(if parts.len() > 1 { format!("- {}: alone {}", p.0, say(&res[i + 1])) } else { format!("({})", p.0) });
+    }
+    if let Some(r) = &res[0] {
+        out.push(format!("Then: {}", crate::ai::stat_line(r)));
+    }
+    Ok(out.join("\n"))
 }
 
 /// The build's best against the best of the whole tree: stay with the build unless it has nothing; say when something
@@ -1540,6 +1650,45 @@ fn counted(t: &Tree, ids: &[i64]) -> String {
     }
     list(&c.into_iter().map(|(n, k)| if k > 1 { format!("{n} ×{k}") } else { n }).collect::<Vec<_>>())
 }
+/// Which passives to refund, findable on the tree: "Dexterity ×3 (near Rapid Reload)". Small ones share names.
+fn refund_lines(t: &Tree, gone: &[i64]) -> Vec<String> {
+    let mut left: Vec<i64> = gone.to_vec();
+    let mut out = vec![];
+    while let Some(first) = left.first().copied() {
+        // the connected piece `first` belongs to
+        let mut piece = vec![first];
+        let mut k = 0;
+        while k < piece.len() {
+            for l in &t.g.links[t.g.at[&piece[k]]] {
+                let id = t.g.nodes[*l].id;
+                if left.contains(&id) && !piece.contains(&id) {
+                    piece.push(id);
+                }
+            }
+            k += 1;
+        }
+        left.retain(|i| !piece.contains(i));
+        piece.sort_unstable();
+        // the closest notable you keep
+        let mut seen: HashSet<i64> = piece.iter().copied().collect();
+        let mut q: std::collections::VecDeque<i64> = piece.iter().copied().collect();
+        let mut near = None;
+        while let Some(i) = q.pop_front() {
+            for l in &t.g.links[t.g.at[&i]] {
+                let n = &t.g.nodes[*l];
+                if t.alloc.contains(&n.id) && !gone.contains(&n.id) && seen.insert(n.id) {
+                    q.push_back(n.id);
+                }
+            }
+            if !gone.contains(&i) && t.g.get(i).map_or(false, |n| n.ty == "Notable") {
+                near = t.g.get(i).map(|n| n.name.clone());
+                break;
+            }
+        }
+        out.push(format!("Refund {}{}", counted(t, &piece), near.map(|n| format!(" (near {n})")).unwrap_or_default()));
+    }
+    out
+}
 /// One instruction per passive, in order; neighbours with the same name together.
 fn take_lines(t: &Tree, order: &[i64], s: &Scores) -> Vec<String> {
     let mut out: Vec<(String, usize)> = vec![];
@@ -1616,11 +1765,7 @@ fn insights(a: &Analysis, s: &Stats, t: &Tree, alone: &HashMap<i64, f64>, skill:
         say(
             (75.0 - low.1) / 75.0,
             if all { "Your elemental resistances are your weak spot".into() } else { format!("Your {} resistance is your weak spot", low.0) },
-            if low.1 >= 0.5 {
-                format!("At {:.0}% {} resistance, {:.0} of every 100 {} damage gets through. At the 75% cap it would be 25.", low.1, low.0, 100.0 - low.1, low.0)
-            } else {
-                format!("At {:.0}% {} resistance nothing is held back. At the 75% cap only a quarter of the {} damage would get through.", low.1, low.0, low.0)
-            },
+            format!("At {:.0}% {} resistance, a hit of 100 {} damage takes {:.0} off you. At the 75% cap it would take 25.", low.1, low.0, low.0, 100.0 - low.1),
         );
     } else {
         let hits = ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|e| (e.to_lowercase(), s.g(&format!("{e}MaximumHitTaken"))));

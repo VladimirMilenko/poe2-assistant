@@ -141,7 +141,10 @@ pub fn item(key: &str, context: &str) -> Result<ItemOpinion> {
 
 const CHAT_SYSTEM: &str = "\n\nYou are chatting with the player. Answer their question directly in a few short paragraphs or a short list.
 When a question is about a concrete change (an item, supports, a passive), call the tools: they run Path of Building on the
-player's real character and return measured numbers. Don't guess numbers you could measure. Plain language, no jargon dumps.";
+player's real character and return measured numbers. Don't guess numbers you could measure. Plain language, no jargon dumps.
+For \"what should I do\" questions start from current_plan: its steps are measured one on top of the other, so its numbers add up.
+Separate gains don't add up: to compare or combine several changes, measure them together with what_if before you recommend them.
+If you advise something other than the plan, say what it is better for, with the measured numbers of both.";
 
 fn chat_tools() -> Value {
     json!([
@@ -151,6 +154,16 @@ fn chat_tools() -> Value {
           "input_schema": obj(json!({ "supports": { "type": "array", "items": { "type": "string" } } })) },
         { "name": "try_passive", "description": "Allocate a passive notable (and the shortest path to it) on the character's tree and measure the change.",
           "input_schema": obj(json!({ "notable": { "type": "string", "description": "Exact passive name" } })) },
+        { "name": "current_plan", "description": "The assistant's ordered plan for this character: what to do first, how, and what each step adds on top of the steps before it (free things, then gold, then the next passive points, then items to find), plus what holds the character back. All measured by Path of Building.",
+          "input_schema": { "type": "object", "properties": {}, "additionalProperties": false } },
+        { "name": "what_if", "description": "Measure several changes together on the real character: passives to take (the path to them is added), passives to refund, items to wear and the main skill's supports. Leave out what doesn't change. Returns the combined effect and each part alone. Use this for combinations; separate results don't add up.",
+          "input_schema": { "type": "object", "additionalProperties": false, "properties": {
+              "passives": { "type": "array", "items": { "type": "string" }, "description": "Exact names of passives to take, in order" },
+              "refund": { "type": "array", "items": { "type": "string" }, "description": "Exact names of passives the character has, to refund (everything that hangs on them goes too)" },
+              "items": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["item_text"], "properties": {
+                  "slot": { "type": "string", "enum": ["Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots", "Amulet", "Ring 1", "Ring 2", "Belt"], "description": "Only needed to choose between two slots" },
+                  "item_text": { "type": "string", "description": "Full item text, as copied from the game or in PoB format" } } } },
+              "supports": { "type": "array", "items": { "type": "string" }, "description": "All supports the main skill should have (replaces the current ones), exact names" } } } },
         { "name": "stat_values", "description": "What one good roll of each relevant stat is worth on this character right now (measured).",
           "input_schema": { "type": "object", "properties": {}, "additionalProperties": false } },
     ])
@@ -345,7 +358,11 @@ pub fn analysis_context(a: &Analysis) -> String {
             }
         }
     }
-    l.push("\n# Assistant findings (ranked)".into());
+    if let Some(p) = crate::brain::latest(a.key.as_deref()) {
+        l.push("\n# The assistant's plan, in order (each step measured on top of the steps before it)".into());
+        l.push(crate::brain::plan_text(&p));
+    }
+    l.push("\n# Assistant findings (ranked, each measured on its own: these gains don't add up)".into());
     for ad in build_advice(a) {
         l.push(format!(
             "- [{}] {}{}{}{}",

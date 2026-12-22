@@ -780,53 +780,10 @@ function Bridge.misc()
 	return { respec = data.goldRespecPrices, utility = utility }
 end
 
--- Hypotheticals, each measured on its own against the loaded character, which is left unchanged.
--- a = { cases = { { add = {nodeIds}, remove = {nodeIds}, items = { [slot] = rawText | "" (empty slot) }, group = "PoB skill group text" }, ... } }
--- Everything in one case applies together. `group` replaces the main skill's group. Returns { base = stats, results = { stats | false } }.
-function Bridge.whatIf(a)
-	local itemsTab, st = build.itemsTab, build.skillsTab
-	local base = pick((select(2, build.calcsTab:GetMiscCalculator())))
-	local out = {}
-	for i, case in ipairs(a.cases or {}) do
-		local undo = {}
-		local ok, res = pcall(function()
-			for slotName, raw in pairs(case.items or {}) do
-				local slot = itemsTab.slots[slotName]
-				local prev = slot.selItemId
-				local id = 0
-				if raw ~= "" then
-					local item, err = newItem(raw)
-					if not item then error(err) end
-					itemsTab:AddItem(item, true)
-					id = item.id
-				end
-				undo[#undo + 1] = function()
-					slot:SetSelItemId(prev)
-					if id ~= 0 then itemsTab:DeleteItem(itemsTab.items[id], true) end
-				end
-				slot:SetSelItemId(id)
-			end
-			if case.group then
-				local prevMain, before = build.mainSocketGroup, #st.socketGroupList
-				st:PasteSocketGroup(case.group)
-				if #st.socketGroupList == before then error("skill group not accepted") end
-				build.mainSocketGroup = #st.socketGroupList
-				undo[#undo + 1] = function()
-					table.remove(st.socketGroupList)
-					build.mainSocketGroup = prevMain
-				end
-			end
-			local add, remove = {}, {}
-			for _, id in ipairs(case.add or {}) do local n = build.spec.nodes[id]; if n then add[n] = true end end
-			for _, id in ipairs(case.remove or {}) do local n = build.spec.allocNodes[id]; if n then remove[n] = true end end
-			local calcFunc = build.calcsTab:GetMiscCalculator()
-			return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
-		end)
-		for j = #undo, 1, -1 do undo[j]() end
-		out[i] = ok and res or false
-	end
-	return { base = base, results = out }
-end
+-- Hypotheticals, each measured on its own against the loaded character, which is left unchanged: see evalPlan.
+-- (On its own this appended `group` as an extra main skill: the replaced group's supports and buffs still counted, and the
+-- new supports were missing from the attribute requirements.)
+function Bridge.whatIf(a) return Bridge.evalPlan(a) end
 
 -- ───────── the brain: joint hypotheticals, reachable passives, legal supports ─────────
 
@@ -843,7 +800,7 @@ local function regroup(old, text)
 			for _, x in ipairs(old.gemList) do
 				if x.nameSpec == name and not used[x] then used[x] = true; gi = copyTable(x, true); break end
 			end
-			gi = gi or { nameSpec = name, enabled = true, count = 1, enableGlobal1 = true, enableGlobal2 = true, corrupted = false, corruptLevel = 0 }
+			gi = gi or { asked = name, nameSpec = name, enabled = true, count = 1, enableGlobal1 = true, enableGlobal2 = true, corrupted = false, corruptLevel = 0 }
 			gi.level, gi.quality = tonumber(level), tonumber(quality)
 			g.gemList[#g.gemList + 1] = gi
 		end
@@ -852,9 +809,10 @@ local function regroup(old, text)
 	local active = false
 	for _, gi in ipairs(g.gemList) do
 		local ge = gi.gemData and gi.gemData.grantedEffect or gi.grantedEffect
-		if not ge then error("no gem called " .. tostring(gi.nameSpec)) end
+		if gi.asked and not ge then error("no gem called " .. gi.asked) end -- (one PoB doesn't know that was there before is fine)
 		-- PoB counts support gems for the attribute requirement (+5 each) from this field, which only its main pass sets
-		if ge.support then gi.supportEffect = { grantedEffect = ge } else active = true end
+		if not ge then
+		elseif ge.support then gi.supportEffect = { grantedEffect = ge } else active = true end
 	end
 	if not active then error("no skill gem in the group") end
 	return g

@@ -330,7 +330,28 @@ mod selftest {
             ssf: false,
             gold_per_point: s.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
         };
-        let (p, cases) = match crate::brain::think_cases(s, req, a, &ctx) {
+        // an item check now and then while it thinks, as when you play: how long does it wait?
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let checks = a.you().details.items.values().next().map(|it| {
+            let (raw, asst, key, done) = (it.raw.clone(), s.assistant.clone(), a.key.clone().unwrap_or_default(), done.clone());
+            std::thread::spawn(move || {
+                let mut ms: Vec<f64> = vec![];
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let t = std::time::Instant::now();
+                    let _ = asst.compare(&key, &raw);
+                    ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                ms.sort_by(|a, b| a.total_cmp(b));
+                ms
+            })
+        });
+        let r = crate::brain::think_cases(s, req, a, &ctx);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ms) = checks.and_then(|c| c.join().ok()).filter(|m| !m.is_empty()) {
+            println!("item checks during the plan: {} done, waited {:.0} ms in the middle, {:.0} ms at worst", ms.len(), ms[ms.len() / 2], ms[ms.len() - 1]);
+        }
+        let (p, cases) = match r {
             Ok(p) => p,
             Err(e) => {
                 println!("FAIL plan: {e:#}");
@@ -374,6 +395,17 @@ mod selftest {
         let ask = |c: Vec<serde_json::Value>| s.assistant.call_on(key, "evalPlan", serde_json::json!({ "cases": c })).ok().and_then(|v| serde_json::from_value::<crate::model::EvalGroups>(v).ok()).and_then(|e| e.results.into_iter().next().flatten()).unwrap_or_default();
         check(same(&ask(vec![cases.last().cloned().unwrap_or_default()]), &p.full), "the full plan measured in one go differs");
         check(same(&ask(vec![serde_json::json!({})]), you), "the character changed");
+        // the coach's tools: the plan, and the plan's own points and an item measured through names
+        let t = crate::coach::run_tool(s, req, "current_plan", &serde_json::json!({}));
+        println!("tool current_plan: {} lines", t.lines().count());
+        check(t.lines().count() > p.steps.len() && !t.starts_with("Error"), "current_plan tool");
+        let tree = s.assistant.tree_layout().ok();
+        let notable = p.steps.iter().flat_map(|x| &x.nodes).rev().find_map(|i| tree.as_ref()?.nodes.iter().find(|n| n.id == *i && n.t == "notable").map(|n| n.name.clone())).or_else(|| a.nearby.as_ref().and_then(|n| n.notables.first().map(|n| n.name.clone())));
+        let item = a.you().details.items.iter().next().map(|x| serde_json::json!({ "slot": x.0, "item_text": x.1.raw }));
+        let t = crate::coach::run_tool(s, req, "what_if", &serde_json::json!({ "passives": notable.into_iter().collect::<Vec<_>>(), "items": item.into_iter().collect::<Vec<_>>() }));
+        println!("tool what_if: {}", t.replace('\n', "\n    "));
+        check(!t.starts_with("Error"), "what_if tool");
+        check(same(&ask(vec![serde_json::json!({})]), you), "the character changed after the tools");
         if let Ok(f) = std::env::var("POE2_PLAN_OUT") {
             let _ = std::fs::write(f, serde_json::json!({ "cases": cases, "full": p.full.0 }).to_string());
         }
