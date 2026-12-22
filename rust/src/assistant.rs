@@ -229,6 +229,18 @@ impl Request {
     pub fn is_empty(&self) -> bool {
         self.plan.trim().is_empty() && self.character.trim().is_empty() && self.character_json.is_none()
     }
+    /// Which character with which target build: a plan, a check or a price is only good for the same two. Levels, gear and
+    /// passives may differ.
+    pub fn owner(&self) -> (String, String) {
+        let who = match self.character_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
+            Some(c) => {
+                let ch = if c["character"].is_object() { &c["character"] } else { &c };
+                format!("{}|{}", ch["name"].as_str().unwrap_or(""), ch["class"].as_str().unwrap_or("").trim_end_matches(|c: char| c.is_ascii_digit()))
+            }
+            None => self.character.trim().to_string(),
+        };
+        (who, self.plan.trim().to_string())
+    }
 }
 
 /// The target build as Path of Building calculated it. It only changes with the plan, the kind of fight, PoB itself or this
@@ -261,7 +273,8 @@ pub struct Assistant {
     /// PoB holds ONE build at a time; an analysis loads the plan, then your character, then reads it. The app and the
     /// overlay can ask at once, so whole analyses / item checks run one after another.
     lock: Mutex<()>,
-    you_key: Mutex<Option<String>>,
+    /// the analysis whose character PoB holds, and the run of the engine it was loaded into (`PobEngine::run_id`)
+    you_key: Mutex<Option<(String, u64)>>,
     pub last: Mutex<Option<Arc<Analysis>>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
     misc: Mutex<Option<Arc<crate::extras::Misc>>>,
@@ -283,6 +296,17 @@ impl Assistant {
         *self.plans.lock().unwrap() = None; // entries of another PoB version no longer match their key
     }
 
+    /// Does PoB still hold the character analysed under `key`? Not after another analysis, and not after the engine stopped:
+    /// the next call starts a new one, and that one knows nobody.
+    fn holds(&self, key: &str) -> bool {
+        self.you_key.lock().unwrap().as_ref().map_or(false, |(k, run)| k == key && self.pob.run_id() == Some(*run))
+    }
+    /// Run `f` while no analysis or item check runs, and none can start (Path of Building is being replaced).
+    pub fn alone<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     /// Respec gold prices and charm / flask bases from PoB's game data (read once).
     pub fn misc(&self) -> Result<Arc<crate::extras::Misc>> {
         if let Some(m) = self.misc.lock().unwrap().clone() {
@@ -299,7 +323,7 @@ impl Assistant {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = p.key();
         if let Some(last) = self.last.lock().unwrap().clone() {
-            if self.you_key.lock().unwrap().as_deref() == Some(&key) {
+            if self.holds(&key) {
                 return Ok(last);
             }
         }
@@ -310,7 +334,7 @@ impl Assistant {
     /// Compare a dropped item against the character currently loaded by analyze(). Err "stale" if PoB holds another build.
     pub fn compare(&self, key: &str, raw: &str) -> Result<CompareResult> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.you_key.lock().unwrap().as_deref() != Some(key) {
+        if !self.holds(key) {
             bail!("stale");
         }
         // Path of Building's own pick for any flask is the life flask's slot
@@ -364,7 +388,7 @@ impl Assistant {
     /// Run a PoB bridge call on the character analysed under `key` (Err "stale" if PoB holds something else).
     pub fn call_on(&self, key: &str, f: &str, args: Value) -> Result<Value> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.you_key.lock().unwrap().as_deref() != Some(key) {
+        if !self.holds(key) {
             bail!("stale");
         }
         self.pob.call_value(f, args)
@@ -455,6 +479,10 @@ impl Assistant {
 
     fn run_analysis(&self, p: &Request) -> Result<Analysis> {
         let pob = &*self.pob;
+        // from here on PoB holds something else, also when this fails halfway
+        *self.you_key.lock().unwrap() = None;
+        pob.start()?;
+        let run = pob.run_id();
         let plan_src = detect_source(&p.plan);
         let char_src = p.character_json.clone().map(Source::Account).or_else(|| detect_source(&p.character));
         let penalty = act_penalty(&p.act);
@@ -488,7 +516,6 @@ impl Assistant {
             out.mode = "plan+gear".into();
         } else {
             out.mode = "none".into();
-            *self.you_key.lock().unwrap() = None;
             return Ok(out);
         }
 
@@ -558,8 +585,10 @@ impl Assistant {
             out.divergence = Some(self.divergence(p, pd, &you_details, &you_st, out.plan.as_ref().unwrap())?);
         }
         out.you = Some(You { state: you_st, details: you_details });
+        // (some calls above may fail without harm; one that took the engine down leaves the rest measured on nobody)
+        let run = run.filter(|r| pob.run_id() == Some(*r)).ok_or_else(|| anyhow!("Path of Building stopped while calculating. Try again."))?;
         let key = p.key();
-        *self.you_key.lock().unwrap() = Some(key.clone());
+        *self.you_key.lock().unwrap() = Some((key.clone(), run));
         out.key = Some(key);
         out.at = chrono::Utc::now().timestamp_millis();
         let out2 = out.clone();
@@ -755,5 +784,26 @@ impl Assistant {
             ascendancy_match: plan_out.state.ascendancy == you_st.ascendancy,
             class_match: plan_out.state.class_name == you_st.class_name,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_plan_belongs_to_one_character_and_build() {
+        let req = |name: &str, class: &str, level: i64, plan: &str| Request {
+            plan: plan.into(),
+            character_json: Some(json!({ "character": { "name": name, "class": class, "level": level } }).to_string()),
+            level: level as f64,
+            ..Default::default()
+        };
+        let me = req("Ann", "Mercenary", 36, "build");
+        // a level-up or an ascendancy: still the same character
+        assert_eq!(me.owner(), req("Ann", "Mercenary2", 37, "build").owner());
+        assert_ne!(me.owner().0, req("Bob", "Mercenary", 36, "build").owner().0);
+        assert_eq!(me.owner().0, req("Ann", "Mercenary", 36, "other").owner().0);
+        assert_ne!(me.owner(), req("Ann", "Mercenary", 36, "other").owner());
+        assert_ne!(me.owner(), Request { plan: "build".into(), ..Default::default() }.owner());
     }
 }

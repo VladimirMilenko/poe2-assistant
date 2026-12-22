@@ -102,7 +102,7 @@ impl Services {
             }
             let every = (p.interval_min.unwrap_or(10).max(5) as i64) * 60_000;
             if p.last_sync.map_or(true, |t| now_ms() - t >= every) {
-                let _ = me.sync_character();
+                let _ = me.sync_character(false);
             }
         });
     }
@@ -144,8 +144,14 @@ impl Services {
 
     // ───────── account sync ─────────
 
-    pub fn sync_character(&self) -> Result<(bool, Option<u32>, String)> {
-        let Ok(_g) = self.syncing.try_lock() else { bail!("Already updating.") };
+    /// Read the picked character from the account. `wait`: after an update that is already running (it may be reading the
+    /// character picked before), instead of giving up.
+    pub fn sync_character(&self, wait: bool) -> Result<(bool, Option<u32>, String)> {
+        let _g = match self.syncing.try_lock() {
+            Ok(g) => g,
+            Err(_) if wait => self.syncing.lock().unwrap_or_else(|e| e.into_inner()),
+            Err(_) => bail!("Already updating."),
+        };
         let Some(name) = self.account.poe().character else { bail!("Pick a character first.") };
         match self.account.character(&name) {
             Ok(data) => {
@@ -182,7 +188,7 @@ impl Services {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(wait.max(0) as u64));
             if me.soon_gen.load(Ordering::SeqCst) == gen {
-                let _ = me.sync_character();
+                let _ = me.sync_character(false);
             }
         });
         true
@@ -203,7 +209,7 @@ impl Services {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(wait as u64));
                     if me.level_gen.load(Ordering::SeqCst) == gen {
-                        let _ = me.sync_character();
+                        let _ = me.sync_character(false);
                     }
                 });
             }
@@ -247,10 +253,14 @@ impl Services {
 
     /// Update Path of Building to its latest version, restart it and rebuild item data.
     pub fn update_pob(&self) -> Result<String> {
-        self.pob.kill();
-        let r = crate::update::apply();
-        self.assistant.reset();
-        if let Err(e) = self.pob.start() {
+        // nothing may start the engine from a half-updated folder
+        let (r, started) = self.assistant.alone(|| {
+            self.pob.kill();
+            let r = crate::update::apply();
+            self.assistant.reset();
+            (r, self.pob.start())
+        });
+        if let Err(e) = started {
             bail!("Path of Building didn't restart after the update: {e:#}");
         }
         let v = r?;

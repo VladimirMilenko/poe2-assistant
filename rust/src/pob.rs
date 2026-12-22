@@ -237,6 +237,8 @@ pub struct PobEngine {
     call_lock: Mutex<()>,
     pending: Pending,
     seq: AtomicU64,
+    /// which start of the engine is up; it holds a character only until it dies
+    runs: AtomicU64,
     ready: Mutex<Option<mpsc::Receiver<Result<u64>>>>,
     pub boot_ms: Mutex<Option<u64>>,
     pub last_error: Arc<Mutex<Option<String>>>,
@@ -256,6 +258,7 @@ impl PobEngine {
             call_lock: Mutex::new(()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
             ready: Mutex::new(None),
             boot_ms: Mutex::new(None),
             last_error: Arc::new(Mutex::new(None)),
@@ -265,6 +268,14 @@ impl PobEngine {
 
     pub fn running(&self) -> bool {
         self.boot_ms.lock().unwrap().is_some() && self.proc_.lock().unwrap().is_some()
+    }
+
+    /// The engine that is up now: another number after a restart, None when it isn't running. What was loaded into one run
+    /// is gone in the next.
+    pub fn run_id(&self) -> Option<u64> {
+        let mut p = self.proc_.lock().unwrap();
+        let up = p.as_mut().map_or(false, |p| matches!(p.child.try_wait(), Ok(None)));
+        up.then(|| self.runs.load(Ordering::SeqCst))
     }
 
     fn spawn(&self) -> Result<()> {
@@ -356,6 +367,7 @@ impl PobEngine {
                 let _ = tx.send(Err(anyhow!(msg.clone())));
             }
         });
+        self.runs.fetch_add(1, Ordering::SeqCst);
         *self.proc_.lock().unwrap() = Some(Proc { child, stdin });
         *self.ready.lock().unwrap() = Some(ready_rx);
         *self.boot_ms.lock().unwrap() = None;

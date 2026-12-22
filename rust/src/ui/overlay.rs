@@ -292,7 +292,7 @@ impl Render for OverlayView {
 /// The HUD, most urgent first: what just killed you, the next thing to do, your numbers, what's wrong.
 fn hud_body(s: &Store) -> Div {
     let Some(a) = s.analysis.as_ref().filter(|a| a.you.is_some()) else {
-        return small(if s.busy { "Working out your numbers…" } else { "Open the assistant to load your character." });
+        return small(if s.waiting() { "Reading your character…" } else if s.busy { "Working out your numbers…" } else { "Open the assistant to load your character." });
     };
     let st = &a.you().state.stats;
     let mut out = col().gap(px(S16));

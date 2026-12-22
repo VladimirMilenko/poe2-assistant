@@ -119,9 +119,10 @@ impl MainView {
 
         // slots that matter: worn, or with a suggestion; the most to gain first
         let values = slot_values(&a);
-        // where the plan has a step for a slot, its number counts: the same as on Home
-        let steps: Vec<&Step> = s.brain.iter().flat_map(|p| p.steps.iter()).filter(|x| x.slot.is_some() && matches!(x.kind, StepKind::Wear | StepKind::Gear)).collect();
-        let step = |slot: &str| steps.iter().copied().find(|x| x.slot.as_deref() == Some(slot));
+        // what a better item adds today. The plan's gains count on top of the steps before them, so only its very first step
+        // has a number (and a reason) that holds here
+        let first = s.brain.as_ref().and_then(|p| p.steps.first()).filter(|x| x.slot.is_some() && matches!(x.kind, StepKind::Wear | StepKind::Gear));
+        let step = |slot: &str| first.filter(|x| x.slot.as_deref() == Some(slot));
         let up = |slot: &str| step(slot).map(|x| x.gain.clone()).or_else(|| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone()));
         let mut slots: Vec<(&str, Option<Delta>)> = SLOTS
             .iter()
@@ -131,17 +132,18 @@ impl MainView {
             .collect();
         slots.sort_by(|x, y| y.1.as_ref().map_or(0.0, |d| d.value).total_cmp(&x.1.as_ref().map_or(0.0, |d| d.value)));
 
-        // the plan's first step for gear comes first, in the page's sentence and in the list
-        let first = steps.first().and_then(|x| x.slot.clone());
-        if let Some(i) = first.as_ref().and_then(|f| slots.iter().position(|x| x.0 == f)) {
+        // a slot the plan starts with comes first, in the page's sentence and in the list
+        if let Some(i) = first.and_then(|f| slots.iter().position(|x| Some(x.0) == f.slot.as_deref())) {
             let x = slots.remove(i);
             slots.insert(0, x);
         }
-        let head = match (steps.first(), slots.first()) {
+        let head = match (first, slots.first()) {
             (Some(st), _) if st.kind == StepKind::Wear => step_head(&st.title, &st.gain, &sentences(&st.why)),
             (st, Some((slot, Some(d)))) if d.value > 0.03 => {
-                let why = st.map(|x| sentences(&x.why)).filter(|w| !w.is_empty()).unwrap_or_else(|| "Of everything you wear, this is where the most is to gain.".into());
-                page_head(says(&[(format!("{} would give ", better(slot)), INK), (best_gain(d), GOOD)]), why)
+                let worn = you.details.items.contains_key(*slot);
+                let most = if worn { "Of everything you wear, this is where the most is to gain." } else { "You wear nothing there yet, so this is where the most is to gain." };
+                let why = st.map(|x| sentences(&x.why)).filter(|w| !w.is_empty()).unwrap_or_else(|| most.into());
+                page_head(says(&[(format!("{} would give ", better(slot, worn)), INK), (best_gain(d), GOOD)]), why)
             }
             _ => page_head(lead("Your gear is in good shape"), "Nothing you could easily find would be much better."),
         };
@@ -193,6 +195,8 @@ impl MainView {
         };
         col()
             .gap(px(0.))
+            .relative()
+            .children(self.landing(slot))
             .child(
                 press_row(SharedString::from(format!("slot-{slot}")))
                     .py(px(10.))
@@ -214,7 +218,7 @@ impl MainView {
         let busy = s.slot_busy.as_deref() == Some(slot);
         let mut d = col().gap(px(S24));
 
-        // the plan's own words for this slot
+        // the plan's own words, when it starts with this slot
         if let Some(st) = step {
             d = d.child(
                 col()

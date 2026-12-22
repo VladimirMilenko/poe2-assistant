@@ -28,6 +28,10 @@ pub struct MainView {
     /// what the player opened, by key: a slot name, "step-…", "shop", … (survives re-renders and page changes)
     pub expanded: std::collections::HashSet<String>,
     opened_at: std::collections::HashMap<String, std::time::Instant>,
+    /// how far each page is scrolled
+    scroll: std::collections::HashMap<Tab, ScrollHandle>,
+    /// the row a click elsewhere leads to: brought to the top of its page the next time it's drawn
+    target: Option<(Tab, String)>,
     /// the check the paste field shows (`Store::check_no`)
     pasted_no: u64,
 }
@@ -58,7 +62,7 @@ impl MainView {
         let chat_input = ta("Your question", "", window, cx);
         let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("A name for it"));
         let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo, or a folder").default_value(crate::selfupdate::source().unwrap_or_default()));
-        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default(), pasted_no: 0 }
+        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default(), scroll: Default::default(), target: None, pasted_no: 0 }
     }
 
     // ───────── what's open ─────────
@@ -74,6 +78,30 @@ impl MainView {
     pub fn open(&mut self, key: &str) {
         self.expanded.insert(key.to_string());
         self.opened_at.insert(key.to_string(), std::time::Instant::now());
+    }
+    /// Go to a page: to the row `key`, opened, or to the top.
+    pub fn go_to(&mut self, tab: Tab, key: Option<&str>, cx: &mut Context<Self>) {
+        self.scroll.entry(tab).or_default().set_offset(Point::default());
+        self.target = key.map(|k| (tab, k.to_string()));
+        if let Some(k) = key {
+            self.open(k);
+        }
+        self.store.update(cx, |s, cx| s.set_tab(tab, cx));
+        cx.notify();
+    }
+    /// Put this inside the row `key` (which must be `relative`): when a click led here, it scrolls the page to the row.
+    pub fn landing(&self, key: &str) -> Option<impl IntoElement> {
+        let (tab, _) = self.target.as_ref().filter(|t| t.1 == key)?;
+        let page = self.scroll.get(tab)?.clone();
+        let to_row = move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            let (now, view) = (page.offset(), page.bounds());
+            let y = (now.y - (b.top() - view.top() - px(MARGIN))).clamp(-page.max_offset().y, px(0.));
+            if (y - now.y).abs() > px(1.) {
+                page.set_offset(point(now.x, y));
+                window.on_next_frame(|w, _| w.refresh());
+            }
+        };
+        Some(canvas(to_row, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
     }
     /// Click handler that opens / closes `key`. `me` is `cx.entity()`.
     pub fn toggler(me: &Entity<Self>, key: &str) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -107,7 +135,7 @@ impl MainView {
         self.opening(key, press_row(SharedString::from(format!("fold-{key}"))).child(body(name).w(px(160.)).flex_none()).child(div().flex_1().min_w_0().child(about)).child(chevron(open)), content, me)
     }
     fn opening(&self, key: &str, head: Stateful<Div>, content: impl FnOnce() -> AnyElement, me: &Entity<Self>) -> Div {
-        col().gap(px(0.)).child(head.on_click(Self::toggler(me, key))).when(self.is_open(key), |d| d.child(self.reveal(key, div().pt(px(S8)).pb(px(S24)).child(content()))))
+        col().gap(px(0.)).relative().children(self.landing(key)).child(head.on_click(Self::toggler(me, key))).when(self.is_open(key), |d| d.child(self.reveal(key, div().pt(px(S8)).pb(px(S24)).child(content()))))
     }
 
     /// The rail: who you are, the pages, and at the bottom the overlay and whether the numbers are current.
@@ -124,7 +152,7 @@ impl MainView {
             }
             // (while it's being read, the page says so)
             None if s.error.is_some() => ("PoE2 Assistant".to_string(), "Couldn't read your character".to_string()),
-            None => ("PoE2 Assistant".to_string(), if s.busy || s.syncing { "" } else { "No character yet" }.to_string()),
+            None => ("PoE2 Assistant".to_string(), if s.busy || s.syncing || s.waiting() { "" } else { "No character yet" }.to_string()),
         };
         let open = several && self.is_open("setups");
         let who = div()
@@ -179,8 +207,10 @@ impl MainView {
 
         let linked = s.svc.account.connected() && s.st.use_account;
         let working = s.busy || s.syncing;
-        let status = if s.syncing {
+        let status = if s.syncing || (s.waiting() && s.svc.account.poe().last_error.is_none()) {
             "Reading your character…".to_string()
+        } else if s.waiting() {
+            "Couldn't read your character".to_string()
         } else if s.busy {
             "Calculating…".to_string()
         } else if s.error.is_some() {
@@ -327,25 +357,29 @@ impl Render for MainView {
                 }))
             });
             // each page has its own scroll position
+            let scroll = self.scroll.entry(tab).or_default().clone();
             div()
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scrollbar()
-                .id(SharedString::from(format!("page-{}", tab.label())))
                 .child(
-                    div()
-                        .w_full()
-                        .max_w(px(COLUMN + 2. * MARGIN))
-                        .mx_auto()
-                        .px(px(MARGIN))
-                        .pt(px(MARGIN))
-                        .pb(px(80.))
-                        .map(shot_scroll)
-                        .child(col().gap(px(S32)).children(views).child(content)),
+                    div().id(SharedString::from(format!("page-{}", tab.label()))).size_full().overflow_y_scroll().track_scroll(&scroll).child(
+                        div()
+                            .w_full()
+                            .max_w(px(COLUMN + 2. * MARGIN))
+                            .mx_auto()
+                            .px(px(MARGIN))
+                            .pt(px(MARGIN))
+                            .pb(px(80.))
+                            .map(shot_scroll)
+                            .child(col().gap(px(S32)).children(views).child(content)),
+                    ),
                 )
+                .vertical_scrollbar(&scroll)
                 .into_any_element()
         };
+        self.target = None; // the row, if it's there, has been drawn
         let s = store.read(cx);
         let rail = self.rail(s, &cx.entity()).into_any_element();
         let toasts = self.toasts(store.read(cx)).into_any_element();

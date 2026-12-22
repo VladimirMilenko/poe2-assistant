@@ -20,10 +20,7 @@ impl MainView {
             // the questions lead to the one step that's missing, like the button
             let me = cx.entity();
             let to_key = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                me.update(cx, |this, cx| {
-                    this.open("ai-key");
-                    this.store.update(cx, |s, cx| s.set_tab(Tab::Setup, cx));
-                })
+                me.update(cx, |this, cx| this.go_to(Tab::Setup, Some("ai-key"), cx))
             };
             let ask = |i: usize, t: &'static str| press_row(("ex", i)).child(body(format!("“{t}”")).flex_1()).child(arrow()).on_click(to_key.clone());
             return page()

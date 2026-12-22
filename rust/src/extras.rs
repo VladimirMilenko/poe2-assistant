@@ -121,10 +121,19 @@ pub fn respec_plan(a: &Analysis, misc: &Misc) -> Option<RespecPlan> {
 
 // ───────── synced character (account JSON) ─────────
 
-pub fn character_json() -> Option<Value> {
-    let c = crate::config::stored_character()?;
-    let v: Value = serde_json::from_str(&c.json).ok()?;
-    Some(if v["character"].is_object() { v["character"].clone() } else { v })
+/// The synced character. Read again only when the file changes: pages ask for it in every frame.
+pub fn character_json() -> Option<std::sync::Arc<Value>> {
+    type Read = (std::time::SystemTime, u64, Option<std::sync::Arc<Value>>);
+    static LAST: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
+    let m = std::fs::metadata(crate::paths::state_dir().join("character.json")).ok()?;
+    let is = (m.modified().ok()?, m.len());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, v)) = last.as_ref().filter(|l| (l.0, l.1) == is) {
+        return v.clone();
+    }
+    let v = crate::config::stored_character().and_then(|c| serde_json::from_str::<Value>(&c.json).ok()).map(|mut v| std::sync::Arc::new(if v["character"].is_object() { v["character"].take() } else { v }));
+    *last = Some((is.0, is.1, v.clone()));
+    v
 }
 
 fn clean(s: &str) -> String {

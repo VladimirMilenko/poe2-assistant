@@ -310,8 +310,10 @@ impl MainView {
         let art = s.art_for(&[name.as_str(), it.base_name.as_str()]);
         let warn = cautions(ch, v, s, a.wear);
         let nums = numbers(ch, &v.delta);
-        // selling is the next thing to do with an item you leave
-        let sell = !a.wear && ch.price.is_none() && !ch.price_busy && can_price(ch, s);
+        let shown = nums.len();
+        // selling is the next thing to do with an item you leave (not with one somebody else sells)
+        let listed = crate::extras::asking_price(&ch.raw).is_some();
+        let sell = !listed && !a.wear && ch.price.is_none() && !ch.price_busy && can_price(ch, s);
         let first = col()
             .gap(px(S24))
             .child(
@@ -336,8 +338,9 @@ impl MainView {
         let mut more: Vec<Div> = vec![];
         let slim = |d: Div| d.text_size(px(T_SMALL)).line_height(px(19.));
         let mut rest: Vec<Div> = vec![];
+        // everything it changes, if that's more than the figures above say
         let (good, bad) = phrases(&v.delta, true);
-        if good.len() + bad.len() > 0 {
+        if good.len() + bad.len() > shown {
             rest.push(slim(gain_or(&v.delta, true, "")));
         }
         let of = |x: f64| format!("{:.0}%", (x * 100.0).clamp(0.0, 999.0));
@@ -347,9 +350,10 @@ impl MainView {
         for (slot, alt) in &v.alternatives {
             rest.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("As your {} instead:", slot_name(slot)))).child(slim(gain_or(alt, true, "no real change"))));
         }
-        if !rest.is_empty() {
-            let about = typical(v, s).unwrap_or_else(|| "Everything it changes.".into());
-            more.push(self.fold("item-more", "How good it is", Some(about.into()), None, || col().gap(px(S8)).children(rest).into_any_element(), me));
+        match (typical(v, s), rest.is_empty()) {
+            (about, false) => more.push(self.fold("item-more", "How good it is", Some(about.unwrap_or_else(|| "Everything it changes.".into()).into()), None, || col().gap(px(S8)).children(rest).into_any_element(), me)),
+            (Some(about), true) => more.push(plain_row().child(col().gap(px(0.)).flex_1().child(body("How good it is")).child(small(about)))),
+            _ => {}
         }
         if let Some(l) = s.analysis.as_ref().and_then(|x| crate::uniqueloss::for_slot(x, &v.slot)) {
             more.push(self.fold("item-loss", "What you wear now", Some(format!("What each line of {} gives you.", l.name).into()), None, || super::gear::loss_block(&l, &worn(s, &l.name)).into_any_element(), me));
@@ -396,9 +400,11 @@ impl MainView {
 
     /// Several items at once: what to wear, what to keep, and the rest.
     fn many_answer(&self, b: &Bulk, s: &Store, store: &Entity<Store>, me: &Entity<Self>) -> Div {
-        let (mut wear, mut keep, mut leave) = (vec![], vec![], vec![]);
+        // (best first: of several for one slot you wear one, so the others don't count)
+        let (mut wear, mut also, mut keep, mut leave): (Vec<(usize, &BulkRow)>, Vec<_>, Vec<_>, Vec<_>) = Default::default();
         for x in b.rows.iter().enumerate() {
             match x.1.kind {
+                Some(k) if k.is_upgrade() && wear.iter().any(|w| w.1.slot == x.1.slot) => also.push(x),
                 Some(k) if k.is_upgrade() => wear.push(x),
                 Some(VerdictKind::KeepForLater) => keep.push(x),
                 _ => leave.push(x),
@@ -409,8 +415,13 @@ impl MainView {
             "kept" => "you kept",
             _ => "you pasted",
         };
+        // mostly copied from the trade site: nothing here is yours to wear or keep
+        let price = |r: &BulkRow| crate::extras::asking_price(&r.raw);
+        let theirs = b.rows.iter().filter(|r| price(r).is_some()).count() * 2 > b.rows.len();
         let head = match (wear.len(), keep.len()) {
             (0, 0) => lead("Nothing better than what you wear"),
+            (0, n) if theirs => lead(format!("{} better, but not yet", cap(&count(n)))),
+            (n, _) if theirs => lead(format!("{} better than what you wear", cap(&count(n)))),
             (0, n) => lead(format!("{} to keep for later", cap(&count(n)))),
             (n, _) => lead(format!("{} worth {}", cap(&count(n)), if wear.iter().any(|x| x.1.slot.starts_with("Flask")) { "using" } else { "wearing" })),
         };
@@ -421,7 +432,7 @@ impl MainView {
         let listed = |v: Vec<(usize, &BulkRow)>| {
             rows(v.into_iter().map(|(i, r)| {
                 let raw = r.raw.clone();
-                let sub = format!("{}{}", if r.slot.is_empty() { "Not something you wear".into() } else { cap(&slot_of(&r.name, &r.slot)) }, if r.req_level > 0.0 { format!(", level {}", r.req_level) } else { String::new() });
+                let sub = format!("{}{}{}", if r.slot.is_empty() { "Not something you wear".into() } else { cap(&slot_of(&r.name, &r.slot)) }, if r.req_level > 0.0 { format!(", level {}", r.req_level) } else { String::new() }, price(r).map(|p| format!(", costs {p}")).unwrap_or_default());
                 item_row(s, ("bulk", i).into(), &r.name, &r.slot, sub, None, &r.impact).on_click(on(store, move |s, cx| s.check_item(raw.clone(), false, cx)))
             }))
         };
@@ -430,7 +441,8 @@ impl MainView {
             .gap(px(S32))
             .child(page_head(head, about))
             .when(n_wear > 0, |d| d.child(listed(wear)))
-            .when(!keep.is_empty(), |d| if n_wear == 0 { d.child(listed(keep)) } else { d.child(section("Keep for later", None).child(listed(keep))) })
+            .when(!also.is_empty(), |d| d.child(section("Also better", Some("For the same places. The ones above give more.".into())).child(listed(also))))
+            .when(!keep.is_empty(), |d| if n_wear == 0 { d.child(listed(keep)) } else { d.child(section(if theirs { "Better, but not yet" } else { "Keep for later" }, None).child(listed(keep))) })
             .when(n_leave > 0, |d| d.child(self.fold("bulk-rest", "Leave the rest", None, Some(small(plural(n_leave, "item"))), || listed(leave).into_any_element(), me)))
             .child(row().child(link("bulk-x", "Clear this list").on_click(on(store, |s, cx| {
                 s.bulk = None;
@@ -465,7 +477,8 @@ fn item_row(s: &Store, id: ElementId, name: &str, slot: &str, sub: String, word:
 
 /// What similar items sell for.
 fn price_row(ch: &Check, s: &Store, store: &Entity<Store>) -> Option<Div> {
-    let name = "What it sells for";
+    let listed = crate::extras::asking_price(&ch.raw).is_some();
+    let name = if listed { "Is that a fair price?" } else { "What it sells for" };
     let look = |t: &'static str| quiet("price", t).on_click(on(store, |s, cx| s.price_check(cx)));
     Some(match (&ch.price, ch.price_busy) {
         (_, true) => action_row(name, "Looking at similar items on the trade site…", quiet("price", "Look it up").busy(true)),
@@ -479,7 +492,7 @@ fn price_row(ch: &Check, s: &Store, store: &Entity<Store>) -> Option<Div> {
             action_row(name, about, quiet("trade-open", "See them").on_click(move |_, _, cx| cx.open_url(&url)))
         }
         (Some(Err(e)), _) => action_row(name, sentences(e), look("Try again")),
-        (None, _) if can_price(ch, s) || (!s.ssf_mode() && ch.compare.item.rarity == "MAGIC") => action_row(name, "Finds similar items on the trade site.", look("Look it up")),
+        (None, _) if can_price(ch, s) || (!s.ssf_mode() && ch.compare.item.rarity == "MAGIC") => action_row(name, if listed { "Finds what similar items cost on the trade site." } else { "Finds similar items on the trade site." }, look("Look it up")),
         _ => return None,
     })
 }

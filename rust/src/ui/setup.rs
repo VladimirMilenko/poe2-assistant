@@ -34,6 +34,8 @@ impl MainView {
             page_head(lead("Connect your character"), "That's all the app needs to say what helps you most.")
         } else if s.error.is_some() && s.analysis.is_none() {
             page_head(lead("Your character couldn't be read"), "Open your character below and connect it again, or paste a new code.")
+        } else if s.waiting() {
+            page_head(lead("Reading your character"), "Everything below is optional, or already done.")
         } else {
             page_head(lead("You're ready"), "Everything below is optional, or already done.")
         };
@@ -43,7 +45,7 @@ impl MainView {
         let typing = |i: &Entity<gpui_kit::component::input::TextareaState>| i.focus_handle(cx).is_focused(window);
         let (typing_build, typing_char) = (typing(&self.plan_input), typing(&self.char_input));
         if has_char {
-            let about = who.unwrap_or_else(|| if s.busy { "Reading it…".into() } else if s.error.is_some() { "Couldn't be read".into() } else { "Loaded".into() });
+            let about = who.unwrap_or_else(|| if s.busy || s.waiting() { "Reading it…".into() } else if s.error.is_some() { "Couldn't be read".into() } else { "Loaded".into() });
             let inside = || col().gap(px(S24)).child(self.account_part(s, &store, false)).child(self.paste_part(s, &store, typing_char)).into_any_element();
             done.push(self.fold("setup-char", "Your character", Some(about.into()), None, inside, &me));
         } else {

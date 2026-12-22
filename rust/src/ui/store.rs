@@ -91,10 +91,16 @@ pub struct Store {
     pub svc: Arc<Services>,
     pub st: AppState,
     pub analysis: Option<Arc<Analysis>>,
+    /// what `analysis` was asked for
+    made_from: Option<Request>,
     pub busy: bool,
     /// the ordered plan for `analysis` (computed after it, in the background)
     pub brain: Option<Arc<crate::brain::BrainPlan>>,
     pub brain_busy: bool,
+    /// counts plan runs: only the newest one may answer
+    plan_no: u64,
+    /// failed runs in a row for this analysis
+    plan_tries: u8,
     pending: bool,
     pub error: Option<String>,
     pub check: Option<Check>,
@@ -157,6 +163,7 @@ pub struct Store {
     pub game_running: bool,
 }
 
+const READING: &str = "Your character is still being read. Try again in a few seconds.";
 const UNREADABLE: &str = "Copy it again with Ctrl+C in the game, with the game in English.";
 
 /// Screenshots (`--shots`) never touch the network or keep made-up state, whatever gets clicked.
@@ -200,9 +207,12 @@ impl Store {
             svc,
             st,
             analysis: None,
+            made_from: None,
             busy: false,
             brain: None,
             brain_busy: false,
+            plan_no: 0,
+            plan_tries: 0,
             pending: false,
             error: None,
             check: None,
@@ -348,7 +358,7 @@ impl Store {
         .detach();
     }
 
-    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+    pub(super) fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
             Event::Character { changed, level, name } => {
                 self.syncing = false;
@@ -383,7 +393,7 @@ impl Store {
             Event::Level { character, level } => {
                 self.st.journal.add_level(now_ms(), level);
                 self.st.save();
-                self.recheck_kept(level as f64, cx);
+                // (kept items are looked at again when the analysis has the new level: see `adopt`)
                 if !self.st.use_account {
                     self.st.level = level as f64;
                     self.st.save();
@@ -410,41 +420,102 @@ impl Store {
         }
     }
 
+    /// The account's character as last read, if it's the one that is picked.
+    fn synced(&self) -> Option<config::StoredCharacter> {
+        let picked = self.svc.account.poe().character;
+        config::stored_character().filter(|c| picked.map_or(true, |p| p == c.name))
+    }
+    /// A character is picked, but the one on file is still another. (Reads files: not for every frame.)
+    fn unread(&self) -> bool {
+        self.st.use_account && self.svc.account.poe().character.is_some() && self.synced().is_none()
+    }
+    /// There's nothing to show because the picked character is still being read.
+    pub fn waiting(&self) -> bool {
+        self.analysis.is_none() && self.unread()
+    }
     pub fn request(&self) -> Request {
-        let cj = if self.st.use_account { config::stored_character().map(|c| c.json) } else { None };
+        let cj = if self.st.use_account { self.synced().map(|c| c.json) } else { None };
+        // the character's own level, not the one of its last analysis: the request must not change because it was answered
+        let level = cj.as_deref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()).and_then(|v| v["character"]["level"].as_f64().or(v["level"].as_f64()));
         Request {
             plan: self.st.plan_text.clone(),
             character: if self.st.use_account { String::new() } else { self.st.char_text.clone() },
             character_json: cj,
             gear: self.st.gear.clone(),
-            level: self.st.level,
+            level: level.unwrap_or(self.st.level),
             act: self.st.act.clone(),
             combat: CombatReq { mode: self.st.combat_mode.clone(), overrides: self.st.combat_overrides.clone() },
         }
     }
 
-    /// Re-run the analysis (coalesces: one at a time, the latest request wins).
-    pub fn analyze(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            self.pending = true;
+    /// `req` is what the pages are about now. What was worked out for another character or build goes away at once: it never
+    /// stands next to this one.
+    fn make_room(&mut self, req: &Request) {
+        let Some(old) = self.made_from.as_ref().map(|r| r.owner()) else { return };
+        let new = req.owner();
+        if old == new {
             return;
         }
+        self.made_from = None;
+        self.brain = None;
+        self.brain_busy = false;
+        self.plan_no += 1;
+        (self.coach, self.shop, self.uniques) = (None, None, None);
+        self.slot_finds.clear();
+        if old.0 != new.0 {
+            self.analysis = None;
+            (self.check, self.check_failed, self.way, self.bulk) = (None, None, None, None);
+            self.checking = false;
+            self.check_no += 1;
+        }
+    }
+    /// The analysis of `req` is in.
+    fn adopt(&mut self, a: Arc<Analysis>, req: Request, cx: &mut Context<Self>) {
+        self.make_room(&req);
+        let old = self.analysis.replace(a.clone()).filter(|_| self.made_from.is_some());
+        self.made_from = Some(req);
+        if old.as_ref().map_or(true, |o| o.key != a.key) {
+            self.plan_tries = 0;
+        }
+        // a new level: something kept for later may fit now
+        if old.map_or(false, |o| a.level() > o.level()) {
+            self.recheck_kept(a.level(), cx);
+        }
+    }
+
+    /// Re-run the analysis (coalesces: one at a time, the latest request wins).
+    pub fn analyze(&mut self, cx: &mut Context<Self>) {
         let req = self.request();
+        self.make_room(&req);
+        if self.unread() {
+            self.analysis = None;
+            if !self.syncing {
+                self.sync_now(cx);
+            }
+            cx.notify();
+            return;
+        }
         if req.is_empty() {
             self.analysis = None;
             cx.notify();
             return;
         }
+        if self.busy {
+            self.pending = true;
+            return;
+        }
         self.busy = true;
         self.error = None;
         cx.notify();
-        let svc = self.svc.clone();
-        let rx = bg(move || svc.assistant.analyze(&req));
+        let (svc, req2) = (self.svc.clone(), req.clone());
+        let rx = bg(move || svc.assistant.analyze(&req2));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
                 match r {
+                    // another character or build was picked meanwhile
+                    _ if s.request().owner() != req.owner() => {}
                     Ok(Ok(a)) => {
                         if let Some(you) = &a.you {
                             if you.state.level > 0.0 && s.st.use_account {
@@ -458,9 +529,8 @@ impl Store {
                             s.save(cx);
                             s.pending = true;
                         }
-                        s.analysis = Some(a);
+                        s.adopt(a, req, cx);
                         s.coach = None;
-                        s.think(cx);
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
                         s.load_misc(cx);
@@ -470,6 +540,10 @@ impl Store {
                             // the league says hardcore (or not): re-score everything with the right tankiness weight
                             crate::combat::set_hardcore(s.hc_mode());
                             s.rescore(cx);
+                        }
+                        // the plan needs the league (no "buy" steps without trading); another analysis brings its own plan
+                        if !s.busy && !s.pending {
+                            s.think(cx);
                         }
                         #[cfg(debug_assertions)]
                         if std::env::var("POE2_GAME_CHECK").is_ok() && s.check.is_none() && !s.st.candidate.is_empty() {
@@ -491,8 +565,11 @@ impl Store {
 
     /// Work out the ordered plan for the current analysis in the background. The last plan stays up until the new one is ready.
     pub fn think(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.analysis.clone().filter(|a| a.you.is_some()) else {
+        self.plan_no += 1;
+        let no = self.plan_no;
+        let (Some(a), Some(req)) = (self.analysis.clone().filter(|a| a.you.is_some()), self.made_from.clone()) else {
             self.brain = None;
+            self.brain_busy = false;
             return;
         };
         #[cfg(feature = "shots")]
@@ -500,27 +577,42 @@ impl Store {
             self.brain = Some(Arc::new(crate::brain::demo(&a)));
             return;
         }
-        let key = a.key.clone();
-        let ctx = crate::brain::Context {
-            unspent: crate::journey::points_check(&a, &self.st.act, &self.rewards_done()).map_or(0, |p| p.unspent),
+        let mut ctx = crate::brain::Context {
+            unspent: self.unspent(),
             owned: crate::extras::backpack_items().into_iter().chain(self.kept()).collect(),
             ssf: self.ssf_mode(),
-            gold_per_point: self.misc.as_ref().map_or(0.0, |m| m.gold_per_point(a.level())),
+            gold_per_point: 0.0,
         };
         self.brain_busy = true;
-        let (svc, req) = (self.svc.clone(), self.request());
-        let rx = bg(move || crate::brain::think(&svc, &req, &a, &ctx).map_err(|e| format!("{e:#}")));
+        let svc = self.svc.clone();
+        let rx = bg(move || {
+            ctx.gold_per_point = svc.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level()));
+            crate::brain::think(&svc, &req, &a, &ctx).map_err(|e| format!("{e:#}"))
+        });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
             let _ = this.update(cx, |s, cx| {
-                // the character changed meanwhile: a newer run is on its way
-                if s.analysis.as_ref().and_then(|a| a.key.clone()) != key {
+                // a newer run is on its way
+                if s.plan_no != no {
                     return;
                 }
                 s.brain_busy = false;
                 match r {
-                    Ok(p) => s.brain = Some(Arc::new(p)),
-                    Err(e) => crate::logfile::log(format!("plan: {e}")),
+                    Ok(p) => {
+                        s.plan_tries = 0;
+                        s.brain = Some(Arc::new(p));
+                    }
+                    Err(e) => {
+                        crate::logfile::log(format!("plan: {e}"));
+                        // an analysis that is running brings its own plan. Otherwise the engine stopped, or something else was
+                        // calculated in between: load the character again
+                        if !s.busy && s.plan_tries < 2 {
+                            s.plan_tries += 1;
+                            s.analyze(cx);
+                        } else if !s.busy {
+                            s.brain = None; // of an earlier state of the character
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -544,6 +636,10 @@ impl Store {
             self.fail_check(&raw, "No character yet", "Open the assistant and connect your character first.", from_game, cx);
             return;
         }
+        if self.waiting() {
+            self.fail_check(&raw, "Not ready yet", READING, from_game, cx);
+            return;
+        }
         if crate::waystone::is_waystone(&raw) {
             let Some(a) = self.analysis.clone().filter(|a| a.you.is_some()) else {
                 self.fail_check(&raw, "Not ready yet", "Your character is still being worked out. Try again in a few seconds.", from_game, cx);
@@ -565,10 +661,10 @@ impl Store {
         cx.notify();
         let svc = self.svc.clone();
         let req = self.request();
-        let raw2 = raw.clone();
+        let (raw2, req2) = (raw.clone(), req.clone());
         let rx = bg(move || -> anyhow::Result<(Arc<Analysis>, CompareResult)> {
             for _ in 0..2 {
-                let a = svc.assistant.analyze(&req)?;
+                let a = svc.assistant.analyze(&req2)?;
                 match svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw2) {
                     Ok(c) => return Ok((a, c)),
                     Err(e) if e.to_string() == "stale" => {
@@ -589,6 +685,10 @@ impl Store {
                     return;
                 }
                 s.checking = false;
+                if s.request().owner() != req.owner() {
+                    s.fail_check(&raw, "Check it again", "Your character or your build changed in the meantime.", from_game, cx);
+                    return;
+                }
                 match r {
                     Ok(Ok((a, c))) => {
                         if let Some(e) = &c.error {
@@ -618,7 +718,11 @@ impl Store {
                             }
                         }
                         let craft = v.as_ref().map(|v| s.svc.assistant.drop_craft(&raw, a.level(), &v.slot, v.kind.is_upgrade() || v.kind == crate::assess::VerdictKind::KeepForLater)).unwrap_or_default();
-                        s.analysis = Some(a);
+                        let new = s.analysis.as_ref().map_or(true, |x| x.key != a.key);
+                        s.adopt(a, req, cx);
+                        if new && !s.busy {
+                            s.think(cx); // the running plan, if any, was for the analysis before
+                        }
                         let upgrade = v.as_ref().map_or(false, |v| v.kind.is_upgrade());
                         if from_game && upgrade && s.st.upgrade_alert {
                             crate::winsys::chime();
@@ -864,6 +968,7 @@ impl Store {
         self.st.use_account = true;
         self.st.save();
         self.sync_now(cx);
+        self.analyze(cx);
     }
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
         if offline() {
@@ -875,14 +980,17 @@ impl Store {
         self.syncing = true;
         cx.notify();
         let svc = self.svc.clone();
-        let rx = bg(move || svc.sync_character());
+        let rx = bg(move || svc.sync_character(true));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await;
             let _ = this.update(cx, |s, cx| {
                 s.syncing = false;
                 if let Ok(Ok((changed, _, _))) = r {
                     if !changed {
-                        s.toast("Nothing changed since the last update.", Tone::Gray, cx);
+                        // (another character may have been picked while this one was read)
+                        if !s.unread() {
+                            s.toast("Nothing changed since the last update.", Tone::Gray, cx);
+                        }
                         if s.analysis.is_none() {
                             s.analyze(cx);
                         }
@@ -1149,7 +1257,15 @@ impl Store {
             self.toast(if source == "backpack" { "The app sees nothing in your backpack. The game's website doesn't always share it." } else { "There's no item in that text. Copy one in the game with Ctrl+C and paste it." }, Tone::Gray, cx);
             return;
         }
-        if self.bulk_busy || !self.st.configured() {
+        if self.bulk_busy {
+            return;
+        }
+        if !self.st.configured() {
+            self.fail_check(&raws[0], "No character yet", "Open Setup and connect your character first.", false, cx);
+            return;
+        }
+        if self.waiting() {
+            self.fail_check(&raws[0], "Not ready yet", READING, false, cx);
             return;
         }
         self.bulk_busy = true;
@@ -1158,6 +1274,7 @@ impl Store {
         let svc = self.svc.clone();
         let req = self.request();
         let misc = self.misc.clone();
+        let owner = req.owner();
         let rx = bg(move || -> anyhow::Result<(Vec<BulkRow>, usize)> {
             let mut rows = vec![];
             let mut failed = 0;
@@ -1209,6 +1326,8 @@ impl Store {
             let _ = this.update(cx, |s, cx| {
                 s.bulk_busy = false;
                 match r {
+                    // tried on a character or build that isn't the current one any more
+                    _ if s.request().owner() != owner => {}
                     Ok(Ok((rows, failed))) => {
                         if source == "kept" {
                             let ups: Vec<&BulkRow> = rows.iter().filter(|r| r.kind.map_or(false, |k| k.is_upgrade())).collect();
@@ -1427,12 +1546,14 @@ impl Store {
         self.analyze(cx);
     }
     pub fn set_play_mode(&mut self, ssf: Option<bool>, hardcore: Option<bool>, cx: &mut Context<Self>) {
-        let hc_before = self.hc_mode();
+        let (hc_before, ssf_before) = (self.hc_mode(), self.ssf_mode());
         self.st.ssf = ssf;
         self.st.hardcore = hardcore;
         self.save(cx);
         if self.hc_mode() != hc_before {
             self.rescore(cx);
+        } else if self.ssf_mode() != ssf_before {
+            self.think(cx); // with or without "buy" steps
         }
         cx.notify();
     }
@@ -1473,7 +1594,7 @@ impl Store {
         self.st.hardcore.unwrap_or_else(|| self.league_name.as_deref().map_or(false, |l| l.contains("Hardcore") || l.starts_with("HC")))
     }
     pub fn league(&self) -> Option<String> {
-        config::stored_character()
+        if self.st.use_account { self.synced() } else { config::stored_character() }
             .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.json).ok())
             .and_then(|v| v["character"]["league"].as_str().or(v["league"].as_str()).map(String::from))
     }
@@ -1621,11 +1742,19 @@ impl Store {
         d
     }
 
+    /// Passive points that should still be there to spend.
+    fn unspent(&self) -> i64 {
+        self.analysis.as_ref().filter(|a| a.you.is_some()).and_then(|a| crate::journey::points_check(a, &self.st.act, &self.rewards_done())).map_or(0, |p| p.unspent)
+    }
     pub fn toggle_reward(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.unspent();
         if !self.st.campaign_done.remove(id) {
             self.st.campaign_done.insert(id.to_string());
         }
         self.save(cx);
+        if self.unspent() != before {
+            self.think(cx); // more or fewer points to plan with
+        }
     }
 
     // ───────── profiles ─────────
