@@ -85,8 +85,9 @@ fn num(re: &Regex, t: &str) -> Option<(f64, String)> {
     Some((c.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0.0), c.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default()))
 }
 
-/// Rate a waystone for this character. `charms`: equipped charm base names.
-pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String]) -> WayReport {
+/// Rate a waystone for this character. `charms`: equipped charm base names. `through`: the highest area level of a map you came
+/// through alive (0 = none seen). `home_fixes`: the plan on Home closes the resistances that are short (`maps::closes`).
+pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], _through: u32, _home_fixes: bool) -> WayReport {
     static EXTRA: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\d+)% of damage as extra (fire|cold|lightning|chaos)").unwrap());
     static PEN: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)penetrates? (\d+)% (elemental )?resistances?").unwrap());
     static MAXRES: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)-?(\d+)% (?:to )?(?:all )?maximum (?:player )?(?:elemental )?resistances|maximum (?:player )?resistances?.*?(\d+)%").unwrap());
@@ -212,7 +213,7 @@ mod tests {
         s.0.insert("ColdResist".into(), 75.0);
         s.0.insert("LightningResist".into(), 75.0);
         s.0.insert("Life".into(), 900.0);
-        let r = assess(w, &s, 66.0, &[]);
+        let r = assess(w, &s, 66.0, &[], 0, false);
         assert_eq!(r.area_level, Some(69));
         assert_eq!(r.risks[0].tone, Tone::Red);
         assert!(r.risks[0].text.contains("Extra Fire"));

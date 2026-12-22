@@ -135,6 +135,8 @@ pub struct Store {
     pub plan_busy: bool,
     pub overlay_visible: bool,
     pub area_level: Option<u32>,
+    /// the same area as the log calls it: "G1_4", "MapUberBoss_Monolith"
+    pub area_code: Option<String>,
     /// latest death (for the overlay card)
     pub death: Option<(crate::journey::DeathEntry, Instant)>,
     filter_sig: Option<String>,
@@ -269,6 +271,7 @@ impl Store {
             plan_busy: false,
             overlay_visible,
             area_level: None,
+            area_code: None,
             death: None,
             filter_sig: None,
             filter_error: None,
@@ -439,6 +442,7 @@ impl Store {
             Event::Death(name) => self.on_death(name, cx),
             Event::AreaLevel(l, code) => {
                 self.area_level = Some(l);
+                self.area_code = Some(code.clone());
                 self.on_area_code(&code, l, cx);
                 cx.notify();
             }
@@ -511,6 +515,7 @@ impl Store {
             act: self.st.act.clone(),
             combat: CombatReq { mode: self.st.combat_mode.clone(), overrides: self.st.combat_overrides.clone() },
             boss: self.boss_aim().map(|b| b.fight()),
+            maps: None,
         }
     }
 
@@ -771,7 +776,7 @@ impl Store {
                 return;
             };
             let charms: Vec<String> = self.misc.as_ref().and_then(|m| crate::extras::utility_advice(&a, m, (self.st.campaign_done.contains("a2-relics") || crate::journey::inferred(&a).iter().any(|r| r.0 == "a2-relics")) as usize)).map(|u| u.charms.iter().map(|c| c.base.clone()).collect()).unwrap_or_default();
-            let r = crate::waystone::assess(crate::waystone::parse(&raw), &a.you().state.stats, a.level(), &charms);
+            let r = crate::waystone::assess(crate::waystone::parse(&raw), &a.you().state.stats, a.level(), &charms, self.trail().through, self.brain.as_ref().map_or(false, |p| crate::maps::closes(p)));
             self.way = Some((r, Instant::now(), from_game));
             self.check = None;
             self.check_failed = None;

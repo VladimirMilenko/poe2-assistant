@@ -10,17 +10,10 @@ use super::view::{ago_words, MainView};
 use super::*;
 use crate::assess::{list, Delta, Tone};
 use crate::brain::{Step, StepKind, Way, WayKind};
-use crate::craftplan::{chance_words, odds_and_price, on_worn};
+pub use crate::craftplan::looks_for_rare;
+use crate::craftplan::{chance_words, odds_and_price, only_craft};
 use crate::shop::SlotFind;
 
-/// A step that asks for a rare which isn't there yet: its own gain is that of an ideal one.
-pub fn looks_for_rare(s: &Step) -> bool {
-    s.kind == StepKind::Gear && !on_worn(s) && (s.title.starts_with("Find") || only_craft(s))
-}
-/// One you said you can't get: what's left is to make it.
-fn only_craft(s: &Step) -> bool {
-    s.id.starts_with("make-")
-}
 /// There's a way to get the item that you can start on: making one, or buying (unless nothing was for sale).
 pub fn can_start(ways: &[Way]) -> bool {
     ways.iter().any(|w| w.kind != WayKind::CraftWorn && w.gain.is_some())

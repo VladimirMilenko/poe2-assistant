@@ -7,7 +7,54 @@ use super::view::MainView;
 use super::*;
 use crate::boss::{Boss, Progress};
 use crate::brain::{BossFight, BrainPlan, Cost};
+use crate::maps::{Choice, Outcomes};
 use crate::model::Analysis;
+use crate::road::{Goal, Trail};
+
+/// Resistances first or more damage, as Home shows it.
+pub struct MapChoice {
+    /// none = not chosen yet: the rows are open, and the plan on screen is resistances first
+    pub chosen: Option<Choice>,
+    /// the two rows; false = one quiet line with "Change"
+    pub open: bool,
+    /// where each way leads. None = the other one isn't worked out (yet): the rows go without their lines. Never None before the
+    /// first choice
+    pub both: Option<Outcomes>,
+}
+impl MapChoice {
+    /// The one the plan on screen follows.
+    pub fn used(&self) -> Choice {
+        self.chosen.unwrap_or(Choice::Resistances)
+    }
+}
+
+/// Maps (road.rs has the rules).
+impl Store {
+    /// What's next; None outside maps.
+    pub fn goal(&self) -> Option<Goal> {
+        None
+    }
+    /// What is known about maps for the character shown.
+    pub fn trail(&self) -> Trail {
+        self.st.bosses.get(&self.boss_who).map(|p| p.trail.clone()).unwrap_or_default()
+    }
+    pub fn is_beaten(&self, b: &Boss) -> bool {
+        self.st.bosses.get(&self.boss_who).map_or(false, |p| crate::road::is_beaten(p, b))
+    }
+    /// Ticked or unticked on the path, with what follows from it.
+    pub fn set_beaten(&mut self, _b: &'static Boss, _on: bool, _cx: &mut Context<Self>) {}
+    /// "Not yet", when Home asks whether a boss is beaten.
+    pub fn not_beaten_yet(&mut self, _b: &'static Boss, _cx: &mut Context<Self>) {}
+
+    /// None = nothing to decide, or not known yet: show nothing.
+    pub fn map_choice(&self) -> Option<MapChoice> {
+        None
+    }
+    /// Take a way. Also folds the rows, when it's the one in use.
+    pub fn choose_way(&mut self, _c: Choice, _cx: &mut Context<Self>) {}
+    /// "Change": the two rows again, until one is taken.
+    pub fn reopen_choice(&mut self, _cx: &mut Context<Self>) {}
+}
 
 impl Store {
     /// The character the app shows. (Reads a file: kept in `boss_who`.)

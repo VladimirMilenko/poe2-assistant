@@ -221,6 +221,9 @@ pub struct Request {
     /// get ready for this fight: everything is measured against a boss, and the rares to look for are the ones for it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boss: Option<crate::brain::BossFight>,
+    /// in maps: what to be ready for, and whether resistances come first
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "crate::maps::in_request")]
+    pub maps: Option<crate::maps::Maps>,
 }
 impl Request {
     pub fn key(&self) -> String {
@@ -493,7 +496,7 @@ impl Assistant {
         let _aim = crate::boss::aim(p.boss.as_ref());
         let mode = if p.boss.is_some() { "boss".to_string() } else if p.combat.mode.is_empty() { "clear".to_string() } else { p.combat.mode.clone() };
         let overrides = &p.combat.overrides;
-        let mut out = Analysis::default();
+        let mut out = Analysis { maps: p.maps, ..Default::default() };
 
         // ── plan (target build) ──
         let mut plan_details: Option<Details> = None;

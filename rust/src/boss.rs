@@ -33,6 +33,18 @@ pub struct Boss {
     /// ends its act
     #[serde(default)]
     pub last: bool,
+    /// lowest waystone tier that opens its area; 0 = none needed
+    #[serde(default)]
+    pub tier: u32,
+    /// maps: how you get to it. "Takes a tier 10 waystone or higher."
+    #[serde(default)]
+    pub needs: String,
+    /// dying there costs nothing and you can try again
+    #[serde(default)]
+    pub free_tries: bool,
+    /// the hit nobody should try to survive, for Home: "Her gravity slam hits far harder than the rest: get out of it, …"
+    #[serde(default)]
+    pub beware: String,
 }
 impl Boss {
     /// Some bosses are met twice, in different areas.
@@ -96,6 +108,8 @@ pub struct Progress {
     pub past: BTreeSet<String>,
     /// the boss the plan gets you ready for
     pub aim: Option<String>,
+    /// maps: how far you've come, and what matters more to you there (road.rs)
+    pub trail: crate::road::Trail,
 }
 impl Progress {
     /// You entered an area. The log doesn't say when a boss dies, so a boss counts as passed once you've been in its area and

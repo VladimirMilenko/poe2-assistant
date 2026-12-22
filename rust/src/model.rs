@@ -828,6 +828,9 @@ pub struct Analysis {
     pub stat_values: Vec<StatValue>,
     #[serde(default)]
     pub unique_mods: Option<UniqueMods>,
+    /// what it was asked for (`Request::maps`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maps: Option<crate::maps::Maps>,
 }
 impl Analysis {
     pub fn you(&self) -> &You {

@@ -174,6 +174,8 @@ pub struct BrainPlan {
     pub asks: Vec<crate::learn::Ask>,
     /// the fight it gets you ready for
     pub boss: Option<BossFight>,
+    /// it's a plan for maps (`Request::maps`)
+    pub maps: Option<crate::maps::Maps>,
     /// Path of Building calculations run for this plan, and how long it took
     pub evals: usize,
     pub ms: u64,
@@ -1443,6 +1445,7 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     mark(lab, "gear");
 
     let (mut plan, cases) = assemble(lab, a, &base, out, ctx)?;
+    plan.maps = req.maps;
     luck_note(&mut plan, ctx.luck);
     if let Some(f) = &ctx.boss {
         crate::boss::explain(&mut plan, a, f);
@@ -1461,6 +1464,27 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     }
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), Arc::new(plan.clone())));
     Ok((plan, cases))
+}
+
+/// The other way to plan in maps, worked out in full: enough to switch to it without calculating.
+#[derive(Clone)]
+pub struct Worked {
+    pub req: crate::assistant::Request,
+    pub analysis: Arc<Analysis>,
+    pub plan: Arc<BrainPlan>,
+    /// what the plan was asked for
+    pub ctx: Context,
+}
+/// Analysis and plan of `req` while the pages go on showing the ones of `shown`. The latest plan stays the shown one for everybody
+/// else (`latest`, `asked`), an item check in between goes first, and afterwards the engine holds `shown` again.
+/// `stop` is asked again and again: true = nobody wants it any more. None = stopped, or something else was calculated in between.
+pub fn think_aside(_svc: &crate::service::Services, _shown: &crate::assistant::Request, _req: &crate::assistant::Request, _ctx: &Context, _stop: &dyn Fn() -> bool) -> anyhow::Result<Option<Worked>> {
+    Ok(None)
+}
+/// The pages switched to `w`: from now on it's the latest plan, at once, and then the engine loads its character (takes as long as an
+/// analysis: not for the UI thread).
+pub fn take_over(_svc: &crate::service::Services, _w: &Worked) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Gem levels: each takes an uncut gem of the new level (they drop all the time, and the gem vendor has them), so not free.

@@ -666,6 +666,14 @@ pub fn ways_text(s: &Step) -> Vec<String> {
 pub fn on_worn(s: &Step) -> bool {
     s.id.starts_with("craft-")
 }
+/// A step that asks for a rare which isn't there yet: its own gain is that of an ideal one.
+pub fn looks_for_rare(s: &Step) -> bool {
+    s.kind == StepKind::Gear && !on_worn(s) && (s.title.starts_with("Find") || only_craft(s))
+}
+/// One you said you can't get: what's left is to make it.
+pub fn only_craft(s: &Step) -> bool {
+    s.id.starts_with("make-")
+}
 /// The slot of a gear step isn't empty.
 pub fn has_item(s: &Step) -> bool {
     !(s.title.starts_with("Find") || s.title.starts_with("Craft")) || s.title.contains("better")
