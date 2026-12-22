@@ -311,7 +311,10 @@ pub fn shot_scroll(d: Div) -> Div {
 }
 
 pub fn ago(ms: i64) -> String {
-    let s = (crate::account::now_ms() - ms) / 1000;
+    ago_words(((crate::account::now_ms() - ms) / 1000).max(0) as u64)
+}
+/// The same for seconds.
+pub fn ago_words(s: u64) -> String {
     match s {
         s if s < 60 => "just now".into(),
         s if s < 3600 => format!("{} min ago", s / 60),

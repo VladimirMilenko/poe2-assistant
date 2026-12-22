@@ -107,6 +107,17 @@ pub struct AppState {
     /// how far each character is among the bosses, and which one the plan aims at, by character name ("" = pasted)
     #[serde(deserialize_with = "crate::learn::lenient")]
     pub bosses: BTreeMap<String, crate::boss::Progress>,
+    /// whose `act` and `campaign_done` these are, by character name ("" = pasted). None = from before this was kept
+    pub act_of: Option<String>,
+    /// the same for the other characters
+    pub acts: BTreeMap<String, Reached>,
+}
+/// How far a character is in the campaign.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Reached {
+    pub act: String,
+    pub campaign_done: std::collections::BTreeSet<String>,
 }
 /// A saved setup: which build you follow with which character.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -176,6 +187,8 @@ impl Default for AppState {
             upgrade_alert: true,
             learn: Default::default(),
             bosses: BTreeMap::new(),
+            act_of: None,
+            acts: BTreeMap::new(),
         }
     }
 }

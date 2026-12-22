@@ -246,15 +246,19 @@ pub fn figures(items: impl IntoIterator<Item = Div>) -> Div {
 /// What the page's main thing is worth: gains in green, what it costs after them. Short form: damage, tankiness and
 /// speed, without the crumbs. `all`: resistances and requirements too.
 pub fn gain(d: &Delta, all: bool) -> Div {
-    changes(d, all, "", GOOD)
+    changes(d, all, "", GOOD, "")
+}
+/// `gain` (`main`) or `gain_end`, with quiet words before the first part: "up to +96% damage".
+pub fn gain_led(d: &Delta, lead: &'static str, main: bool) -> Div {
+    if main { changes(d, false, "", GOOD, lead) } else { changes(d, false, "", INK, lead).flex_none().max_w(px(290.)).justify_end().text_right() }
 }
 /// The same inside a list, in ink; or a few quiet words when nothing measurable changes.
 pub fn gain_or(d: &Delta, all: bool, none: &'static str) -> Div {
-    changes(d, all, none, INK)
+    changes(d, all, none, INK, "")
 }
 /// Next to a big change, a percent or two is noise.
 pub const CRUMB: f64 = 2.5;
-fn changes(d: &Delta, all: bool, none: &'static str, good_ink: u32) -> Div {
+fn changes(d: &Delta, all: bool, none: &'static str, good_ink: u32, lead: &'static str) -> Div {
     let (good, bad) = if all {
         phrases(d, true)
     } else {
@@ -277,7 +281,7 @@ fn changes(d: &Delta, all: bool, none: &'static str, good_ink: u32) -> Div {
     let (mut parts, bad): (Vec<_>, Vec<_>) = (good.into_iter().map(|t| (t, good_ink)).collect(), bad.into_iter().map(|t| (t, SOFT)).collect());
     // a change for the worse says so first
     parts.splice(if d.value < 0.0 { 0..0 } else { parts.len()..parts.len() }, bad);
-    base.children(parts.into_iter().map(|(t, h)| div().min_w_0().text_color(c(h)).child(minus_sign(&t))))
+    base.children(parts.into_iter().enumerate().map(|(i, (t, h))| div().min_w_0().child(inks(&[(if i == 0 { lead } else { "" }, SOFT), (minus_sign(&t).as_str(), h)]))))
 }
 /// "-2% damage" → "−2% damage"
 pub fn minus_sign(t: &str) -> String {

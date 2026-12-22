@@ -87,7 +87,7 @@ pub(super) fn headline(p: &BrainPlan, f: &BossFight, says: Vec<(String, u32)>, n
     match crate::boss::headline(to, &p.now, f) {
         Some((a, b, what, by)) if by > most => {
             // the line under it goes on about the same number
-            let then = crate::boss::headline(&p.full, to, f).map(|x| format!(" After that, the steps below take you to {}.", x.1)).unwrap_or_default();
+            let then = crate::boss::headline(&p.full, to, f).map(|x| format!(" After that, the steps below can take you to {}.", x.1)).unwrap_or_default();
             let note = match n {
                 0 => note,
                 1 => format!("For {}. One change you can make right now.{then}", f.name),

@@ -171,6 +171,11 @@ pub struct Store {
     pub game_running: bool,
     /// whose bosses these are (see ui/boss.rs)
     pub(super) boss_who: String,
+    /// a character the app hasn't seen before: its act is still a guess
+    act_unknown: bool,
+    /// what the shopping list and the uniques were tried on (`Analysis::key`)
+    shop_key: String,
+    uniques_key: String,
 }
 
 const READING: &str = "Your character is still being read. Try again in a few seconds.";
@@ -290,6 +295,9 @@ impl Store {
             app_update_busy: false,
             game_running: false,
             boss_who: String::new(),
+            act_unknown: false,
+            shop_key: String::new(),
+            uniques_key: String::new(),
         };
         // Path of Building and app updates: at start, then every 6 hours
         cx.spawn(async move |this, cx| loop {
@@ -357,20 +365,38 @@ impl Store {
         let budget = self.st.shop_budget.max(1.0);
         let league = self.league();
         let sl = slot.clone();
+        let owner = req.owner();
         let rx = bg(move || {
             let league = league.unwrap_or_else(crate::trade::current_league);
             crate::shop::slot_upgrades(&svc.assistant, &req, &sl, budget, &league).map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
-            let _ = this.update(cx, |s, cx| {
-                s.slot_busy = None;
-                s.slot_finds.insert(slot, r);
-                s.offers_into_plan();
-                cx.notify();
-            });
+            let _ = this.update(cx, |s, cx| s.got_offers(&owner, slot, r, cx));
         })
         .detach();
+    }
+    /// The answer to `find_slot_upgrades` is in. Someone else's is of no use: another character or build was picked meanwhile.
+    pub(super) fn got_offers(&mut self, owner: &(String, String), slot: String, r: Result<crate::shop::SlotFind, String>, cx: &mut Context<Self>) {
+        self.slot_busy = None;
+        if self.request().owner() == *owner {
+            self.slot_finds.insert(slot, r);
+            self.offers_into_plan();
+        }
+        cx.notify();
+    }
+    /// What the trade site had for a slot, tried on the character as it is. (What was found before a change of gear or level
+    /// doesn't count any more.)
+    pub fn found(&self, slot: &str) -> Option<&Result<crate::shop::SlotFind, String>> {
+        let key = self.analysis.as_ref().and_then(|a| a.key.as_deref()).unwrap_or_default();
+        self.slot_finds.get(slot).filter(|f| f.as_ref().map_or(true, |f| f.key == key))
+    }
+    /// The shopping list and the uniques were tried on the character as it is.
+    pub fn shop_is_current(&self) -> bool {
+        self.analysis.as_ref().and_then(|a| a.key.as_deref()) == Some(self.shop_key.as_str())
+    }
+    pub fn uniques_are_current(&self) -> bool {
+        self.analysis.as_ref().and_then(|a| a.key.as_deref()) == Some(self.uniques_key.as_str())
     }
 
     /// What was found for sale, for the character as it is, into the plan's ways to buy.
@@ -492,6 +518,7 @@ impl Store {
         self.plan_no += 1;
         (self.coach, self.shop, self.uniques) = (None, None, None);
         self.slot_finds.clear();
+        self.shop_auto_at = None; // the list for this one hasn't run yet
         if old.0 != new.0 {
             self.analysis = None;
             (self.check, self.check_failed, self.way, self.bulk) = (None, None, None, None);
@@ -513,9 +540,28 @@ impl Store {
         }
     }
 
+    /// The act and the campaign rewards belong to one character: when another one is picked, its own come back.
+    pub(super) fn follow_act(&mut self) {
+        let who = self.playing();
+        self.boss_who = who.clone();
+        if self.st.act_of.as_ref() == Some(&who) {
+            return;
+        }
+        if let Some(was) = self.st.act_of.replace(who.clone()) {
+            self.st.acts.insert(was, config::Reached { act: self.st.act.clone(), campaign_done: self.st.campaign_done.clone() });
+            let known = self.st.acts.remove(&who);
+            self.act_unknown = known.is_none();
+            // (the game's log named the acts it saw this character enter)
+            let logged = self.st.journal.acts.iter().filter(|m| m.character == who && !who.is_empty()).map(|m| m.act).max().unwrap_or(1);
+            let new = known.unwrap_or_else(|| config::Reached { act: act_word(logged), ..Default::default() });
+            (self.st.act, self.st.campaign_done) = (new.act, new.campaign_done);
+        }
+        self.st.save();
+    }
+
     /// Re-run the analysis (coalesces: one at a time, the latest request wins).
     pub fn analyze(&mut self, cx: &mut Context<Self>) {
-        self.boss_who = self.playing();
+        self.follow_act();
         let req = self.request();
         self.make_room(&req);
         if self.unread() {
@@ -558,9 +604,12 @@ impl Store {
                             }
                         }
                         // the game log may have missed an act the character has clearly been in: the lower resistances count from there
-                        let proven = crate::journey::proven_act(&a);
+                        let mut proven = crate::journey::proven_act(&a);
+                        if std::mem::take(&mut s.act_unknown) {
+                            proven = proven.max(act_at_level(a.level()));
+                        }
                         if proven > crate::journey::act_num(&s.st.act) {
-                            s.st.act = proven.to_string();
+                            s.st.act = act_word(proven);
                             s.save(cx);
                             s.pending = true;
                         }
@@ -830,12 +879,14 @@ impl Store {
         let slot = c.verdict.as_ref().map(|v| v.slot.clone()).unwrap_or_default();
         let ctx = ai::drop_context(&a, &c.compare, &slot);
         c.ai_busy = true;
+        let no = self.check_no;
         cx.notify();
         let rx = bg(move || ai::item(&key, &ctx).map_err(|e| e.to_string()));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
             let _ = this.update(cx, |s, cx| {
-                if let Some(c) = s.check.as_mut() {
+                // (about the item it was asked for, not the one copied since)
+                if let Some(c) = s.check.as_mut().filter(|_| s.check_no == no) {
                     c.ai_busy = false;
                     c.ai = Some(r);
                 }
@@ -859,12 +910,15 @@ impl Store {
         self.coach_busy = true;
         cx.notify();
         let known = self.known_advice();
+        let owner = self.request().owner();
         let rx = bg(move || ai::coach(&key, &(ai::analysis_context(&a) + &known)).map_err(|e| e.to_string()));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
             let _ = this.update(cx, |s, cx| {
                 s.coach_busy = false;
-                s.coach = Some(r);
+                if s.request().owner() == owner {
+                    s.coach = Some(r);
+                }
                 cx.notify();
             });
         })
@@ -1318,7 +1372,7 @@ impl Store {
         // resistance penalties come with act progress: follow it forward (never back when you revisit a town)
         let cur = crate::journey::act_num(&self.st.act);
         if act > cur {
-            self.st.act = if act >= 7 { "endgame".into() } else { act.to_string() };
+            self.st.act = act_word(act);
             self.save(cx);
             self.toast(act_note(act), Tone::Blue, cx);
             self.analyze(cx);
@@ -1475,6 +1529,7 @@ impl Store {
         c.price_busy = true;
         let raw = c.raw.clone();
         let league = self.league();
+        let no = self.check_no;
         cx.notify();
         let rx = bg(move || {
             let league = league.unwrap_or_else(crate::trade::current_league);
@@ -1483,7 +1538,7 @@ impl Store {
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
             let _ = this.update(cx, |s, cx| {
-                if let Some(c) = s.check.as_mut() {
+                if let Some(c) = s.check.as_mut().filter(|_| s.check_no == no) {
                     c.price_busy = false;
                     c.price = Some(r);
                 }
@@ -1593,24 +1648,27 @@ impl Store {
         let req = self.request();
         let budget = self.st.shop_budget.max(1.0);
         let league = self.league();
+        let (owner, on_key) = (req.owner(), self.analysis.as_ref().and_then(|a| a.key.clone()).unwrap_or_default());
         let rx = bg(move || {
             let league = league.unwrap_or_else(crate::trade::current_league);
             crate::shop::build(&svc.assistant, &req, budget, &league).map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
-            let _ = this.update(cx, |s, cx| {
-                s.shop_busy = false;
-                if let Ok(p) = &r {
-                    if let Some(e) = &p.stopped {
-                        s.toast(format!("The search stopped early. {e}"), Tone::Orange, cx);
-                    }
-                }
-                s.shop = Some(r);
-                cx.notify();
-            });
+            let _ = this.update(cx, |s, cx| s.got_shop(&owner, on_key, r, cx));
         })
         .detach();
+    }
+    /// The answer to `find_buys` is in (see `got_offers`).
+    pub(super) fn got_shop(&mut self, owner: &(String, String), key: String, r: Result<crate::shop::ShopPlan, String>, cx: &mut Context<Self>) {
+        self.shop_busy = false;
+        if self.request().owner() == *owner {
+            if let Some(e) = r.as_ref().ok().and_then(|p| p.stopped.as_ref()) {
+                self.toast(format!("The search stopped early. {e}"), Tone::Orange, cx);
+            }
+            (self.shop, self.shop_key) = (Some(r), key);
+        }
+        cx.notify();
     }
     /// Re-run the analysis from scratch (play mode changed: values are scored differently).
     pub fn rescore(&mut self, cx: &mut Context<Self>) {
@@ -1647,19 +1705,24 @@ impl Store {
         let req = self.request();
         let league = self.league();
         let price = !self.ssf_mode();
+        let (owner, on_key) = (req.owner(), self.analysis.as_ref().and_then(|a| a.key.clone()).unwrap_or_default());
         let rx = bg(move || {
             let league = league.unwrap_or_else(crate::trade::current_league);
             crate::shop::uniques(&svc.assistant, &req, &league, price).map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
-            let _ = this.update(cx, |s, cx| {
-                s.uniques_busy = false;
-                s.uniques = Some(r);
-                cx.notify();
-            });
+            let _ = this.update(cx, |s, cx| s.got_uniques(&owner, on_key, r, cx));
         })
         .detach();
+    }
+    /// The answer to `find_uniques` is in (see `got_offers`).
+    pub(super) fn got_uniques(&mut self, owner: &(String, String), key: String, r: Result<Vec<crate::shop::UniquePick>, String>, cx: &mut Context<Self>) {
+        self.uniques_busy = false;
+        if self.request().owner() == *owner {
+            (self.uniques, self.uniques_key) = (Some(r), key);
+        }
+        cx.notify();
     }
     /// Solo self-found: no trading — trade features hide, crafting advice leads. From the league name unless set.
     pub fn ssf_mode(&self) -> bool {
@@ -1863,12 +1926,22 @@ impl Store {
             }
         }
         let Some(p) = self.st.profiles.iter().find(|x| x.name == name).cloned() else { return };
+        let (was, now) = (self.st.act_of.clone(), config::Reached { act: self.st.act.clone(), campaign_done: self.st.campaign_done.clone() });
         self.st.apply_profile(&p);
         if p.use_account {
             if let Some(c) = &p.character {
                 self.svc.account.set_poe(serde_json::json!({ "character": c }));
             }
         }
+        // the setup has the act it was saved with. An account's character may have come further since, with another setup
+        if let Some(w) = was {
+            self.st.acts.insert(w, now);
+        }
+        let who = self.playing();
+        if let Some(r) = self.st.acts.remove(&who).filter(|_| !who.is_empty()) {
+            (self.st.act, self.st.campaign_done) = (r.act, r.campaign_done);
+        }
+        self.st.act_of = Some(who);
         self.check = None;
         self.check_failed = None;
         self.save(cx);
@@ -1883,6 +1956,23 @@ impl Store {
             self.st.active_profile.clear();
         }
         self.save(cx);
+    }
+}
+
+fn act_word(act: u32) -> String {
+    if act >= 7 { "endgame".into() } else { act.max(1).to_string() }
+}
+/// The act a character of this level is most likely in: past every act whose last boss is clearly below it.
+fn act_at_level(level: f64) -> u32 {
+    1 + crate::boss::all().iter().filter(|b| b.last && b.level as f64 + 3.0 < level).count() as u32
+}
+#[cfg(test)]
+mod tests {
+    use super::{act_at_level, act_word};
+    #[test]
+    fn a_new_character_starts_in_an_act_that_fits_its_level() {
+        assert_eq!([1.0, 5.0, 18.0, 25.0, 37.0, 50.0, 64.0, 67.0, 90.0].map(act_at_level), [1, 1, 1, 2, 3, 4, 6, 6, 7]);
+        assert_eq!([0, 1, 6, 7].map(act_word), ["1", "1", "6", "endgame"]);
     }
 }
 

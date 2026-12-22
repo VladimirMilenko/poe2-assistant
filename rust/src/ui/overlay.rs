@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::store::Store;
+use super::ways::Promise;
 use super::item::{card_failed, card_item, card_waystone};
 use super::*;
 use crate::assess::{build_advice, cap, fmt_num, health_checks};
@@ -367,9 +368,9 @@ fn hud_body(s: &Store) -> Div {
     }
 
     // the next step: from the plan, else the best tip
-    let mut next: Vec<(String, Option<crate::assess::Delta>)> = match &s.brain {
-        Some(p) => p.steps.iter().map(|x| (x.title.clone(), Some(x.gain.clone()))).collect(),
-        None => build_advice(a).into_iter().map(|x| (x.title, x.impact)).collect(),
+    let mut next: Vec<(String, Option<Promise>)> = match &s.brain {
+        Some(p) => p.steps.iter().map(|x| (x.title.clone(), Some(Promise::of(x)))).collect(),
+        None => build_advice(a).into_iter().map(|x| (x.title, x.impact.map(|d| super::home::tip_promise(&x.id, &d)))).collect(),
     };
     next.truncate(2);
     let mut next = next.into_iter();
@@ -379,7 +380,7 @@ fn hud_body(s: &Store) -> Div {
                 .gap(px(S4))
                 .children(s.boss_aim().map(|b| label(format!("Getting ready for {}", b.name))))
                 .child(title(t))
-                .children(d.map(|d| gain(&d, false)))
+                .children(d.map(|d| d.main()))
                 .children(next.next().map(|(t, _)| small(format!("Then: {t}")))),
         );
     }
