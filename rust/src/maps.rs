@@ -121,10 +121,21 @@ impl Outcomes {
         }
     }
     /// Is there something to decide? A resistance is short by `CLEAR` or more now, and the ways end apart: more damage gives at least
-    /// 10% more damage, resistances first at least 5 points more resistance in total. `now`: the character as it is.
+    /// 10% more damage, resistances first at least 5 points more resistance in total. Or the names don't hold, which the player has to
+    /// hear (`turned`). `now`: the character as it is.
     pub fn matter(&self, now: &Stats) -> bool {
         let (r, d) = (&self.resistances, &self.damage);
-        !gaps(now).is_empty() && d.damage > 0.0 && d.damage >= 1.1 * r.damage && r.total() - d.total() >= CLEAR
+        !gaps(now).is_empty() && (self.turned() || d.damage > 0.0 && d.damage >= 1.1 * r.damage && r.total() - d.total() >= CLEAR)
+    }
+    /// More damage ends with clearly fewer points of resistance missing than resistances first. Rare: each step is chosen for what it
+    /// gives by itself, and alone what can be crafted decides which slots are in the plan.
+    pub fn turned(&self) -> bool {
+        self.damage.total() - self.resistances.total() >= CLEAR
+    }
+    /// More damage isn't behind in any number the two rows show.
+    pub fn damage_ahead(&self) -> bool {
+        let shown = |o: &Outcome| o.resist.into_iter().chain([o.damage, o.tanky]).map(f64::round).collect::<Vec<_>>();
+        self.turned() && shown(&self.damage).iter().zip(shown(&self.resistances)).all(|(d, r)| *d >= r)
     }
 }
 
@@ -384,6 +395,7 @@ fn say(both: &Outcomes, now: &Stats) -> String {
     let one = |o: &Outcome| format!("{} / {} / {} fire, cold, lightning, {:.0} damage, {:.0} tankiness", o.resist[0], o.resist[1], o.resist[2], o.damage, o.tanky);
     let (r, d) = (&both.resistances, &both.damage);
     format!("resistances first: {}\n      more damage: {}\n  something to decide: {}{}", one(r), one(d), both.matter(now), if r.finds || d.finds { ", with rares to find" } else { "" })
+        + &if both.matter(now) { format!("\n  Home asks: {}", crate::mapwords::choice_title(Some(both))) } else { String::new() }
 }
 /// The characters in maps of test/fixtures (`--selftest --maps`; `POE2_FIXTURES`: where the files are), each both ways, with and without
 /// trading, also in hardcore. The first three follow the target build when it's there, the others are guide builds.
@@ -426,7 +438,9 @@ pub fn over_fixtures(svc: &crate::service::Services, plan: &str) -> usize {
         check(p.evals as f64 <= if ssf { 2.0 } else { 1.25 } * w.plan.evals as f64, "it takes many more calculations");
         let both = Outcomes::of(Maps::new(69, None), &p, &w.plan);
         let left = |o: &Outcome| (0..3).map(|i| (o.limit[i] - o.resist[i]).max(0.0)).sum::<f64>();
-        check(left(&both.resistances) <= left(&both.damage) + ROUNDING, "resistances first closes less than more damage");
+        // (the one it can happen to, alone: then the choice has to be there, with a title that fits)
+        let told = file.ends_with("maps-99-deadeye.xml") && both.turned() && both.matter(&p.now) && !crate::mapwords::choice_title(Some(&both)).contains("Which matters more");
+        check(left(&both.resistances) <= left(&both.damage) + ROUNDING || told, "resistances first closes less than more damage");
         println!("{name}: {:?} for tier 1, {:?} for tier 15; {} and {} calculations, {} and {} ms\n{}", ready(&p.now, 65), ready(&p.now, 79), p.evals, w.plan.evals, p.ms, w.plan.ms, say(&both, &p.now));
         for s in &p.steps {
             println!("    {}: {}. {}", s.title, crate::assess::summary(&s.gain), s.why);
@@ -698,5 +712,21 @@ mod tests {
         assert!(!both(way([75.0; 3], 942.0), way([75.0, 80.0, 71.0], 1961.0)).matter(&short));
         // the damage can't be measured, or resistances first gives more of it as well
         assert!(!both(way([75.0; 3], 0.0), way([33.0; 3], 0.0)).matter(&short) && !both(way([75.0; 3], 1961.0), way([33.0; 3], 942.0)).matter(&short));
+        // the names don't hold: more damage ends with fewer points missing. Whatever the damage does, that has to be said
+        let deadeye = both(way([30.0, 75.0, -16.0], 345_879.0), way([45.0, 63.0, 2.0], 303_952.0));
+        assert!(deadeye.turned() && deadeye.matter(&short) && !deadeye.damage_ahead());
+        assert!(!deadeye.matter(&st([75.0; 3], HIT)) && !o.turned() && !o.damage_ahead());
+        for (points, is) in [(4.0, false), (5.0, true)] {
+            let b = both(way([40.0; 3], 0.0), way([40.0, 40.0 + points, 40.0], 0.0));
+            assert_eq!((b.turned(), b.matter(&short), b.damage_ahead()), (is, is, is));
+        }
+        // past a limit it doesn't count
+        assert!(!both(way([75.0, 75.0, 60.0], 942.0), way([75.0, 81.0, 60.0], 942.0)).turned());
+        // one number behind is enough to leave it open
+        let tough = |o: Outcome, tanky| Outcome { tanky, ..o };
+        let (r, d) = (tough(way([20.0, 60.0, 20.0], 900.0), 5000.4), way([50.0, 60.0, 20.0], 900.0));
+        assert!(both(r.clone(), tough(d.clone(), 5000.0)).damage_ahead() && !both(r.clone(), tough(d.clone(), 4999.0)).damage_ahead());
+        assert!(!both(r.clone(), tough(Outcome { damage: 899.0, ..d.clone() }, 6000.0)).damage_ahead());
+        assert!(!both(r, tough(Outcome { resist: [70.0, 59.0, 20.0], ..d }, 6000.0)).damage_ahead());
     }
 }

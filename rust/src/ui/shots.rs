@@ -4,7 +4,7 @@
 //!   --state noplan|loading|error|new|many|ready|full|offer|nothing|looking|advice   other situations (advice = things turned down and how steps
 //!       turned out; full = made-up search results, alerts, a chat and
 //!       saved setups; way = maps, resistances first or more damage: the two rows; way-resistances | way-damage = one chosen; way-long = the longest
-//!       numbers; way-soon = the rows before the other plan is there; maps-first|maps-gateway|maps-short|maps-far|maps-ask|maps-done = the next place; offer = the trade site answered for two steps of the plan, nothing = with nothing better, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
+//!       numbers; way-turned = more damage ends with less resistance missing; way-ahead = and is better on everything; way-soon = the rows before the other plan is there; maps-first|maps-gateway|maps-short|maps-far|maps-ask|maps-done = the next place; offer = the trade site answered for two steps of the plan, nothing = with nothing better, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
 //!   --item file.txt   the item to check (else the last one copied)
 //!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
@@ -32,8 +32,14 @@ pub fn choice() -> Option<super::boss::MapChoice> {
     if state == "way-long" {
         (resistances, damage) = (of([75.0, 50.0, -28.0], 4_180_455.0, 112_480.0), of([-60.0; 3], 8_504_113.0, 105_306.0));
     }
+    if state == "way-turned" {
+        (resistances, damage) = (of([30.0, 75.0, -16.0], 345_879.0, 15_475.0), of([45.0, 63.0, 2.0], 303_952.0, 23_567.0));
+    }
+    if state == "way-ahead" {
+        (resistances, damage) = (of([70.0, 70.0, 64.0], 156_321.0, 195_000.0), of([75.0; 3], 156_321.0, 196_553.0));
+    }
     let (chosen, open) = match state.as_str() {
-        "way" | "way-long" => (None, true),
+        "way" | "way-long" | "way-turned" | "way-ahead" => (None, true),
         "way-soon" => (Some(Choice::Damage), true),
         "way-resistances" => (Some(Choice::Resistances), false),
         "way-damage" => (Some(Choice::Damage), false),

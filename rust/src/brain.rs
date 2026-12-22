@@ -2096,6 +2096,16 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
     Ok(())
 }
 
+/// No craft for this slot is worth it next to the others, but the rare itself would close resistances: then it's one to watch for, and
+/// it counts like every other rare that can't be made, with its best stats. (More damage counts it that way too, so the two ways can
+/// be compared.) Not for a tenth of your damage or tankiness: that's too much for something only luck brings.
+fn to_find(lab: &mut Lab, on: &Change, now: &Stats, d: &Draft) -> anyhow::Result<Option<Change>> {
+    let Some(w) = d.wish.as_ref().filter(|w| w.items != d.change.items) else { return Ok(None) };
+    let Some(with) = lab.one(on, w)? else { return Ok(None) };
+    let gain = crate::assess::delta(&with, now);
+    let fits = crate::maps::closes_some(&with, now) && gain.dps_pct.min(gain.ehp_pct) > -10.0 && worth(&with, now) >= 0.01;
+    Ok(fits.then(|| w.clone()))
+}
 /// Free steps first, then everything that takes something: the most useful first, with a head start for what is easy to get
 /// (uncut gems drop all the time, a good rare takes luck or money). Then the whole sequence is measured once
 /// more from scratch, so every gain is on top of the steps before it. Returns the plan, and the changes up to each step.
@@ -2143,7 +2153,14 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
             let Some((i, gain, r)) = top else { break };
             let d = group.remove(i);
             // going after a new item for one fight takes a clear gain in it
-            if d.wish.is_some() && lasting(&r, &now) < 0.01 && !crate::boss::clear_gain(&r, &now) {
+            let one_fight = d.wish.is_some() && lasting(&r, &now) < 0.01 && !crate::boss::clear_gain(&r, &now);
+            if short && (one_fight || gain < 0.01) {
+                if let Some(w) = to_find(lab, &on, &now, &d)? {
+                    group.push(Draft { change: w, ..d });
+                    continue;
+                }
+            }
+            if one_fight {
                 continue;
             }
             if gain >= 0.01 || (gain > -0.005 && (d.keep || d.always || fixes(&r, &now))) {

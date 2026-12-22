@@ -51,6 +51,8 @@ fn to_limits(gaps: &[Gap]) -> String {
 /// `o`: None while the numbers aren't there yet.
 pub fn choice_title(o: Option<&Outcomes>) -> &'static str {
     match o {
+        Some(o) if o.damage_ahead() => "More damage ends up better here, resistances too. Take that one.",
+        Some(o) if o.turned() => "The two ways end up differently. Which do you want?",
         Some(o) if o.costs_damage() => "Resistances cost damage here. Which matters more to you?",
         Some(_) => "Resistances cost you no damage right now. Which matters more to you?",
         None => "Resistances or damage: which matters more to you?",
@@ -75,10 +77,15 @@ pub fn choice_note(o: &Outcomes) -> String {
     let finds = if o.resistances.finds || o.damage.finds { ", if you find items like these" } else { "" };
     format!("Both are after the whole plan{finds}. Right now you have {} damage and {} tankiness.", n0(o.now.0), n0(o.now.1))
 }
-/// Folded, before the link "Change": "Resistances first, your choice." Whoever chose the damage hears when resistances don't cost any.
+/// Folded, before the link "Change": "Resistances first, your choice." Whoever chose the damage hears when resistances don't cost any,
+/// and whoever chose resistances when more damage ends with more of them.
 pub fn choice_made(c: Choice, o: Option<&Outcomes>) -> String {
-    let free = c == Choice::Damage && o.map_or(false, |o| !o.costs_damage());
-    format!("{}, your choice.{}", choice_name(c), if free { " Resistances first gives as much damage right now." } else { "" })
+    let more = match (c, o) {
+        (Choice::Resistances, Some(o)) if o.turned() => " More damage ends with less resistance missing right now.",
+        (Choice::Damage, Some(o)) if !o.turned() && !o.costs_damage() => " Resistances first gives as much damage right now.",
+        _ => "",
+    };
+    format!("{}, your choice.{more}", choice_name(c))
 }
 
 // ───────── Home ─────────
@@ -375,8 +382,19 @@ mod tests {
         let (r, d) = (of([75.0; 3], 942.3, 6120.4, true), of([33.0, 25.0, -27.2], 1961.0, 5300.0, false));
         let both = |r: &Outcome, d: &Outcome| Outcomes { resistances: r.clone(), damage: d.clone(), now: (439.2, 1736.0) };
         assert_eq!(choice_title(Some(&both(&r, &d))), "Resistances cost damage here. Which matters more to you?");
-        // later on the other way round, and while nothing is known yet
-        assert_eq!(choice_title(Some(&both(&d, &r))), "Resistances cost you no damage right now. Which matters more to you?");
+        // later on resistances first may give as much damage too, and while nothing is known yet
+        let free = Outcome { damage: 1961.0, ..r.clone() };
+        assert_eq!(choice_title(Some(&both(&free, &d))), "Resistances cost you no damage right now. Which matters more to you?");
+        // more damage ends with fewer points missing: with a price, or better on everything
+        let (behind, ahead) = (of([30.0, 75.0, -16.0], 345_879.0, 15_475.0, true), of([45.0, 63.0, 2.0], 303_952.0, 23_567.0, true));
+        let best = Outcome { damage: 345_879.0, resist: [45.0, 75.0, 2.0], ..ahead.clone() };
+        assert_eq!(choice_title(Some(&both(&behind, &ahead))), "The two ways end up differently. Which do you want?");
+        assert_eq!(choice_title(Some(&both(&behind, &best))), "More damage ends up better here, resistances too. Take that one.");
+        for o in [both(&behind, &ahead), both(&behind, &best)] {
+            assert_eq!(choice_made(Choice::Resistances, Some(&o)), "Resistances first, your choice. More damage ends with less resistance missing right now.");
+            assert_eq!(choice_made(Choice::Damage, Some(&o)), "More damage, your choice.");
+        }
+        assert_eq!(choice_made(Choice::Resistances, Some(&both(&r, &d))), "Resistances first, your choice.");
         assert_eq!(choice_title(None), "Resistances or damage: which matters more to you?");
         assert_eq!(choice_name(Choice::Resistances), "Resistances first");
         assert_eq!(choice_line(&r), "Fire 75%, cold 75%, lightning 75%. 942 damage, 6,120 tankiness.");
