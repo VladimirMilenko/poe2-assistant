@@ -155,6 +155,8 @@ pub struct LogStatus {
     pub character: Option<String>,
     pub area: Option<String>,
     pub area_level: Option<u32>,
+    /// "G1_4"
+    pub area_code: Option<String>,
 }
 
 // "... : Kalandra (Mercenary) is now level 33"   /   "... : You have entered Clearfell."   /   "[SCENE] Set Source [Clearfell]"
@@ -231,7 +233,8 @@ pub(crate) fn parse(line: &str, status: &Mutex<LogStatus>) -> Option<LogEvent> {
     }
     if let Some(c) = GEN_RE.captures(line) {
         let l: u32 = c[1].parse().ok()?;
-        status.lock().unwrap().area_level = Some(l);
+        let mut s = status.lock().unwrap();
+        (s.area_level, s.area_code) = (Some(l), Some(c[2].to_string()));
         return Some(LogEvent::AreaLevel(l, c[2].to_string()));
     }
     if let Some(c) = LEVEL_RE.captures(line) {
@@ -263,5 +266,6 @@ mod tests {
         assert!(matches!(ev("2026/12/21 10:00:03 123 abc [INFO Client 1] : You have entered Clearfell."), Some(LogEvent::Area(a)) if a == "Clearfell"));
         assert!(ev("2026/12/21 10:00:04 123 abc [INFO Client 1] : You have entered Clearfell.").is_none());
         assert_eq!(st.lock().unwrap().area_level, Some(23));
+        assert_eq!(st.lock().unwrap().area_code.as_deref(), Some("G1_4"));
     }
 }

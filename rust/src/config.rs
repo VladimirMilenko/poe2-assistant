@@ -89,6 +89,8 @@ pub struct AppState {
     pub hardcore: Option<bool>,
     /// chime + flash on the overlay when a copied item is an upgrade
     pub upgrade_alert: bool,
+    /// how far each character is among the bosses, and which one the plan aims at, by character name ("" = pasted)
+    pub bosses: BTreeMap<String, crate::boss::Progress>,
 }
 /// A saved setup: which build you follow with which character.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -156,6 +158,7 @@ impl Default for AppState {
             ssf: None,
             hardcore: None,
             upgrade_alert: true,
+            bosses: BTreeMap::new(),
         }
     }
 }

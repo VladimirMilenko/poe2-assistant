@@ -278,6 +278,27 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     let done = settle(store, 60, cx).await;
     check(done && store.read_with(cx, |s, _| fits(s)), "the engine died in the middle of a plan: the plan still arrives");
 
+    // ── getting ready for a boss, and going past it ──
+    let boss = crate::boss::all().iter().find(|b| b.name.starts_with("Ketzuli")).expect("boss");
+    store.update(cx, |s, cx| {
+        s.st.act = "3".into();
+        s.on_event(Event::AreaLevel(boss.level, boss.area_id.clone()), cx);
+        s.svc.log.status.lock().unwrap().area_code = Some(boss.area_id.clone());
+    });
+    check(store.read_with(cx, |s, _| s.boss_shown() == Some(boss)), "in a boss's area: that boss is next");
+    store.update(cx, |s, cx| s.aim_at_boss(Some(boss.key()), cx));
+    let done = settle(store, 60, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s) && s.brain.as_ref().and_then(|p| p.boss.clone()) == Some(boss.fight())), "the switch is on: the plan is for that boss");
+    store.update(cx, |s, cx| s.on_event(Event::AreaLevel(33, "G3_1".into()), cx));
+    check(store.read_with(cx, |s, _| s.boss_aim() == Some(boss)), "going back changes nothing");
+    store.update(cx, |s, cx| {
+        s.svc.log.status.lock().unwrap().area_code = Some("G3_14".into());
+        s.on_event(Event::AreaLevel(43, "G3_14".into()), cx)
+    });
+    check(store.read_with(cx, |s, _| s.boss_aim().is_none() && s.boss_shown().map_or(false, |b| b.name.starts_with("Viper"))), "past the boss: the switch goes off");
+    let done = settle(store, 60, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s) && s.brain.as_ref().map_or(false, |p| p.boss.is_none())), "and the plan is the normal one again");
+
     // ── another character ──
     let other = "Someone else";
     store.update(cx, |s, cx| {

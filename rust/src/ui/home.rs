@@ -133,6 +133,13 @@ pub fn better(slot: &str, worn: bool) -> String {
 
 /// The page's sentence and the line under it.
 fn headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
+    let (says, note) = plain_headline(p);
+    match &p.boss {
+        Some(f) => super::boss::headline(p, f, says, note),
+        None => (says, note),
+    }
+}
+fn plain_headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
     let n = |x: f64| fmt_num(Some(x), 0);
     let free = p.steps.iter().filter(|s| s.cost == Cost::Free).count();
     if p.steps.is_empty() {
@@ -241,6 +248,9 @@ impl MainView {
             out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
         }
 
+        if let Some(d) = self.next_boss(s, &a, &store) {
+            out = out.child(d);
+        }
         out = out.child(self.standing(&a, plan.as_deref(), &store));
 
         // tips the plan doesn't measure

@@ -218,6 +218,9 @@ pub struct Request {
     pub level: f64,
     pub act: String,
     pub combat: CombatReq,
+    /// get ready for this fight: everything is measured against a boss, and the rares to look for are the ones for it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boss: Option<crate::brain::BossFight>,
 }
 impl Request {
     pub fn key(&self) -> String {
@@ -486,7 +489,8 @@ impl Assistant {
         let plan_src = detect_source(&p.plan);
         let char_src = p.character_json.clone().map(Source::Account).or_else(|| detect_source(&p.character));
         let penalty = act_penalty(&p.act);
-        let mode = if p.combat.mode.is_empty() { "clear".to_string() } else { p.combat.mode.clone() };
+        let _aim = crate::boss::aim(p.boss.as_ref());
+        let mode = if p.boss.is_some() { "boss".to_string() } else if p.combat.mode.is_empty() { "clear".to_string() } else { p.combat.mode.clone() };
         let overrides = &p.combat.overrides;
         let mut out = Analysis::default();
 

@@ -10,6 +10,7 @@ mod ai;
 mod assess;
 mod art;
 mod assistant;
+mod boss;
 mod buildfile;
 mod buildsites;
 mod clientlog;
@@ -119,6 +120,8 @@ mod selftest {
             combat: crate::assistant::CombatReq { mode: "clear".into(), overrides: Default::default() },
             // --account: the character last synced from the PoE account (state dir), instead of a file
             character_json: std::env::args().any(|x| x == "--account").then(crate::config::stored_character).flatten().map(|c| c.json),
+            // POE2_BOSS=Ketzuli: get ready for that fight
+            boss: std::env::var("POE2_BOSS").ok().and_then(|n| crate::boss::all().iter().find(|b| b.name.contains(&n))).map(|b| b.fight()),
             ..Default::default()
         };
         let a = match s.assistant.analyze(&req) {
@@ -256,7 +259,7 @@ mod selftest {
                 }
                 if let Some(u) = crate::extras::utility_advice(&a, &m, 0) {
                     println!("utility: {} flasks, {} charms, slots {:?}; suggest {:?}; flask upgrades {:?}", u.flasks.len(), u.charms.len(), u.charm_slots, u.suggest.iter().map(|x| &x.0).collect::<Vec<_>>(), u.flask_upgrades);
-                    for c in crate::extras::boss_prep(&a, Some(&u)) {
+                    for c in crate::extras::boss_prep(&a, Some(&u), req.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.name == f.name))) {
                         println!("  prep {} {}: {}", if c.ok { "ok " } else { "!! " }, c.label, c.text);
                     }
                 }
@@ -399,6 +402,7 @@ mod selftest {
             unspent: std::env::var("POE2_UNSPENT").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| crate::journey::points_check(a, &act, &Default::default()).map_or(0, |p| p.unspent)),
             owned,
             ssf: false,
+            boss: req.boss.clone(),
             gold_per_point: s.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
             ..Default::default()
         };
@@ -433,6 +437,11 @@ mod selftest {
         let dps = crate::combat::dps_of;
         let ehp = crate::combat::ehp_of;
         println!("PLAN ({} evals, {} ms; {} points to spend, {} owned items): now {:.0} dps {:.0} ehp → free {:.0} / {:.0} → all {:.0} / {:.0}", p.evals, p.ms, ctx.unspent, ctx.owned.len(), dps(&p.now), ehp(&p.now), dps(&p.free), ehp(&p.free), dps(&p.full), ehp(&p.full));
+        if let Some(b) = p.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.name == f.name)) {
+            println!("  for {} in {}: {} {}", b.name, b.area, b.hits_with(), crate::boss::stand(&p.now, &b.damage).unwrap_or_default());
+            let h = |s: &crate::model::Stats| ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|t| format!("{} {:.0}", t.to_lowercase(), s.g(&format!("{t}MaximumHitTaken")))).join(", ");
+            println!("  biggest hits survived: {} → {}", h(&p.now), h(&p.full));
+        }
         for (i, x) in p.steps.iter().enumerate() {
             println!("  {}. [{:?}] {} — {} (value {:+.3})\n       {}", i + 1, x.cost, x.title, crate::assess::summary(&x.gain), x.gain.value, x.why);
             for h in &x.how {

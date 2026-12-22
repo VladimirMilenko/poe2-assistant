@@ -118,6 +118,7 @@ fn current_plan(svc: &Services, req: &Request) -> anyhow::Result<String> {
         }
         let ctx = crate::brain::Context {
             unspent: crate::journey::points_check(a, &req.act, &Default::default()).map_or(0, |p| p.unspent),
+            boss: req.boss.clone(),
             gold_per_point: svc.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
             ..Default::default()
         };

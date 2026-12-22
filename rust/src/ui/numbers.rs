@@ -23,7 +23,7 @@ impl MainView {
             says(&[(n(dps_of(you)), INK), (" damage, ".into(), SOFT), (n(ehp_of(you)), INK), (" tankiness".into(), SOFT)]),
             format!(
                 "{}{}",
-                if s.st.combat_mode == "boss" { "Against a boss." } else { "While clearing packs." },
+                if s.fighting_boss() { "Against a boss." } else { "While clearing packs." },
                 if build.is_some() { " On the right: the build when it's finished." } else { "" }
             ),
         );
@@ -85,7 +85,7 @@ impl MainView {
         let s = store.read(cx);
         let Some(cb) = &a.combat else { return empty("Nothing to show yet", "Your main skill has no damage to work with.").into_any_element() };
         let n = |x: f64| fmt_num(Some(x), 0);
-        let boss = s.st.combat_mode == "boss";
+        let boss = s.fighting_boss();
         let st2 = store.clone();
         let pick = segmented("fight", &[(false, "Clearing packs"), (true, "Fighting a boss")], &boss, move |b, _, cx| st2.update(cx, |s, cx| s.set_combat_mode(if *b { "boss" } else { "clear" }, cx)));
         let head = col()

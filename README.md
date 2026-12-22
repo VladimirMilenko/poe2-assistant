@@ -142,9 +142,14 @@ It's one `.exe`, with no Node, browser or Electron.
 - The act comes from the game log's area ids ("G3_…" means Act 3). It is also used to keep the resistance penalty right as you progress.
 - Shows time per act next to your other characters' times, experience per hour (from account syncs), levels per hour, and a warning when you're under- or over-levelled for the area.
 
+**The next boss (Home).**
+- Shows who is next: the boss of the area you're in (from the game log), or the one that ends the act. The log doesn't say when a boss dies, so it counts as passed once you go on to a higher-level area; *I've beaten it* does it by hand.
+- Says what it hits with and the biggest hit of that kind you survive, next to your other types. The app never claims to know how hard a boss hits. The damage types are estimates from the game's data and guides (`rust/assets/bosses.json`) and only steer the plan.
+- *Get ready for this fight* makes the plan aim at it: everything is measured against a boss, and surviving its kinds of damage counts on top (`rust/src/boss.rs`). Items and charms you own that only help there are steps too. It goes off by itself once you're past the boss.
+
 **Boss prep (Journey).**
-- Before the act's boss: resistances with the act penalty, your weakest damage type (PoB's maximum hit), life, life flask, stun and freeze charms, and damage.
-- *Ask the coach about the act boss* gets the boss's mechanics from the coach.
+- Before the same boss: what to watch out for, the resistances that matter there with the act penalty, life, life flask, stun and freeze charms, and damage.
+- *Ask the coach* gets the boss's mechanics from the coach.
 
 **App and Windows (Setup → App).**
 - **Self-update:** release builds from GitHub Actions update themselves from this repository's latest release (a private repository needs a login: `gh auth login`, or `githubToken` in config.local.json). You can also set the update source to a GitHub `owner/repo` (latest release .zip) or a folder with a newer packaged build (its `version.txt`). The app updates and restarts; your settings and PoB stay.
@@ -222,6 +227,7 @@ pob-bridge/boot.lua       runs before PoB starts: skips loading its item browser
 pob-bridge/bridge.lua     glue calling PoB internals: load / equip / compare / evaluateSlots / nodeImpact / uniques …
 rust/src/assistant.rs     sequences PoB calls into one analysis (plan vs you, divergence, slot values)
 rust/src/engine.rs        item engine: mod templates, tiers per item level, realistic rares, bases, runes
+rust/src/boss.rs          the next boss, and what a fight adds to the value of a change
 rust/src/assess.rs        verdicts and ranked advice from PoB numbers
 rust/src/buildfile.rs     in-game planner .build → PoB item text (+ guide notes)
 rust/src/buildsites.rs    builds from links (build sites, guide pages, .build files)

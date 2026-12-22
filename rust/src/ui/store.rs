@@ -161,6 +161,8 @@ pub struct Store {
     pub app_update: Option<crate::selfupdate::Release>,
     pub app_update_busy: bool,
     pub game_running: bool,
+    /// whose bosses these are (see ui/boss.rs)
+    pub(super) boss_who: String,
 }
 
 const READING: &str = "Your character is still being read. Try again in a few seconds.";
@@ -276,6 +278,7 @@ impl Store {
             app_update: None,
             app_update_busy: false,
             game_running: false,
+            boss_who: String::new(),
         };
         // Path of Building and app updates: at start, then every 6 hours
         cx.spawn(async move |this, cx| loop {
@@ -445,6 +448,7 @@ impl Store {
             level: level.unwrap_or(self.st.level),
             act: self.st.act.clone(),
             combat: CombatReq { mode: self.st.combat_mode.clone(), overrides: self.st.combat_overrides.clone() },
+            boss: self.boss_aim().map(|b| b.fight()),
         }
     }
 
@@ -485,6 +489,7 @@ impl Store {
 
     /// Re-run the analysis (coalesces: one at a time, the latest request wins).
     pub fn analyze(&mut self, cx: &mut Context<Self>) {
+        self.boss_who = self.playing();
         let req = self.request();
         self.make_room(&req);
         if self.unread() {
@@ -530,6 +535,7 @@ impl Store {
                             s.pending = true;
                         }
                         s.adopt(a, req, cx);
+                        s.pending |= s.leave_boss(cx); // its reward shows on the character
                         s.coach = None;
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
@@ -579,6 +585,7 @@ impl Store {
         }
         let mut ctx = crate::brain::Context {
             unspent: self.unspent(),
+            boss: req.boss.clone(),
             owned: crate::extras::backpack_items().into_iter().chain(self.kept()).collect(),
             ssf: self.ssf_mode(),
             gold_per_point: 0.0,
@@ -1098,6 +1105,9 @@ impl Store {
     }
     pub fn set_combat_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
         self.st.combat_mode = mode.into();
+        if mode != "boss" {
+            self.boss_progress_mut().aim = None;
+        }
         self.save(cx);
         self.analyze(cx);
     }
@@ -1234,6 +1244,7 @@ impl Store {
 
     fn on_area_code(&mut self, code: &str, _area_level: u32, cx: &mut Context<Self>) {
         let act = if code.starts_with("Map") { Some(7) } else { crate::extras::act_of_area(code) };
+        self.boss_area(code, _area_level, cx);
         let Some(act) = act else { return };
         let who = self.svc.log.status.lock().unwrap().character.clone().or_else(|| self.svc.account.poe().character).unwrap_or_default();
         let level = self.analysis.as_ref().map(|a| a.level()).unwrap_or(self.st.level) as u32;
@@ -1753,7 +1764,9 @@ impl Store {
             self.st.campaign_done.insert(id.to_string());
         }
         self.save(cx);
-        if self.unspent() != before {
+        if self.leave_boss(cx) {
+            self.analyze(cx);
+        } else if self.unspent() != before {
             self.think(cx); // more or fewer points to plan with
         }
     }
