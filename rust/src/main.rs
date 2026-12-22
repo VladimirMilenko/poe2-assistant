@@ -18,6 +18,7 @@ mod coach;
 mod combat;
 mod config;
 mod craft;
+mod craftplan;
 mod filter;
 mod journey;
 mod logfile;
@@ -35,6 +36,7 @@ mod selfupdate;
 mod winsys;
 mod model;
 mod paths;
+mod prices;
 mod pob;
 mod service;
 mod ui;
@@ -398,6 +400,12 @@ mod selftest {
         fails
     }
 
+    /// The synced character's league: its prices count if they were looked up before (nothing is asked here).
+    fn league(req: &Request) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(req.character_json.as_deref()?).ok()?;
+        v["character"]["league"].as_str().or(v["league"].as_str()).map(String::from)
+    }
+
     /// The brain's plan: print it, then check that its numbers hold up. POE2_UNSPENT / POE2_OWNED (file of pasted items)
     /// stand in for what the app knows about the player; POE2_PLAN_OUT writes the engine cases of the final sequence.
     fn plan_check(s: &Services, req: &Request, a: &crate::model::Analysis) -> usize {
@@ -407,7 +415,8 @@ mod selftest {
         let ctx = crate::brain::Context {
             unspent: std::env::var("POE2_UNSPENT").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| crate::journey::points_check(a, &act, &Default::default()).map_or(0, |p| p.unspent)),
             owned,
-            ssf: false,
+            ssf: std::env::var_os("POE2_SSF").is_some(),
+            market: crate::craftplan::Market { budget: 10.0, prices: league(req).and_then(|l| crate::prices::known(&l)) },
             gold_per_point: s.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
             ..Default::default()
         };
@@ -449,6 +458,9 @@ mod selftest {
             }
             if let Some(n) = &x.note {
                 println!("       ({n})");
+            }
+            for w in crate::craftplan::ways_text(x) {
+                println!("    {w}");
             }
         }
         for i in &p.insights {

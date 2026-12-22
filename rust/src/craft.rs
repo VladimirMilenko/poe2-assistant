@@ -5,7 +5,11 @@ use crate::engine::{is_armour, is_caster, GameData, Item};
 /// Open prefix / suffix slots of an item (rare: 3+3, magic: 1+1).
 pub fn open_affixes(gd: &GameData, item: &Item) -> (usize, usize) {
     let (mut p, mut s) = (0usize, 0usize);
-    for m in item.mods.iter().filter(|m| m.kind == "explicit" && !m.key.is_empty()) {
+    // (a stat can have two lines: where the item names its stats, count those)
+    for m in item.affixes.iter().filter_map(|id| gd.mods.iter().find(|m| m.raw.id == *id)) {
+        if m.raw.t == "P" { p += 1 } else { s += 1 }
+    }
+    for m in item.mods.iter().filter(|m| item.affixes.is_empty() && m.kind == "explicit" && !m.key.is_empty()) {
         match gd.affix_type(&m.key) {
             Some("P") => p += 1,
             Some("S") => s += 1,

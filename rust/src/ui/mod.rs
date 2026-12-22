@@ -15,6 +15,7 @@ mod store;
 mod tabs;
 mod tree;
 mod view;
+mod ways;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;

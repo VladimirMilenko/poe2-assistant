@@ -45,6 +45,16 @@ It's one `.exe`, with no Node, browser or Electron.
 - For every worn item, it shows open prefix and suffix slots (for an Exalted Orb), quality to add, and a missing rune socket (Artificer's Orb).
 - For drops, it shows a craft path for a good normal or magic base. If the item isn't for you, it tells you to salvage it or sell it.
 
+**Ways to get better gear (Home).**
+- Every gear step lists how to get there, the best way first:
+  - craft on the item you wear: an essence, an orb, runes, quality, or Sanguar in the first acts;
+  - craft a new one from a white base;
+  - buy one.
+- Every result is tried on your character with Path of Building. A craft that depends on luck says so: "Better than yours roughly 1 in 3 times", with what a good result typically gives. The game keeps the real odds to itself, so these are estimates (`rust/src/craftplan.rs`).
+- A sure craft that beats the other ways becomes its own step, with exactly the gain you'll get.
+- *Look for one to buy* asks the trade site for that slot, only when you press it. The best offer shows with its price and what it does for you.
+- Prices of currency, essences and runes come from poe.ninja, at most once an hour. Playing solo self-found, there are no prices and nothing to buy.
+
 **Trade links.**
 - "Find one on trade" opens the official PoE2 trade site.
 - The search uses the slot's item category, at most your level, and the realistic rare's mods (at least half of them, at decent rolls).

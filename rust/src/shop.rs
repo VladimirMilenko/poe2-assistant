@@ -22,7 +22,11 @@ pub struct Buy {
     pub raw: String,
     /// price in Exalted Orbs
     pub price: f64,
+    /// what the seller asks, when it's in another currency: (amount, currency)
+    pub asked: Option<(f64, String)>,
     pub value: f64,
+    /// what it changes on the character as it is
+    pub delta: crate::assess::Delta,
     pub impact: String,
     pub kind: VerdictKind,
     /// in-game whisper to the seller
@@ -46,6 +50,13 @@ impl Buy {
     pub fn per_ex(&self) -> f64 {
         self.value / self.price.max(1.0)
     }
+    /// "6 exalted", "1 divine (about 300 exalted)"
+    pub fn price_words(&self) -> String {
+        match &self.asked {
+            Some((n, c)) => format!("{} ({})", crate::trade::price_words(*n, c), crate::prices::about(self.price)),
+            None => crate::trade::price_words(self.price, "exalted"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,9 +73,11 @@ pub struct ShopPlan {
     pub stopped: Option<String>,
 }
 
-fn price_ex(listing: &Value) -> Option<f64> {
+/// A listing's price in Exalted Orbs, and what is asked if that's another currency. None: no price, or no rate known for it.
+fn price_ex(listing: &Value, rates: Option<&crate::prices::Prices>) -> Option<(f64, Option<(f64, String)>)> {
     let p = &listing["price"];
-    (p["currency"].as_str()? == "exalted").then(|| p["amount"].as_f64()).flatten()
+    let (n, c) = (p["amount"].as_f64()?, p["currency"].as_str()?);
+    if c == "exalted" { Some((n, None)) } else { Some((n * rates?.of(c)?, Some((n, c.to_string())))) }
 }
 
 pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) -> Result<ShopPlan> {
@@ -98,7 +111,7 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
         let key = a.key.clone().unwrap_or_default();
         let mut best: Option<Buy> = None;
         for l in &listings {
-            let Some(b) = try_listing(assistant, &key, &a, &s.slot, l, &crate::trade::listing_url(league, &id), dbg) else { continue };
+            let Some(b) = try_listing(assistant, &key, &a, &s.slot, l, &crate::trade::listing_url(league, &id), league, dbg) else { continue };
             if best.as_ref().map_or(true, |x| b.per_ex() > x.per_ex()) {
                 best = Some(b);
             }
@@ -139,13 +152,13 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
 }
 
 /// Try one trade listing on your character; an upgrade becomes a Buy.
-fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, dbg: bool) -> Option<Buy> {
+fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, dbg: bool) -> Option<Buy> {
     if l["gone"] == true {
         return None; // sold since
     }
-    let (Some(raw), Some(price)) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"])) else {
+    let (Some(raw), Some((price, asked))) = (crate::extras::api_item_text(&l["item"]), price_ex(&l["listing"], crate::prices::known(league).as_deref())) else {
         if dbg {
-            eprintln!("[shop]   skipped: no text or not priced in exalted ({})", l["listing"]["price"]);
+            eprintln!("[shop]   skipped: no text or no price in exalted ({})", l["listing"]["price"]);
         }
         return None;
     };
@@ -176,8 +189,10 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         name: c.item.display_name(),
         raw,
         price,
+        asked,
         value: v.delta.value,
         impact: impact_text(&v.delta),
+        delta: v.delta,
         kind: v.kind,
         whisper: l["listing"]["whisper"].as_str().unwrap_or("").to_string(),
         seller: l["listing"]["account"]["lastCharacterName"].as_str().or(l["listing"]["account"]["name"].as_str()).unwrap_or("").to_string(),
@@ -211,6 +226,11 @@ pub struct SlotFind {
     pub buys: Vec<Buy>,
     /// the same search on the trade site
     pub url: String,
+    /// listings left out: their price is in a currency without a known rate
+    pub unpriced: usize,
+    /// the character it was tried on (`Analysis::key`)
+    pub key: String,
+    pub at: Option<std::time::Instant>,
 }
 
 /// Listings tried for a single slot (two fetch requests; the ranked search puts the best first).
@@ -225,10 +245,13 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
     let url = crate::trade::listing_url(league, &id);
     let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
     let key = a.key.clone().unwrap_or_default();
-    let mut out = SlotFind { slot: slot.to_string(), budget, total, url: url.clone(), ..Default::default() };
-    out.tried = listings.len();
+    let mut out = SlotFind { slot: slot.to_string(), budget, total, url: url.clone(), key: key.clone(), ..Default::default() };
+    let rates = crate::prices::known(league);
+    out.unpriced = listings.iter().filter(|l| price_ex(&l["listing"], rates.as_deref()).is_none()).count();
+    out.tried = listings.len() - out.unpriced;
+    out.at = Some(std::time::Instant::now());
     for l in &listings {
-        if let Some(b) = try_listing(assistant, &key, &a, slot, l, &url, dbg) {
+        if let Some(b) = try_listing(assistant, &key, &a, slot, l, &url, league, dbg) {
             out.buys.push(b);
         }
     }
@@ -331,7 +354,7 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
 mod tests {
     use super::*;
     fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, value, impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false }
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false }
     }
     #[test]
     fn seller_link_narrows_to_the_listing() {
@@ -340,6 +363,18 @@ mod tests {
         let q: Value = serde_json::from_str(&urlencoding::decode(u.split("?q=").nth(1).unwrap()).unwrap()).unwrap();
         assert_eq!(q["query"]["type"], "Iron Cap");
         assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["account"]["input"], "Seller#1234");
+    }
+    #[test]
+    fn prices_in_other_currencies() {
+        let l = |c: &str, n: f64| serde_json::json!({ "price": { "amount": n, "currency": c } });
+        let rates = crate::prices::Prices { ex: [("divine".to_string(), 300.0)].into(), ..Default::default() };
+        assert_eq!(price_ex(&l("exalted", 6.0), None), Some((6.0, None)));
+        assert_eq!(price_ex(&l("divine", 2.0), Some(&rates)), Some((600.0, Some((2.0, "divine".into())))));
+        // no rate, no guess
+        assert_eq!(price_ex(&l("divine", 2.0), None), None);
+        assert_eq!(price_ex(&l("chaos", 2.0), Some(&rates)), None);
+        assert_eq!(Buy { asked: Some((2.0, "divine".into())), ..buy("Belt", 600.0, 0.1) }.price_words(), "2 divine (about 600 exalted)");
+        assert_eq!(buy("Belt", 6.0, 0.1).price_words(), "6 exalted");
     }
     #[test]
     fn fills_budget_by_value_per_orb() {

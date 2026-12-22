@@ -355,10 +355,22 @@ impl Store {
             let _ = this.update(cx, |s, cx| {
                 s.slot_busy = None;
                 s.slot_finds.insert(slot, r);
+                s.offers_into_plan();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// What was found for sale, for the character as it is, into the plan's ways to buy.
+    pub(super) fn offers_into_plan(&mut self) {
+        let (Some(key), Some(p)) = (self.analysis.as_ref().and_then(|a| a.key.clone()), self.brain.as_mut()) else { return };
+        let fits: Vec<_> = self.slot_finds.values().flatten().filter(|f| f.key == key).collect();
+        if !fits.is_empty() {
+            let q = Arc::make_mut(p);
+            fits.into_iter().for_each(|f| crate::craftplan::with_offer(q, f));
+            crate::brain::set_latest(&key, p);
+        }
     }
 
     pub(super) fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
@@ -510,6 +522,10 @@ impl Store {
         self.busy = true;
         self.error = None;
         cx.notify();
+        // what crafting costs, ready when the plan is worked out after this
+        if let Some(l) = self.league().filter(|l| !offline() && !self.st.ssf.unwrap_or(l.contains("SSF"))) {
+            std::thread::spawn(move || crate::prices::refresh(&l));
+        }
         let (svc, req2) = (self.svc.clone(), req.clone());
         let rx = bg(move || svc.assistant.analyze(&req2));
         cx.spawn(async move |this, cx| {
@@ -587,9 +603,12 @@ impl Store {
             gold_per_point: 0.0,
             ..Default::default()
         };
+        ctx.market.budget = self.st.shop_budget.max(1.0);
         self.brain_busy = true;
         let svc = self.svc.clone();
+        let league = self.league_name.clone().filter(|_| !ctx.ssf);
         let rx = bg(move || {
+            ctx.market.prices = league.and_then(|l| crate::prices::known(&l));
             ctx.gold_per_point = svc.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level()));
             crate::brain::think(&svc, &req, &a, &ctx).map_err(|e| format!("{e:#}"))
         });
@@ -605,6 +624,7 @@ impl Store {
                     Ok(p) => {
                         s.plan_tries = 0;
                         s.brain = Some(Arc::new(p));
+                        s.offers_into_plan();
                     }
                     Err(e) => {
                         crate::logfile::log(format!("plan: {e}"));

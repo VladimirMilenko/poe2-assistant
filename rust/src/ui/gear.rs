@@ -12,6 +12,7 @@ use super::*;
 use crate::assess::*;
 use crate::assess::list;
 use crate::brain::{Step, StepKind};
+use crate::craftplan::on_worn;
 use crate::engine::SLOTS;
 use crate::model::{Analysis, ItemSummary};
 use crate::shop::Buy;
@@ -100,11 +101,11 @@ fn buy_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: b
         .flex_wrap()
         .gap_y(px(S8))
         .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)))
-        .child(row().flex_none().gap(px(S16)).child(body(crate::trade::price_words(b.price, "exalted")).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session)))
+        .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session)))
 }
 
-/// Upgrades found on trade for one slot: biggest gain first.
-fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool) -> Div {
+/// Upgrades found on trade for one slot: the `n` biggest gains.
+pub(super) fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool, n: usize) -> Div {
     let url = f.url.clone();
     let head = if f.buys.is_empty() {
         format!("Nothing better for sale under {} exalted. The app tried the {} best of {}.", trim_num(f.budget), f.tried, f.total)
@@ -114,7 +115,8 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, 
     col()
         .gap(px(S4))
         .child(row().gap(px(S16)).child(small(head).flex_1()).child(link(SharedString::from(format!("fu-open-{slot}")), "See them all").flex_none().on_click(move |_, _, cx| cx.open_url(&url))))
-        .child(rows(f.buys.iter().take(6).enumerate().map(|(i, b)| buy_row(store, b, &format!("fu-{slot}-{i}"), session, false))))
+        .when(f.unpriced > 0, |d| d.child(label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item")))))
+        .child(rows(f.buys.iter().take(n).enumerate().map(|(i, b)| buy_row(store, b, &format!("fu-{slot}-{i}"), session, false))))
 }
 
 impl MainView {
@@ -134,7 +136,7 @@ impl MainView {
         // has a number (and a reason) that holds here
         let first = s.brain.as_ref().and_then(|p| p.steps.first()).filter(|x| x.slot.is_some() && matches!(x.kind, StepKind::Wear | StepKind::Gear));
         let step = |slot: &str| first.filter(|x| x.slot.as_deref() == Some(slot));
-        let up = |slot: &str| step(slot).map(|x| x.gain.clone()).or_else(|| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone()));
+        let up = |slot: &str| step(slot).filter(|x| !on_worn(x)).map(|x| x.gain.clone()).or_else(|| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone()));
         let mut slots: Vec<(&str, Option<Delta>)> = SLOTS
             .iter()
             .copied()
@@ -149,7 +151,7 @@ impl MainView {
             slots.insert(0, x);
         }
         let head = match (first, slots.first()) {
-            (Some(st), _) if st.kind == StepKind::Wear => step_head(&st.title, &st.gain, &sentences(&st.why)),
+            (Some(st), _) if st.kind == StepKind::Wear || on_worn(st) => step_head(&st.title, &st.gain, &sentences(&st.why)),
             (st, Some((slot, Some(d)))) if d.value > 0.03 => {
                 let worn = you.details.items.contains_key(*slot);
                 let most = if worn { "Of everything you wear, this is where the most is to gain." } else { "You wear nothing there yet, so this is where the most is to gain." };
@@ -236,7 +238,7 @@ impl MainView {
                     .gap(px(S4))
                     .child(body(sentences(&st.title)))
                     .when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why))))
-                    .when(st.kind == StepKind::Wear, |d| d.children((!st.how.is_empty()).then(|| how_lines(&st.how, false)))),
+                    .when(st.kind == StepKind::Wear || on_worn(st), |d| d.children((!st.how.is_empty()).then(|| how_lines(&st.how, false)))),
             );
         } else if let Some(st) = s.brain.iter().flat_map(|p| p.steps.iter()).find(|x| x.kind == StepKind::Wear && x.slot.as_deref() == Some(slot)) {
             // a later step: what to wear, without the numbers (they count after the steps before it)
@@ -247,7 +249,7 @@ impl MainView {
             Some(Ok(f)) => {
                 // buying replaces a unique: the gains leave out its skills and unmeasured effects
                 let lost = crate::uniqueloss::for_slot(a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l));
-                d = d.child(slot_find_list(f, slot, store, s.session_present)).children(lost.map(|t| note(Tone::Orange, t)));
+                d = d.child(slot_find_list(f, slot, store, s.session_present, 6)).children(lost.map(|t| note(Tone::Orange, t)));
             }
             None => {}
         }
