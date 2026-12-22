@@ -35,6 +35,13 @@ pub struct OverlayView {
     hover_at: Option<std::time::Instant>,
     was_visible: bool,
     hwnd: isize,
+    /// device pixels per logical pixel, of the screen the card is on
+    scale: f32,
+}
+/// What the window has to do next.
+enum Move {
+    Place((i32, i32, i32, i32)),
+    Hide,
 }
 
 pub fn open(store: Entity<Store>, cx: &mut App) {
@@ -66,17 +73,20 @@ pub fn open(store: Entity<Store>, cx: &mut App) {
 impl OverlayView {
     fn new(store: Entity<Store>, which: Card, hwnd: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        let scale = window.scale_factor();
-        // keep the window on the card: shown where the card belongs, sized to it, hidden when there's no card
+        // keep the window on the card: shown where the card belongs, sized to it, hidden when there's no card.
+        // The window itself is only touched after `update` has returned: Windows reports the new size at once, and gpui drops
+        // that report while the app is in use. The card would then stay painted at its old height, with the rest left blank.
         cx.spawn(async move |this, cx| {
             let mut placed: Option<(i32, i32, i32, i32)> = None;
             loop {
-                cx.background_executor().timer(Duration::from_millis(60)).await;
+                // a card that's up can change its height with any frame
+                cx.background_executor().timer(Duration::from_millis(if placed.is_some() { 16 } else { 60 })).await;
                 let r = this.update(cx, |v, cx| {
+                    let scale = v.scale;
                     // while Windows moves the card, leave the window alone; when it's dropped, remember where
                     if v.drag {
                         if native::left_button_down() {
-                            return;
+                            return None;
                         }
                         v.drag = false;
                         if let (Some((x, y)), Some(p)) = (native::client_origin(v.hwnd), placed) {
@@ -90,7 +100,7 @@ impl OverlayView {
                             });
                             // it's already there: don't move it again over rounding
                             let (x, y) = v.pos(cx);
-                            placed = Some(((x * scale).round() as i32, (y * scale).round() as i32, p.2, p.3));
+                            placed = Some(native::on_screen(((x * scale).round() as i32, (y * scale).round() as i32, p.2, p.3)));
                         }
                     }
                     if v.which == Card::Verdict && native::cursor_over(v.hwnd) {
@@ -99,6 +109,7 @@ impl OverlayView {
                     let want = v.visible(cx);
                     if want != v.was_visible {
                         v.was_visible = want;
+                        *v.rect.borrow_mut() = None; // the last card's size says nothing about this one
                         cx.notify();
                     }
                     // an upgrade flash animates for 1.6 s
@@ -110,44 +121,43 @@ impl OverlayView {
                     match (want, size) {
                         (true, Some((w, h))) if w > 1.0 && h > 1.0 => {
                             let (x, y) = v.pos(cx);
-                            let want_px = ((x * scale).round() as i32, (y * scale).round() as i32, (w * scale).ceil() as i32, (h * scale).ceil() as i32);
-                            if placed != Some(want_px) {
-                                native::place(v.hwnd, want_px);
-                                placed = Some(want_px);
-                            }
+                            let want_px = native::on_screen(((x * scale).round() as i32, (y * scale).round() as i32, (w * scale).ceil() as i32, (h * scale).ceil() as i32));
+                            (placed != Some(want_px)).then_some(Move::Place(want_px))
                         }
                         (true, _) => {
                             // not laid out yet (a hidden window doesn't draw): show it at a default size, it shrinks to the card next tick
-                            if placed.is_none() {
+                            placed.is_none().then(|| {
                                 let (x, y) = v.pos(cx);
-                                let first = ((x * scale).round() as i32, (y * scale).round() as i32, (360.0 * scale) as i32, (120.0 * scale) as i32);
-                                native::place(v.hwnd, first);
-                                placed = Some(first);
                                 cx.notify();
-                            }
+                                Move::Place(((x * scale).round() as i32, (y * scale).round() as i32, (CARD_W * scale) as i32, (120.0 * scale) as i32))
+                            })
                         }
-                        (false, _) => {
-                            if placed.is_some() {
-                                native::hide(v.hwnd);
-                                placed = None;
-                            }
-                        }
+                        (false, _) => placed.map(|_| Move::Hide),
                     }
                 });
-                if r.is_err() {
-                    break;
+                match r {
+                    Ok(Some(Move::Place(to))) => {
+                        native::place(hwnd, to);
+                        placed = Some(to);
+                    }
+                    Ok(Some(Move::Hide)) => {
+                        native::hide(hwnd);
+                        placed = None;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
             }
         })
         .detach();
-        OverlayView { store, which, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: false, hwnd }
+        OverlayView { store, which, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: false, hwnd, scale: window.scale_factor() }
     }
 
     /// A card that isn't tied to a desktop position (screenshots).
     #[cfg(feature = "shots")]
     pub fn preview(store: Entity<Store>, hud: bool, _: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        OverlayView { store, which: if hud { Card::Hud } else { Card::Verdict }, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: true, hwnd: 0 }
+        OverlayView { store, which: if hud { Card::Hud } else { Card::Verdict }, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: true, hwnd: 0, scale: 1.0 }
     }
 
     /// Where the card goes on screen (logical px).
@@ -222,6 +232,52 @@ impl OverlayView {
     }
 }
 
+/// Developer check (`--shots x --overlay-check`): the real overlay windows, far outside the screen, with cards of different
+/// heights one after another. Each time the window, what the UI draws for and the card must have the same size.
+#[cfg(feature = "shots")]
+pub async fn size_check(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
+    store.update(cx, |s, _| {
+        (s.st.hud_pos, s.st.verdict_pos) = (Some((-9000., 40.)), Some((-8000., 40.)));
+        (s.st.hud, s.overlay_visible) = (true, true);
+        (s.check, s.way) = (None, None);
+    });
+    cx.update(|cx| open(store.clone(), cx));
+    let mut fails = 0;
+    let mut heights = std::collections::BTreeSet::new();
+    for (i, lines) in [1usize, 30, 2, 45, 1, 18].into_iter().enumerate() {
+        // every other card comes after the card was away
+        if i % 2 == 0 {
+            store.update(cx, |s, cx| {
+                s.check_failed = None;
+                cx.notify();
+            });
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+        }
+        store.update(cx, |s, cx| {
+            s.check_failed = Some(super::store::Failed { name: "Test item".into(), head: "A card", text: "One line of text that fills it. ".repeat(lines), from_game: true, at: std::time::Instant::now() });
+            cx.notify();
+        });
+        cx.background_executor().timer(Duration::from_millis(600)).await;
+        for w in cx.update(|cx| cx.windows()) {
+            let Some(w) = w.downcast::<OverlayView>() else { continue };
+            let _ = w.update(cx, |v, window, _| {
+                let k = window.scale_factor();
+                let card = v.rect.borrow().map_or(0.0, |b| f32::from(b.size.height) + 2.0);
+                let (drawn, real) = (f32::from(window.viewport_size().height), native::client_height(v.hwnd) as f32 / k);
+                let ok = card > 1.0 && (drawn - card).abs() < 1.5 && (real - card).abs() < 1.5;
+                fails += i32::from(!ok);
+                heights.insert(card as i32);
+                println!("{} {} card {card:.0}, window {real:.0}, drawn for {drawn:.0}", if ok { "OK  " } else { "FAIL" }, if v.which == Card::Hud { "numbers" } else { "item   " });
+            });
+        }
+    }
+    if heights.len() < 5 {
+        println!("FAIL the cards weren't of different heights: {heights:?}");
+        fails += 1;
+    }
+    fails
+}
+
 /// The card: one flat, opaque surface with a hairline edge, so it holds against any scene behind it. The 1 px border is part
 /// of how the window is sized.
 fn panel(width: f32) -> Div {
@@ -244,8 +300,9 @@ impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
         let s = store.read(cx);
-        let _ = window;
-        let root = div().bg(c(BG)).text_color(c(INK)).font_family(text_font());
+        self.scale = window.scale_factor();
+        // the whole window, not only the card: until the window has the card's new height, the rest is the card's colour
+        let root = div().size_full().bg(c(BG)).text_color(c(INK)).font_family(text_font());
         *self.rect.borrow_mut() = None;
         if !self.visible(cx) {
             return root;
@@ -406,6 +463,20 @@ mod native {
             SetWindowPos(h_, HWND_TOPMOST, x - ox, y - oy, w + fw, h + fh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
+    /// Moved up as far as needed so that the card's end isn't below the screen (its start stays visible in any case).
+    #[cfg(windows)]
+    pub fn on_screen((x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        unsafe {
+            let m = MonitorFromPoint(POINT { x: x + w / 2, y: y.saturating_add(8) }, MONITOR_DEFAULTTONULL);
+            let mut i: MONITORINFO = std::mem::zeroed();
+            i.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if m.is_null() || GetMonitorInfoW(m, &mut i) == 0 {
+                return (x, y, w, h);
+            }
+            (x, y.min(i.rcMonitor.bottom - h).max(i.rcMonitor.top.min(y)), w, h)
+        }
+    }
     /// Hand the drag to Windows (as if the title bar was grabbed): smooth, no per-frame work on our side.
     #[cfg(windows)]
     pub fn begin_move(hwnd: isize) {
@@ -436,6 +507,12 @@ mod native {
             }
         }
     }
+    #[cfg(all(windows, feature = "shots"))]
+    pub fn client_height(hwnd: isize) -> i32 {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetClientRect(hwnd as HWND, &mut r) };
+        r.bottom
+    }
     #[cfg(windows)]
     pub fn cursor_over(hwnd: isize) -> bool {
         if hwnd == 0 {
@@ -460,6 +537,10 @@ mod native {
     pub fn init_overlay(_: isize) {}
     #[cfg(not(windows))]
     pub fn place(_: isize, _: (i32, i32, i32, i32)) {}
+    #[cfg(not(windows))]
+    pub fn on_screen(r: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        r
+    }
     #[cfg(not(windows))]
     pub fn hide(_: isize) {}
     #[cfg(not(windows))]

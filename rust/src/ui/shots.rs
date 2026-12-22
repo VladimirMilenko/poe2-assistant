@@ -339,6 +339,13 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
         };
         // wait for the analysis and the plan
         let t0 = Instant::now();
+        if std::env::args().any(|a| a == "--overlay-check") {
+            settle(&store, wait, cx).await;
+            let fails = overlay::size_check(&store, cx).await;
+            println!("{}", if fails == 0 { "OVERLAY OK" } else { "OVERLAY FAILED" });
+            store.update(cx, |s, _| s.svc.pob.kill());
+            std::process::exit(fails);
+        }
         if std::env::args().any(|a| a == "--drill") {
             let fails = drill(&store, cx).await;
             println!("{} in {:.0} s", if fails == 0 { "DRILL OK" } else { "DRILL FAILED" }, t0.elapsed().as_secs_f64());
