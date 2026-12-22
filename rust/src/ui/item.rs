@@ -279,7 +279,7 @@ impl MainView {
         }
         let kept = s.kept().len();
         if kept > 0 {
-            let why = if s.st.history.iter().any(|h| h.waits) { "that aren't right for you yet" } else { "you couldn't wear yet" };
+            let why = if s.st.history.iter().any(|h| h.waits) { "not right for you yet" } else { "you couldn't wear yet" };
             ways.push(action_row("Kept for later", format!("{} {why}.", plural(kept, "item")), quiet("recheck-kept", "Check again").blocked(s.bulk_busy).on_click(on(&store, |s, cx| s.recheck_all_kept(cx)))).into_any_element());
         }
         let ways = rows(ways);

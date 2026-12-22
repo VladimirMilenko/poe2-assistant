@@ -2291,6 +2291,7 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
                 steps.push(craft);
                 // (what you wear just got better: not another one for one fight alone)
                 if !matches!((now, then), (Some(n), Some(t)) if worth(&t, &n) >= 0.03 && lasting(&t, &n) >= 0.03 && crate::boss::holds_up(&t, &n) && crate::maps::keeps_caps(&t, &n)) {
+                    other |= crate::maps::on(); // (what the new one would have brought, the steps after it may count on)
                     continue;
                 }
                 gear_ways(lab, a, cum.last().unwrap(), &mut d, ctx, &mut essences, true)?;
