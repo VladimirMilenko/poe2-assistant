@@ -503,7 +503,7 @@ impl Store {
         let key = a.key.clone();
         let ctx = crate::brain::Context {
             unspent: crate::journey::points_check(&a, &self.st.act, &self.rewards_done()).map_or(0, |p| p.unspent),
-            owned: crate::extras::backpack_items().into_iter().chain(self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").map(|h| h.raw.clone())).collect(),
+            owned: crate::extras::backpack_items().into_iter().chain(self.kept()).collect(),
             ssf: self.ssf_mode(),
             gold_per_point: self.misc.as_ref().map_or(0.0, |m| m.gold_per_point(a.level())),
         };
@@ -1248,18 +1248,22 @@ impl Store {
         let items = crate::extras::backpack_items();
         self.check_many(items, "backpack".into(), cx);
     }
+    /// Items you own that were better than what you wore, but needed a higher level. (Listings copied from the trade site aren't yours.)
+    pub fn kept(&self) -> Vec<String> {
+        self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER" && crate::extras::asking_price(&h.raw).is_none()).map(|h| h.raw.clone()).collect()
+    }
     /// After a level-up: items you kept "for later" that you can now wear.
     fn recheck_kept(&mut self, level: f64, cx: &mut Context<Self>) {
-        let raws: Vec<String> = self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").filter(|h| {
-            self.svc.assistant.gd.read().unwrap().as_ref().and_then(|gd| crate::engine::parse_item(&h.raw, gd)).and_then(|i| i.req_level).map_or(false, |r| r <= level)
-        }).map(|h| h.raw.clone()).collect();
+        let raws: Vec<String> = self.kept().into_iter().filter(|raw| {
+            self.svc.assistant.gd.read().unwrap().as_ref().and_then(|gd| crate::engine::parse_item(raw, gd)).and_then(|i| i.req_level).map_or(false, |r| r <= level)
+        }).collect();
         if !raws.is_empty() {
             self.check_many(raws, "kept".into(), cx);
         }
     }
     /// All items you kept for later, re-checked now.
     pub fn recheck_all_kept(&mut self, cx: &mut Context<Self>) {
-        let raws: Vec<String> = self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").map(|h| h.raw.clone()).collect();
+        let raws = self.kept();
         self.check_many(raws, "kept".into(), cx);
     }
 

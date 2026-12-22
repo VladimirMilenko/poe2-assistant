@@ -44,6 +44,16 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
             None => a("Your call", INK, f.line.clone(), true),
         };
     }
+    // someone else's item, copied from the trade site
+    if let Some(p) = crate::extras::asking_price(&ch.raw) {
+        return match v.kind {
+            VerdictKind::BigUpgrade | VerdictKind::Upgrade => a("An upgrade", GOOD, format!("Better than {than}. It costs {p}."), true),
+            VerdictKind::KeepForLater => a("Not yet", INK, format!("Better than {than}, but you need level {}. It costs {p}.", v.req_level), true),
+            VerdictKind::Sidegrade => a("Don't buy it", SOFT, format!("No real difference from {than}, and it costs {p}."), false),
+            VerdictKind::CantUse => a("Don't buy it", SOFT, format!("It can't go in your {slot} slot."), false),
+            VerdictKind::Downgrade => a("Don't buy it", SOFT, format!("Worse than {than}, and it costs {p}."), false),
+        };
+    }
     match v.kind {
         VerdictKind::BigUpgrade | VerdictKind::Upgrade => {
             let line = match &worn {
@@ -78,9 +88,13 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
     a("Leave it", SOFT, format!("{worse} {tail}"), false)
 }
 /// The answer of a past check, inside a line of text.
-fn short_answer(k: Option<VerdictKind>, slot: &str) -> &'static str {
+fn short_answer(k: Option<VerdictKind>, slot: &str, raw: &str) -> &'static str {
     let flask = slot.starts_with("Flask") || slot.starts_with("Charm");
+    let listed = !flask && crate::extras::asking_price(raw).is_some();
     match k {
+        Some(VerdictKind::BigUpgrade | VerdictKind::Upgrade) if listed => "An upgrade",
+        Some(VerdictKind::KeepForLater) if listed => "Not yet",
+        Some(VerdictKind::Sidegrade | VerdictKind::Downgrade) if listed => "Don't buy it",
         // (checked before the app could compare them)
         Some(VerdictKind::CantUse) | None if flask => "Your call",
         Some(VerdictKind::BigUpgrade | VerdictKind::Upgrade) if flask => "Use it",
@@ -251,7 +265,7 @@ impl MainView {
         if s.st.use_account {
             ways.push(action_row("Your backpack", "Everything your character carried at the last update.", quiet("scan-bag", "Check it all").blocked(s.bulk_busy).on_click(on(&store, |s, cx| s.scan_backpack(cx)))).into_any_element());
         }
-        let kept = s.st.history.iter().filter(|h| h.verdict == VerdictKind::KeepForLater.code()).count();
+        let kept = s.kept().len();
         if kept > 0 {
             ways.push(action_row("Kept for later", format!("{} you couldn't wear yet.", plural(kept, "item")), quiet("recheck-kept", "Check again").blocked(s.bulk_busy).on_click(on(&store, |s, cx| s.recheck_all_kept(cx)))).into_any_element());
         }
@@ -272,7 +286,7 @@ impl MainView {
             let mut days: Vec<(String, Vec<Stateful<Div>>)> = vec![];
             for (i, e) in before.iter().take(n).enumerate() {
                 let raw = e.raw.clone();
-                let r = item_row(s, ("hist", i).into(), &e.name, &e.slot, cap(&slot_of(&e.name, &e.slot)), Some(short_answer(VerdictKind::from_code(&e.verdict), &e.slot)), &e.impact).on_click(on(&store, move |s, cx| s.check_item(raw.clone(), false, cx)));
+                let r = item_row(s, ("hist", i).into(), &e.name, &e.slot, cap(&slot_of(&e.name, &e.slot)), Some(short_answer(VerdictKind::from_code(&e.verdict), &e.slot, &e.raw)), &e.impact).on_click(on(&store, move |s, cx| s.check_item(raw.clone(), false, cx)));
                 let d = day(e.at);
                 match days.last_mut() {
                     Some((k, v)) if *k == d => v.push(r),

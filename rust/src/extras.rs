@@ -206,6 +206,14 @@ pub fn backpack_items() -> Vec<String> {
     ["inventory", "rucksack"].iter().flat_map(|k| ch[*k].as_array().cloned().unwrap_or_default()).filter(|it| it["inventoryId"].as_str().map_or(true, |i| i == "MainInventory" || i == "Rucksack" || i.is_empty())).filter_map(|it| api_item_text(&it)).collect()
 }
 
+/// What the seller asks, when the text was copied from a trade listing ("Note: ~b/o 30 divine" → "30 divine"). Such an item
+/// isn't yours. (Or it's in your own shop, and then you don't mean to wear it either.)
+pub fn asking_price(raw: &str) -> Option<String> {
+    let note = raw.lines().find_map(|l| l.trim().strip_prefix("Note:"))?.trim();
+    let p = ["~b/o", "~price"].iter().find_map(|k| note.strip_prefix(k))?.trim();
+    (!p.is_empty()).then(|| p.to_string())
+}
+
 /// Several pasted items → one text each (each Ctrl+C copy starts with "Item Class:" or "Rarity:").
 pub fn split_items(text: &str) -> Vec<String> {
     let text = text.replace('\r', "");
@@ -540,6 +548,12 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asking_prices() {
+        assert_eq!(super::asking_price("Rarity: Rare\nGale Core\n--------\nNote: ~b/o 30 divine\n").as_deref(), Some("30 divine"));
+        assert_eq!(super::asking_price("Rarity: Rare\nGale Core\nNote: for my alt"), None);
+        assert_eq!(super::asking_price("Rarity: Rare\nGale Core"), None);
+    }
     use super::*;
     #[test]
     fn act_from_area_code() {

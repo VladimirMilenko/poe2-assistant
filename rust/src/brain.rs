@@ -996,6 +996,45 @@ fn wear(lab: &mut Lab, on: &Change, now: &Stats, level: f64, texts: &[String]) -
     Ok(out)
 }
 
+/// Items you own that beat what you wear (after everything in `on`), but need a higher level. Knowing that saves a purchase.
+fn waiting(lab: &mut Lab, a: &Analysis, on: &Change, now: &Stats, texts: &[String], gear: &mut [Draft]) -> anyhow::Result<Vec<Insight>> {
+    let level = a.level();
+    let mut best: BTreeMap<String, (f64, crate::model::ItemSummary, Stats)> = BTreeMap::new();
+    for raw in texts.iter().take(60) {
+        let raw = raw.replace('\r', "");
+        let c = lab.svc.assistant.compare(&lab.key, &raw)?;
+        lab.evals += c.results.len();
+        if c.error.is_some() || c.item.req.level <= level || c.item.req.level > level + 20.0 {
+            continue;
+        }
+        for r in c.results.iter().filter(|r| r.valid) {
+            if let Some(s) = lab.one(on, &Change::item(&r.slot, &raw))? {
+                let v = worth(&s, now);
+                if v >= 0.08 && best.get(&r.slot).map_or(true, |b| v > b.0) {
+                    best.insert(r.slot.clone(), (v, c.item.clone(), s));
+                }
+            }
+        }
+    }
+    let mut v: Vec<_> = best.into_iter().collect();
+    v.sort_by(|x, y| y.1 .0.total_cmp(&x.1 .0));
+    let mut names: HashSet<String> = HashSet::new();
+    Ok(v.into_iter()
+        .filter(|x| names.insert(x.1 .1.name.clone())) // a ring counts for one hand
+        .take(2)
+        .map(|(slot, (_, i, s))| {
+            let d = crate::assess::delta(&s, now);
+            let (n, lv, word) = (i.display_name(), i.req.level, slot_word(&slot, Some(&i.ty)));
+            let gives = if d.dps_pct >= d.ehp_pct { format!("{:.0}% more damage", d.dps_pct) } else { format!("{:.0}% more tankiness", d.ehp_pct) };
+            if let Some(g) = gear.iter_mut().find(|g| lv - level <= 6.0 && g.step.slot.as_deref() == Some(slot.as_str())) {
+                let own = format!("You already have {n} for level {lv:.0}, so don't spend much here.");
+                g.step.note = Some(match g.step.note.take() { Some(x) => format!("{own} {x}"), None => own });
+            }
+            Insight { title: format!("Keep {n} for level {lv:.0}"), text: format!("It beats the {word} you wear: {gives}. You're {:.0} level{} away.", (lv - level).ceil(), if lv - level > 1.0 { "s" } else { "" }) }
+        })
+        .collect())
+}
+
 /// PoB text of the realistic rare the item engine suggests (as in engine::analyze: rolls at 70% of their range).
 fn ideal_text(i: &IdealItem, level: f64, skip: Option<usize>) -> String {
     let mut l = vec!["Rarity: RARE".to_string(), "Realistic Rare".into(), i.base.n.clone(), format!("Item Level: {}", level as i64)];
@@ -1147,10 +1186,11 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     let alone = plan_respec_and_next(lab, &mut tree, ctx, &mut st, &mut out, unspent == 0, has_plan, &skill)?;
     mark(lab, "respec, next");
     plan_gear(lab, a, ctx, &st, &mut out)?;
+    let waits = waiting(lab, a, &Change::default(), &base, &ctx.owned, &mut out.find)?;
     mark(lab, "gear");
 
     let (mut plan, cases) = assemble(lab, a, &base, out, ctx.ssf)?;
-    plan.insights = insights(a, &plan.now, &tree, &alone, &skill);
+    plan.insights = waits.into_iter().chain(insights(a, &plan.now, &tree, &alone, &skill)).take(4).collect();
     plan.evals = lab.evals;
     plan.ms = lab.t0.elapsed().as_millis() as u64;
     mark(lab, "done");
@@ -1398,7 +1438,6 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
                 u.ty.clone()
             }
         };
-        how.extend(gives_up(a, &slot));
         let word = slot_word(&slot, Some(&ty));
         let title = match &t {
             Target::Unique(u) => format!("Get {}, your build's {word}", u.display_name()),
@@ -1406,6 +1445,7 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
             _ => format!("Find {}", if plural(&word) { word.clone() } else { article(&word) }),
         };
         let mut d = draft(format!("gear-{slot}"), StepKind::Gear, Cost::Find, Tab::Gear, title, String::new(), how, c);
+        d.step.note = gives_up(a, &slot).map(|t| t + ".");
         d.step.slot = Some(slot);
         out.find.push(d);
     }

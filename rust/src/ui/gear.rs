@@ -140,7 +140,7 @@ impl MainView {
         let head = match (steps.first(), slots.first()) {
             (Some(st), _) if st.kind == StepKind::Wear => step_head(&st.title, &st.gain, &sentences(&st.why)),
             (st, Some((slot, Some(d)))) if d.value > 0.03 => {
-                let why = st.map(|x| sentences(&x.why)).unwrap_or_else(|| "Of everything you wear, this is where the most is to gain.".into());
+                let why = st.map(|x| sentences(&x.why)).filter(|w| !w.is_empty()).unwrap_or_else(|| "Of everything you wear, this is where the most is to gain.".into());
                 page_head(says(&[(format!("{} would give ", better(slot)), INK), (best_gain(d), GOOD)]), why)
             }
             _ => page_head(lead("Your gear is in good shape"), "Nothing you could easily find would be much better."),
