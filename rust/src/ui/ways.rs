@@ -15,7 +15,11 @@ use crate::shop::SlotFind;
 
 /// A step that asks for a rare which isn't there yet: its own gain is that of an ideal one.
 pub fn looks_for_rare(s: &Step) -> bool {
-    s.kind == StepKind::Gear && !on_worn(s) && s.title.starts_with("Find")
+    s.kind == StepKind::Gear && !on_worn(s) && (s.title.starts_with("Find") || only_craft(s))
+}
+/// One you said you can't get: what's left is to make it.
+fn only_craft(s: &Step) -> bool {
+    s.id.starts_with("make-")
 }
 /// There's a way to get the item that you can start on: making one, or buying (unless nothing was for sale).
 pub fn can_start(ways: &[Way]) -> bool {
@@ -95,12 +99,16 @@ fn stat_names(line: &str) -> Vec<String> {
     };
     parts.iter().map(name).collect()
 }
-/// "Look for a Bombard Crossbow with these, most useful first:" and the stats after it, as one sentence. Returns the lines to
+/// "Look for a Bombard Crossbow with these, most useful first:" (or "The best stats it can have, …", for one to make) and the stats
+/// after it, as one sentence. Returns the lines to
 /// show, and the exact stats that were left out of them.
 pub fn shorter(how: &[String]) -> (Vec<String>, Vec<String>) {
-    let look = |h: &String| h.strip_prefix("Look for ")?.split_once(" with these, most useful first").map(|x| x.0.to_string());
+    let look = |h: &String| match h.split_once(", most useful first")?.0 {
+        "The best stats it can have" => Some("Good stats on it:".to_string()),
+        h => h.strip_suffix(" with these").filter(|h| h.starts_with("Look for ")).map(|h| format!("{h} with")),
+    };
     let Some((at, what)) = how.iter().enumerate().find_map(|(i, h)| Some((i, look(h)?))) else { return (how.to_vec(), vec![]) };
-    let end = how[at + 1..].iter().position(|h| h.starts_with("Take ")).map_or(how.len(), |n| at + 1 + n);
+    let end = how[at + 1..].iter().position(|h| h.starts_with("Take ") || h.starts_with("When you have it")).map_or(how.len(), |n| at + 1 + n);
     let stats = &how[at + 1..end];
     let mut names: Vec<String> = vec![];
     for n in stats.iter().filter(|s| !s.starts_with("Also good")).flat_map(|s| stat_names(s)) {
@@ -108,7 +116,7 @@ pub fn shorter(how: &[String]) -> (Vec<String>, Vec<String>) {
             names.push(n);
         }
     }
-    let line = format!("Look for {what} with {}.", list(&names));
+    let line = format!("{what} {}.", list(&names));
     (how[..at].iter().cloned().chain([line]).chain(how[end..].iter().cloned()).collect(), stats.to_vec())
 }
 
@@ -147,6 +155,7 @@ pub fn how_to_get(s: &Step) -> String {
         Some(ex) => format!("For sale for {} exalted", trim_num(ex)),
         None if best.map_or(false, |w| w.gain.is_none()) => NOTHING.into(),
         None => match (has(WayKind::CraftNew), has(WayKind::Buy)) {
+            (true, _) if only_craft(s) => "Takes currency",
             (true, true) => "Craft or buy one",
             (false, true) => "Buy one, or find it",
             (true, false) => "Craft one, or find it",
@@ -315,6 +324,9 @@ mod tests {
         }
         let s = better(&[&make, &orb]);
         assert_eq!((said(&s), how_to_get(&s)), ((Some(7.0), false, Some("roughly 1 in 8 times".into()), false), "Craft one, or find it".into()));
+        // you can't get one: it's made or nothing, and making it isn't certain
+        let s = Step { id: "make-Belt".into(), ..step("Craft a better belt", vec![make.clone(), orb.clone()]) };
+        assert_eq!((said(&s), how_to_get(&s)), ((Some(7.0), false, Some("roughly 1 in 8 times".into()), false), "Takes currency".into()));
         let s = better(&[&sold, &make]);
         assert_eq!((said(&s), how_to_get(&s)), ((Some(64.0), false, None, false), "For sale for 6 exalted".into()));
         let s = better(&[&orb, &none]);
@@ -335,6 +347,11 @@ mod tests {
         assert_eq!(exact, how[1..5].to_vec());
         let how = l(&["Take the jewel socket", "Look for a Sapphire with these, most useful first:", "6% of Damage is taken from Mana before Life", "8–12% increased Elemental Damage", "Also good: 8–12% increased Cold Damage"]);
         assert_eq!(shorter(&how).0, l(&["Take the jewel socket", "Look for a Sapphire with damage taken from mana before life and elemental damage."]));
+        // one point away, and its jewel comes first
+        let how = l(&["Look for a Sapphire with these, most useful first:", "6% of Damage is taken from Mana before Life", "8–12% increased Elemental Damage", "When you have it, take the jewel socket and put it in"]);
+        assert_eq!(shorter(&how), (l(&["Look for a Sapphire with damage taken from mana before life and elemental damage.", "When you have it, take the jewel socket and put it in"]), how[1..3].to_vec()));
+        let how = l(&["The best stats it can have, most useful first:", "17–19% increased Attack Speed", "+30–39 to maximum Life"]);
+        assert_eq!(shorter(&how), (l(&["Good stats on it: attack speed and maximum life."]), how[1..].to_vec()));
         for (line, name) in [
             ("+27–38 to Evasion Rating and 21–26% increased Evasion Rating", "evasion rating|evasion rating"),
             ("Adds 9–11 to 14–17 Fire damage to Attacks", "fire damage"),

@@ -418,7 +418,7 @@ fn upkeep(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
         let uses = ((20.0 - w.quality) / match w.rarity.as_str() { "NORMAL" => 5.0, "MAGIC" => 2.0, _ => 1.0 }).ceil();
         if let Some(s) = res.next().flatten().filter(|s| worth(s, q.now) >= BETTER) {
             let how = format!("Use {c}s on it until its quality is 20%. That takes about {uses:.0}.{}", if uses > 5.0 { " Each one adds little to an item like this." } else { "" });
-            out.push(sure(q, format!("Raise the quality of your {}", w.name), vec![how], &s, q.cost(&[(c, uses)]), t));
+            out.push(sure(q, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, q.cost(&[(c, uses)]), t));
         }
     }
     let replaces = keep.is_empty() && !w.runes.is_empty();
@@ -437,7 +437,7 @@ fn upkeep(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
             how.push(if w.runes.len() > 1 { "The runes in it now are lost.".into() } else { format!("The {} in it now is lost.", w.runes[0]) });
         }
         let price = q.cost(&[(*name, fill as f64), ("Artificer's Orb", orbs as f64)][..if orbs > 0 { 2 } else { 1 }]);
-        out.push(sure(q, format!("Put {put} in your {}", w.name), how, &s, price, text));
+        out.push(sure(q, format!("Put {put} in your {}", called(&w.name)), how, &s, price, text));
     }
     Ok(out)
 }
@@ -465,7 +465,7 @@ fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
                 how.push("First use an Orb of Augmentation on it: it has room for one more stat.".to_string());
             }
             how.push(format!("Use {} on it. It becomes rare, keeps its stats, and always gets: {}.", article(&e.name), stat(a)));
-            out.push(sure(q, format!("Use {} on your {}", article(&e.name), w.name), how, &s, q.cost(&[(&e.name, 1.0)]), text));
+            out.push(sure(q, format!("Use {} on your {}", article(&e.name), called(&w.name)), how, &s, q.cost(&[(&e.name, 1.0)]), text));
         }
     }
     let (orb, free, what) = match (magic, free) {
@@ -481,7 +481,7 @@ fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
     }
     if let Some((chance, gain)) = one_more(q, &all, try_on, &|a| w.plus(a))?.filter(|x| x.0 >= LEAST) {
         let how = vec![format!("{what} At worst that's a stat that does nothing for you.")];
-        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), w.name), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]) }, item: None, typical: None });
+        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), called(&w.name)), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]) }, item: None, typical: None });
     }
     Ok(out)
 }
@@ -496,7 +496,7 @@ fn rare_from_white(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>>
     let good = odds(&res.iter().map(|s| q.value(s)).collect::<Vec<_>>(), &vec![1.0; res.len()]).filter(|o| o.0 >= LEAST);
     Ok(good.map(|(chance, i)| {
         let how = vec!["It becomes rare with four random stats. It has none now, so there's nothing to lose.".into()];
-        Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use an Orb of Alchemy on your {}", w.name), how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(&[("Orb of Alchemy", 1.0)]) }, item: None, typical: None }
+        Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use an Orb of Alchemy on your {}", called(&w.name)), how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(&[("Orb of Alchemy", 1.0)]) }, item: None, typical: None }
     }))
 }
 fn with_lines(raw: &str, lines: &[String]) -> String {
@@ -526,7 +526,7 @@ fn one_tier_up(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     let res = try_on(&ups.iter().map(|u| u.1.clone()).collect::<Vec<_>>())?;
     let Some(((next, text), Some(s))) = ups.into_iter().zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1))).filter(|b| q.value(&b.1) >= BETTER) else { return Ok(None) };
     let how = vec![format!("Use {} on it and pick the stat that becomes: {}.", article(tool), stat(next)), "Then upgrade it at the Reforging Bench. Sanguar only drops in acts 1 and 2.".into()];
-    Ok(Some(sure(q, format!("Raise a stat on your {} with {}", w.name, article(tool)), how, &s, q.cost(&[(tool, 1.0)]), text)))
+    Ok(Some(sure(q, format!("Raise a stat on your {} with {}", called(&w.name), article(tool)), how, &s, q.cost(&[(tool, 1.0)]), text)))
 }
 /// The line that makes up the difference between a stat's value now and the middle of a higher tier.
 fn raised(now: &str, tier: &str) -> Option<String> {
@@ -624,6 +624,10 @@ fn make_new(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
 }
 
 // ───────── words, and what the trade site said ─────────
+/// "The Smiling Knight" → "your Smiling Knight".
+fn called(name: &str) -> &str {
+    name.strip_prefix("The ").unwrap_or(name)
+}
 
 fn number(n: usize) -> String {
     ["no", "one", "two", "three", "four"].get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string())

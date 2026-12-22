@@ -436,6 +436,17 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         s.follow_act();
         let back = s.st.act == "endgame" && s.st.campaign_done.contains("a3-silverfist") && s.st.acts.get(other).map_or(false, |r| r.act == "3");
         check(back, "back to the first one: its act comes back");
+        // the other one is played in the game while the app shows this one
+        s.st.act = "2".into();
+        let plays = |s: &mut Store, who: &str, cx: &mut Context<Store>| {
+            s.svc.log.status.lock().unwrap().character = Some(who.into());
+            s.on_event(crate::service::Event::AreaLevel(47, "G4_1".into()), cx);
+        };
+        plays(s, other, cx);
+        let theirs = s.st.act == "2" && s.st.acts.get(other).map_or(false, |r| r.act == "4");
+        plays(s, "A friend", cx);
+        check(theirs && s.st.act == "4", "an act another of your characters reaches is that one's, and a friend who levels up changes nothing");
+        s.svc.log.status.lock().unwrap().character = None;
         s.svc.account.set_poe(serde_json::json!({ "character": other }));
         s.follow_act();
         cx.notify();

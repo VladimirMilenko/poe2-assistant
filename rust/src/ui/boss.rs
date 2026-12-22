@@ -17,10 +17,18 @@ impl Store {
         }
         self.svc.account.poe().character.or_else(|| crate::config::stored_character().map(|c| c.name)).unwrap_or_default()
     }
+    /// The game's log is about another character of yours than the one the app shows. (It names whoever levels up near you, so a
+    /// name that isn't one of yours says nothing.)
+    pub(super) fn someone_else(&self) -> Option<String> {
+        let who = self.svc.log.status.lock().unwrap().character.clone()?;
+        let yours = self.chars.iter().any(|c| c.name == who) || self.st.acts.contains_key(&who);
+        Some(who).filter(|w| yours && !self.boss_who.is_empty() && *w != self.boss_who)
+    }
     /// With the area the game's log last named, also when the app wasn't running then.
     fn boss_progress(&self) -> Progress {
         let mut p = self.st.bosses.get(&self.boss_who).cloned().unwrap_or_default();
-        if let Some(c) = self.svc.log.status.lock().unwrap().area_code.clone() {
+        let area = self.svc.log.status.lock().unwrap().area_code.clone();
+        if let Some(c) = area.filter(|_| self.someone_else().is_none()) {
             p.area = c;
         }
         p

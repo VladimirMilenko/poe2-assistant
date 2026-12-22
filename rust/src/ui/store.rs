@@ -1360,9 +1360,22 @@ impl Store {
 
     // ───────── acts (from the game log) ─────────
 
-    fn on_area_code(&mut self, code: &str, _area_level: u32, cx: &mut Context<Self>) {
+    fn on_area_code(&mut self, code: &str, area_level: u32, cx: &mut Context<Self>) {
         let act = if code.starts_with("Map") { Some(7) } else { crate::extras::act_of_area(code) };
-        self.boss_area(code, _area_level, cx);
+        // you play another character than the one shown here: it's that one that got on
+        if let Some(who) = self.someone_else() {
+            self.st.bosses.entry(who.clone()).or_default().enter(code, area_level);
+            if let Some(act) = act {
+                if let Some(r) = self.st.acts.get_mut(&who).filter(|r| act > crate::journey::act_num(&r.act)) {
+                    r.act = act_word(act);
+                }
+                let level = self.svc.log.status.lock().unwrap().level.unwrap_or(0);
+                self.st.journal.add_act(&who, act, now_ms(), level);
+            }
+            self.st.save();
+            return;
+        }
+        self.boss_area(code, area_level, cx);
         let Some(act) = act else { return };
         let who = self.svc.log.status.lock().unwrap().character.clone().or_else(|| self.svc.account.poe().character).unwrap_or_default();
         let level = self.analysis.as_ref().map(|a| a.level()).unwrap_or(self.st.level) as u32;

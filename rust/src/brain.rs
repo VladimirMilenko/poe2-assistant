@@ -1941,6 +1941,11 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
         }
         if d.wish.as_ref().map_or(false, |w| w.items != d.change.items) {
             other = true;
+            // it was picked for the best there could be: what you can really expect has to be worth it too
+            let on = cum.last().unwrap().clone();
+            if !matches!((lab.one(&on, &none)?, lab.one(&on, &d.change)?), (Some(n), Some(t)) if worth(&t, &n) >= 0.01 && !breaks(&t, &n) && !crate::assess::phrases(&crate::assess::delta(&t, &n), true).0.is_empty()) {
+                continue;
+            }
         } else if other && d.step.cost != Cost::Free {
             let on = cum.last().unwrap().clone();
             if !matches!((lab.one(&on, &none)?, lab.one(&on, &d.change)?), (Some(n), Some(t)) if worth(&t, &n) > -0.005 && !breaks(&t, &n)) {
