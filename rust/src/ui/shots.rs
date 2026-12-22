@@ -3,7 +3,8 @@
 //!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
 //!   --state noplan|loading|error|new|many|ready|full|offer|nothing|looking|advice   other situations (advice = things turned down and how steps
 //!       turned out; full = made-up search results, alerts, a chat and
-//!       saved setups; offer = the trade site answered for two steps of the plan, nothing = with nothing better, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
+//!       saved setups; way = maps, resistances first or more damage: the two rows; way-resistances | way-damage = one chosen; way-long = the longest
+//!       numbers; way-soon = the rows before the other plan is there; maps-first|maps-gateway|maps-short|maps-far|maps-ask|maps-done = the next place; offer = the trade site answered for two steps of the plan, nothing = with nothing better, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
 //!   --item file.txt   the item to check (else the last one copied)
 //!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
@@ -21,6 +22,25 @@ use crate::assess::Tab;
 
 /// Extra scroll applied to the page content while capturing (px).
 pub static SCROLL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Made-up outcomes for the choice on Home, so its pictures need no second plan.
+pub fn choice() -> Option<super::boss::MapChoice> {
+    use crate::maps::{Choice, Outcome, Outcomes};
+    let state = arg("--state")?;
+    let of = |resist, damage, tanky| Outcome { resist, limit: [75.0; 3], damage, tanky, finds: true };
+    let (mut resistances, mut damage) = (of([75.0; 3], 942.0, 6120.0), of([33.0, 25.0, -27.0], 1961.0, 5300.0));
+    if state == "way-long" {
+        (resistances, damage) = (of([75.0, 50.0, -28.0], 4_180_455.0, 112_480.0), of([-60.0; 3], 8_504_113.0, 105_306.0));
+    }
+    let (chosen, open) = match state.as_str() {
+        "way" | "way-long" => (None, true),
+        "way-soon" => (Some(Choice::Damage), true),
+        "way-resistances" => (Some(Choice::Resistances), false),
+        "way-damage" => (Some(Choice::Damage), false),
+        _ => return None,
+    };
+    Some(super::boss::MapChoice { chosen, open, both: (state != "way-soon").then_some(Outcomes { resistances, damage }) })
+}
 
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
@@ -138,7 +158,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             // (the uniques were looked for with other gear on)
             s.got_uniques(&owner, String::new(), Ok(vec![uniq("Thief's Torment", "Prismatic Ring", "Ring 2", "damage +4%, tankiness +31%", Some((3.0, "exalted".into()))), uniq("Wanderlust", "Wrapped Sandals", "Boots", "tankiness +6%, movement +5%", None)]), cx);
             s.update.status = Some(Ok(crate::update::Status { current: "fe64d19".into(), latest: "4ca8cb2".into(), available: true }));
-            s.area_level = Some(42);
+            (s.area_level, s.area_code) = (Some(42), Some("G3_14".into()));
             s.st.journal.deaths.insert(0, crate::journey::DeathEntry { at: crate::account::now_ms() - 180_000, area: "The Dreadnought".into(), area_level: Some(42), level: 37.0, cause: vec!["Your fire resistance is 16%: fire hits did three times the damage they should.".into()] });
             // the plan's points on the real tree, and two passives of yours as if the build didn't have them
             if let (Some(a), Some(b)) = (s.analysis.as_mut().map(Arc::make_mut), s.brain.as_mut().map(Arc::make_mut)) {
@@ -237,6 +257,46 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             (s.analysis, s.brain, s.check) = (None, None, None);
             s.st = crate::config::AppState::default();
         }
+        // the character of a player who just got to maps: what the plan is for, and what it does for the resistances
+        way if way.starts_with("way") || way.starts_with("maps") => {
+            let caps = !matches!(way, "way-damage" | "way-soon");
+            s.st.act = "endgame".into();
+            let maps = Some(crate::maps::Maps { level: 69, caps });
+            let set = |st: &mut crate::model::Stats, res: [f64; 3]| ["Fire", "Cold", "Lightning"].iter().zip(res).for_each(|(e, r)| drop(st.0.insert(format!("{e}Resist"), r)));
+            let fine = matches!(way, "maps-gateway" | "maps-far" | "maps-done");
+            let now = if fine { [75.0; 3] } else { [-2.0, 7.0, -6.0] };
+            if let Some(a) = s.analysis.as_mut().map(Arc::make_mut) {
+                a.maps = maps;
+                if let Some(y) = a.you.as_mut() {
+                    set(&mut y.state.stats, now);
+                    if fine {
+                        ["Physical", "Fire", "Cold", "Lightning", "Chaos"].iter().zip([2310.0, 5120.0, 4870.0, 5300.0, 1900.0]).for_each(|(t, h)| drop(y.state.stats.0.insert(format!("{t}MaximumHitTaken"), h)));
+                    }
+                }
+            }
+            if let Some(p) = s.brain.as_mut().map(Arc::make_mut) {
+                p.maps = maps;
+                set(&mut p.now, now);
+                set(&mut p.full, if caps { [75.0; 3] } else { [33.0, 25.0, -27.0] });
+            }
+            let who = s.boss_who.clone();
+            let p = s.st.bosses.entry(who).or_default();
+            *p = Default::default();
+            p.trail.choice = choice().and_then(|c| c.chosen);
+            let key = |id: &str| crate::boss::all().iter().find(|b| b.area_id == id).map(crate::boss::Boss::key);
+            match way {
+                "maps-first" => p.trail.fresh = true,
+                "maps-ask" => p.seen = vec![("MapUniqueReactor_01".into(), 69)],
+                // someone who dies in tier 15 maps, before the boss with the longest text
+                "maps-far" => {
+                    p.past = ["MapUniqueReactor_01", "MapUniqueReactor_03", "MapUberBoss_IronCitadel_Quest", "MapUberBoss_StoneCitadel_Quest", "MapUberBoss_Monolith", "MapMothersoul_Male_Quest"].iter().filter_map(|a| key(a)).collect();
+                    (p.trail.through, p.trail.deaths) = (76, vec![(crate::account::now_ms() - 60_000, 79), (crate::account::now_ms() - 900_000, 79)]);
+                }
+                "maps-done" => p.past = crate::boss::all().iter().filter(|b| b.act == 7).map(crate::boss::Boss::key).collect(),
+                _ => {}
+            }
+            (s.area_level, s.area_code) = (Some(72), Some("MapSteamingSprings".into()));
+        }
         "ready" => s.st.filter.enabled = true,
         "getting" | "nogetting" => {
             stage(s, "new", cx);
@@ -251,7 +311,7 @@ async fn settle(store: &Entity<Store>, secs: u64, cx: &mut AsyncApp) -> bool {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(secs) {
         cx.background_executor().timer(Duration::from_millis(100)).await;
-        if store.read_with(cx, |s, _| !s.busy && !crate::update::missing() && !s.brain_busy && !s.checking && !s.bulk_busy) {
+        if store.read_with(cx, |s, _| !s.busy && !crate::update::missing() && !s.brain_busy && !s.thinking_of_other() && !s.checking && !s.bulk_busy) {
             return true;
         }
     }

@@ -4,6 +4,7 @@ use gpui_kit::component::button::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::boss::MapChoice;
 use super::tabs::on;
 use super::view::{ago, MainView};
 use super::ways::{can_start, how_to_get, looks_for_rare, shorter, For, Promise};
@@ -11,6 +12,7 @@ use super::*;
 use crate::assess::{build_advice, fmt_num, health_checks, Advice, Tab};
 use crate::brain::{BrainPlan, Cost, Step, StepKind};
 use crate::combat::{dps_of, ehp_of};
+use crate::maps::Choice;
 use crate::model::Analysis;
 
 /// One thing to do, from the plan or from the tips.
@@ -165,6 +167,9 @@ pub fn better(slot: &str, worn: bool) -> String {
 
 /// The page's sentence and the line under it.
 fn headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
+    if let Some(h) = crate::mapwords::headline(p) {
+        return (h.was.map(|w| (w, SOFT)).into_iter().chain([(h.says, INK)]).collect(), h.note);
+    }
     let (says, note) = plain_headline(p);
     match &p.boss {
         Some(f) => super::boss::headline(p, f, says, note),
@@ -204,6 +209,26 @@ fn plain_headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
         note += " Each gain counts on top of the steps before it.";
     }
     (says, note)
+}
+
+/// After the choice between resistances and damage moved the page, for how long it takes no clicks.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn map_choice(s: &Store) -> Option<MapChoice> {
+    #[cfg(feature = "shots")]
+    if let Some(c) = super::shots::choice() {
+        return Some(c);
+    }
+    s.map_choice()
+}
+/// What you chose, and the way back.
+fn way_taken(w: &MapChoice, store: &Entity<Store>) -> Div {
+    row().flex_wrap().gap_y(px(0.)).child(small(crate::mapwords::choice_made(w.used()))).child(Button::new("way-change").text().child(fact("Change")).cursor_pointer().h(px(22.)).on_click(on(store, |s, cx| s.reopen_choice(cx))))
+}
+/// Your level against the area's, in the campaign. (A map's level is what its waystone says, and hideouts have none.)
+pub(super) fn level_gap(s: &Store, a: &Analysis) -> Option<(String, crate::assess::Tone)> {
+    s.area_code.as_deref().filter(|c| crate::road::in_campaign(c))?;
+    crate::extras::level_gap(a.level(), s.area_level?)
 }
 
 impl MainView {
@@ -256,7 +281,13 @@ impl MainView {
             }
         };
 
-        let mut out = page();
+        // the choice comes in, or folds, above everything else to click: a click meant for what was there a moment ago hits nothing
+        let since = self.way_shown.1;
+        let mut out = page().capture_any_mouse_down(move |_, _, cx| {
+            if since.elapsed() < SETTLE {
+                cx.stop_propagation();
+            }
+        });
         if let Some(n) = self.urgent(s, &a) {
             out = out.child(n);
         }
@@ -265,7 +296,19 @@ impl MainView {
         }
         // the page's sentence already said what the first tip gives
         let said = plan.is_none() && tips.first().map_or(false, |t| tip_headline(t, &a).is_some());
-        let mut first = col().gap(px(S32)).child(head);
+        let way = map_choice(s);
+        let open = way.as_ref().map(|w| w.open);
+        let new = open != self.way_shown.0;
+        if new {
+            self.way_shown = (open, std::time::Instant::now());
+        }
+        let mut first = col().gap(px(S32));
+        first = match &way {
+            Some(w) if w.open => first.child(head).child(self.ways_to_plan(w, new, &store)),
+            // one more line under the page's sentence
+            Some(w) => first.child(col().gap(px(S12)).child(head).child(way_taken(w, &store))),
+            None => first.child(head),
+        };
         if let Some(t) = now_list.first() {
             first = first.child(
                 object()
@@ -314,6 +357,22 @@ impl MainView {
             out = out.child(u);
         }
         out.children(self.turned_down(s, &me)).into_any_element()
+    }
+
+    /// Resistances first, or more damage: where each leads, and which one the plan follows.
+    fn ways_to_plan(&self, w: &MapChoice, new: bool, store: &Entity<Store>) -> AnyElement {
+        use crate::mapwords::{choice_line, choice_name, choice_note, choice_title};
+        let way = |c: Choice| {
+            let line = w.both.as_ref().map_or("Being worked out.".into(), |b| choice_line(b.get(c)));
+            press_row(SharedString::from(choice_name(c)))
+                .child(col().gap(px(2.)).flex_1().child(body(choice_name(c))).child(small(line).max_w(px(620.)).font_features(tabular())))
+                .child(pick(c == w.used()))
+                .on_click(on(store, move |s, cx| s.choose_way(c, cx)))
+        };
+        let note = w.both.as_ref().and_then(choice_note);
+        let block = col().gap(px(S4)).child(title(choice_title())).child(rows([Choice::Resistances, Choice::Damage].map(way))).children(note.map(label));
+        let block = div().relative().children(self.keep_still(Tab::Home).filter(|_| new)).child(block);
+        block.with_animation("ways-to-plan", Animation::new(REVEAL).with_easing(ease_out_quint()), |d, t| d.opacity(t)).into_any_element()
     }
 
     /// A step without its name: what to do, the button for the best way to do it, how to say no, and other ways behind a line.
@@ -391,7 +450,9 @@ impl MainView {
             Some(figure(format!("{res:.0}%"), "lowest resistance", if res >= 75.0 { INK } else { WARN })),
         ];
         let gems_planned = plan.map_or(false, |p| p.steps.iter().any(|x| x.kind == StepKind::Gems));
-        let failing: Vec<_> = health_checks(a).into_iter().filter(|h| !h.ok && !(h.key == "gems" && gems_planned)).collect();
+        // the page's sentence is about the resistances already
+        let res_said = plan.and_then(crate::mapwords::headline).is_some() && !crate::maps::gaps(st).is_empty();
+        let failing: Vec<_> = health_checks(a).into_iter().filter(|h| !h.ok && !(h.key == "gems" && gems_planned) && !(h.key == "res" && res_said)).collect();
         // what the plan found out, each linked to where it's fixed; a check that says the same isn't repeated
         let about = |key: &str, t: &str| {
             let t = t.to_lowercase();
@@ -446,7 +507,7 @@ impl MainView {
             let place = if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) };
             lines.push(note(crate::assess::Tone::Red, inks(&[(format!("You died{place} {}. ", ago(d.at)), INK), (d.cause.join(" "), SOFT)])));
         }
-        if let Some((t, tn)) = s.area_level.and_then(|al| crate::extras::level_gap(a.level(), al)) {
+        if let Some((t, tn)) = level_gap(s, a) {
             lines.push(note(tn, sentences(&t)));
         }
         // the plan has its own step for unspent points

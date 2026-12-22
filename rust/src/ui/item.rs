@@ -147,6 +147,10 @@ fn cautions(ch: &Check, v: &DropVerdict, s: &Store, wear: bool) -> Vec<String> {
         out.insert(0, format!("You need level {need} for it."));
     }
     if wear {
+        // more damage chosen: resistances are no reason to wait
+        let caps = s.analysis.as_ref().and_then(|a| a.maps).map_or(false, |m| m.caps);
+        let after = ch.compare.results.iter().find(|r| r.slot == v.slot).filter(|_| caps);
+        out.extend(after.and_then(|r| crate::mapwords::drops_line(&crate::maps::drops(&r.stats, &ch.compare.base))));
         out.extend(s.analysis.as_ref().and_then(|a| crate::uniqueloss::for_slot(a, &v.slot)).and_then(|l| crate::uniqueloss::summary(&l)));
     }
     out

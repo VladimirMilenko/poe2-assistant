@@ -503,7 +503,7 @@ pub fn xp_per_hour(samples: &[(i64, f64)], now: i64, window_ms: i64) -> Option<f
     (ms > 5 * 60_000).then(|| xp / (ms as f64 / 3_600_000.0))
 }
 
-/// Your level against the area's monster level.
+/// Your level against the area's monster level. For the campaign: in maps it's the waystone's tier that counts.
 pub fn level_gap(level: f64, area_level: u32) -> Option<(String, crate::assess::Tone)> {
     let gap = area_level as f64 - level;
     if gap >= 3.0 {
@@ -530,10 +530,13 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>, boss: Option<&crate
     let s = &a.you().state.stats;
     let deals = |e: &str| boss.map_or(true, |b| b.damage.is_empty() || b.damage.iter().any(|d| d.0 == e && d.1 >= 0.08));
     let known = boss.map_or(false, |b| !b.damage.is_empty());
-    let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().filter(|e| deals(e) && s.g(&format!("{e}Resist")) < 75.0).map(|e| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
+    let in_maps = boss.filter(|b| b.act >= 7);
+    // (in the campaign everyone aims for 75%)
+    let limit = |i: usize| if in_maps.is_some() { crate::maps::limits(s)[i] } else { 75.0 };
+    let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().enumerate().filter(|(i, e)| deals(e) && s.g(&format!("{e}Resist")) < limit(*i)).map(|(_, e)| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
     let elemental = ["Fire", "Cold", "Lightning"].iter().any(|e| deals(e));
     if elemental {
-        out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { "At the 75% limit for this act.".into() } else if known { format!("Below 75% for what it hits with: {}.", low.join(", ")) } else { format!("Below 75%: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
+        out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { if in_maps.is_some() { "At the limit." } else { "At the 75% limit for this act." }.into() } else if known { format!("Below 75% for what it hits with: {}.", low.join(", ")) } else { format!("Below 75%: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
     }
     let hits: Vec<(&str, f64)> = [("physical", "PhysicalMaximumHitTaken"), ("fire", "FireMaximumHitTaken"), ("cold", "ColdMaximumHitTaken"), ("lightning", "LightningMaximumHitTaken"), ("chaos", "ChaosMaximumHitTaken")]
         .iter()
@@ -546,7 +549,12 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>, boss: Option<&crate
         out.push(PrepCheck { ok, label: "Biggest hit", text: format!("You survive a {} hit of up to {}{}.", min.0, min.1.round(), if ok { "" } else { ", your weak spot. Roll away from the big slams" }) });
     }
     let life = s.g("Life");
-    out.push(PrepCheck { ok: life >= 8.0 * a.level() + 100.0, label: "Life", text: format!("{} life{}.", life.round(), if life < 8.0 * a.level() + 100.0 { ", low for your level. Look for life on gear and on the tree" } else { "" }) });
+    if let Some(b) = in_maps {
+        // life alone says little up here: some live from energy shield or from armour
+        out.extend(crate::mapwords::hits_check(s, b));
+    } else {
+        out.push(PrepCheck { ok: life >= 8.0 * a.level() + 100.0, label: "Life", text: format!("{} life{}.", life.round(), if life < 8.0 * a.level() + 100.0 { ", low for your level. Look for life on gear and on the tree" } else { "" }) });
+    }
     if let Some(u) = util {
         let has = |n: &str| u.charms.iter().any(|c| c.base == n);
         let life_flask = u.flasks.iter().any(|f| f.base.contains("Life"));

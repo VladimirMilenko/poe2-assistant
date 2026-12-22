@@ -19,7 +19,8 @@ Path of Building (PoE2): exact DPS/EHP/resistance/attribute numbers, the measure
 and realistic upgrade targets built from real item-mod tiers. Trust these numbers — they come from PoB's calculation engine.
 Your job is judgment: what matters most right now for this character at this point of the game, in what order, and why.
 Be concrete and specific (name the item slot, the mod, the passive, the support). Never invent items, mods, passives or gems that are
-not in the data. Prefer cheap, available actions while leveling (vendors, crafting with common currency, runes, gem swaps).
+not in the data. If there is a Maps section, talk about maps and the place it names, not about levelling zones, and respect what the
+player chose there. Prefer cheap, available actions while leveling (vendors, crafting with common currency, runes, gem swaps).
 Short sentences.";
 
 #[derive(Clone, Debug, Deserialize)]
