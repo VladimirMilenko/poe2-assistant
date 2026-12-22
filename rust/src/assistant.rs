@@ -299,6 +299,8 @@ pub struct Assistant {
     /// overlay can ask at once, so whole analyses / item checks run one after another.
     lock: Mutex<()>,
     held: Mutex<Option<Held>>,
+    /// what plans measured, by `Request::loads`, the latest first: also for a character that is loaded once more
+    measured: Mutex<Vec<(String, Arc<Mutex<crate::brain::Measured>>)>>,
     pub last: Mutex<Option<Arc<Analysis>>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
     misc: Mutex<Option<Arc<crate::extras::Misc>>>,
@@ -308,13 +310,14 @@ pub struct Assistant {
 
 impl Assistant {
     pub fn new(pob: Arc<PobEngine>) -> Self {
-        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), held: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), held: Mutex::new(None), measured: Mutex::new(vec![]), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
     }
 
     /// Forget everything PoB-derived (after a PoB update/restart).
     pub fn reset(&self) {
         *self.last.lock().unwrap() = None;
         *self.held.lock().unwrap() = None;
+        self.measured.lock().unwrap().clear();
         *self.tree.lock().unwrap() = None;
         *self.misc.lock().unwrap() = None;
         *self.plans.lock().unwrap() = None; // entries of another PoB version no longer match their key
@@ -328,6 +331,16 @@ impl Assistant {
     /// Does PoB hold the character `p` is about, whatever it's planned for?
     fn holds_who(&self, p: &Request) -> bool {
         self.held.lock().unwrap().as_ref().map_or(false, |h| h.who == p.loads() && self.pob.run_id() == Some(h.run))
+    }
+    /// What plans measured of the character analysed under `key`. None: PoB holds another one by now.
+    pub fn measured(&self, key: &str) -> Option<Arc<Mutex<crate::brain::Measured>>> {
+        let who = self.holds(key).then(|| self.held.lock().unwrap().as_ref().map(|h| h.who.clone())).flatten()?;
+        let mut all = self.measured.lock().unwrap();
+        let i = all.iter().position(|m| m.0 == who);
+        let mine = i.map_or_else(|| (who, Default::default()), |i| all.remove(i));
+        all.insert(0, mine);
+        all.truncate(2); // (with a boss to get ready for, and without)
+        Some(all[0].1.clone())
     }
     /// Run `f` while no analysis or item check runs, and none can start (Path of Building is being replaced).
     pub fn alone<T>(&self, f: impl FnOnce() -> T) -> T {

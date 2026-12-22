@@ -78,7 +78,7 @@ struct Socket {
 }
 
 pub(super) fn load(lab: &Lab) -> anyhow::Result<Cover> {
-    Ok(serde_json::from_value(lab.call("coverInfo", json!({}))?)?)
+    Ok(serde_json::from_value(lab.ask("coverInfo", json!({}))?)?)
 }
 
 // ───────── ascendancy ─────────
@@ -588,7 +588,7 @@ fn choose_jewel(mods: &[JewelMod], worth: &[f64]) -> Option<(String, Vec<usize>,
 }
 /// The jewel to look for, for a socket that's allocated in `on`.
 fn wish(lab: &mut Lab, on: &Change, socket: i64) -> anyhow::Result<Option<Wish>> {
-    let mods: Vec<JewelMod> = crate::model::de_vec(lab.call("jewelPool", json!({}))?["mods"].take())?;
+    let mods: Vec<JewelMod> = crate::model::de_vec(lab.ask("jewelPool", json!({}))?["mods"].take())?;
     let slot = socket_slot(socket);
     let bare = on.and(&Change::item(&slot, ""));
     let Some(now) = lab.one(&bare, &Change::default())? else { return Ok(None) };
@@ -640,7 +640,7 @@ pub(super) fn odd_items(lab: &mut Lab, texts: &[String]) -> Vec<(String, ItemSum
     let mut out: Vec<(String, ItemSummary)> = vec![];
     for raw in texts.iter().take(60).filter(|t| t.lines().take(5).any(|l| ODD.is_match(l))) {
         let raw = raw.replace('\r', "");
-        let item: Option<ItemSummary> = lab.call("parseItem", json!({ "raw": raw })).ok().and_then(|v| serde_json::from_value(v).ok());
+        let item: Option<ItemSummary> = lab.ask("parseItem", json!({ "raw": raw })).ok().and_then(|v| serde_json::from_value(v).ok());
         if let Some(i) = item.filter(|i| ["Jewel", "Flask", "Charm"].contains(&i.ty.as_str()) && !out.iter().any(|o| o.0 == raw)) {
             out.push((raw, i));
         }

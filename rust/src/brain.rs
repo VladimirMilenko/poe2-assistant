@@ -291,6 +291,16 @@ pub fn main_group(you: &Details) -> Option<usize> {
     you.groups.iter().position(|g| g.main && g.active().is_some()).or_else(|| you.groups.iter().position(|g| g.active().is_some() && !g.from_item))
 }
 
+/// What PoB said about one character, for every plan made of it: with resistances first or more damage, or once more after some
+/// advice was turned down. Kept for as long as PoB holds the character (`Assistant::measured`).
+#[derive(Default)]
+pub struct Measured {
+    /// `Change::key` → (stats, the off-hand came off)
+    stats: HashMap<String, (Option<Stats>, bool)>,
+    /// function and arguments → answer
+    answers: HashMap<String, Value>,
+}
+
 /// Runs PoB calculations for one character. The engine also serves item checks while you play: calls stay short
 /// (~`BATCH_MS`) and the lock is given up between them.
 struct Lab<'a> {
@@ -298,6 +308,8 @@ struct Lab<'a> {
     key: String,
     you: &'a Details,
     evals: usize,
+    /// how many of them were known from another plan
+    reused: usize,
     longest_ms: f64,
     per_ms: f64,
     t0: std::time::Instant,
@@ -324,7 +336,24 @@ const STOPPED: &str = "stopped";
 impl<'a> Lab<'a> {
     fn new(svc: &'a crate::service::Services, a: &'a Analysis) -> anyhow::Result<Self> {
         let key = a.key.clone().ok_or_else(|| anyhow::anyhow!("no character"))?;
-        Ok(Lab { svc, key, you: &a.you().details, evals: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now(), off_hand_off: vec![], no: No::default(), luck: 1.0, stop: None, aside: false, seen: HashMap::new() })
+        Ok(Lab { svc, key, you: &a.you().details, evals: 0, reused: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now(), off_hand_off: vec![], no: No::default(), luck: 1.0, stop: None, aside: false, seen: HashMap::new() })
+    }
+    /// What was measured of this character already, also for another plan of it. "stale" when the engine holds someone else.
+    fn known(&self) -> anyhow::Result<Arc<Mutex<Measured>>> {
+        if self.stop.map_or(false, |stop| stop()) {
+            anyhow::bail!(STOPPED);
+        }
+        self.svc.assistant.measured(&self.key).ok_or_else(|| anyhow::anyhow!("stale"))
+    }
+    /// `call` for what is the same every time as long as it's the same character.
+    fn ask(&self, f: &str, args: Value) -> anyhow::Result<Value> {
+        let (known, k) = (self.known()?, format!("{f} {args}"));
+        if let Some(v) = known.lock().unwrap().answers.get(&k) {
+            return Ok(v.clone());
+        }
+        let v = self.call(f, args)?;
+        known.lock().unwrap().answers.insert(k, v.clone());
+        Ok(v)
     }
     fn call(&self, f: &str, args: Value) -> anyhow::Result<Value> {
         if self.stop.map_or(false, |stop| stop()) {
@@ -352,8 +381,21 @@ impl<'a> Lab<'a> {
                 new.push(i);
             }
         }
-        let got = self.calculate(on, &new.iter().map(|i| &changes[*i]).collect::<Vec<_>>())?;
-        self.seen.extend(new.into_iter().map(|i| keys[i].clone()).zip(got));
+        if !new.is_empty() {
+            // (known from another plan counts as calculated, too: the plan must not depend on which one came first, see `enough`)
+            let known = self.known()?;
+            new.retain(|i| {
+                let Some(x) = known.lock().unwrap().stats.get(&keys[*i]).cloned() else { return true };
+                self.seen.insert(keys[*i].clone(), x);
+                self.evals += 1;
+                self.reused += 1;
+                false
+            });
+            let got = self.calculate(on, &new.iter().map(|i| &changes[*i]).collect::<Vec<_>>())?;
+            let got: Vec<_> = new.into_iter().map(|i| keys[i].clone()).zip(got).collect();
+            known.lock().unwrap().stats.extend(got.iter().cloned());
+            self.seen.extend(got);
+        }
         let all: Vec<&(Option<Stats>, bool)> = keys.iter().map(|k| &self.seen[k]).collect();
         self.off_hand_off = all.iter().map(|x| x.1).collect();
         Ok(all.into_iter().map(|x| x.0.clone()).collect())
@@ -1002,7 +1044,7 @@ fn supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, on: &C
     let Some(active) = g.active().filter(|_| !g.from_item) else { return Ok(None) };
     let current: Vec<Gem> = g.gems.iter().filter(|x| x.support && !x.name.is_empty()).cloned().collect();
     let slots = crate::assistant::sockets_from_account(req.character_json.as_deref()).get(&active.name).copied().unwrap_or(current.len().max(2)).max(current.len()).min(5);
-    let r = lab.call("supportCandidates", json!({}))?;
+    let r = lab.ask("supportCandidates", json!({}))?;
     let all: Vec<Support> = serde_json::from_value(r["supports"].clone())?;
     let info = |n: &str| all.iter().find(|s| s.name == n);
     // supports the target build uses on this skill
@@ -1445,7 +1487,7 @@ pub fn asked(key: Option<&str>) -> Option<Context> {
 
 /// The passive tree around the character, as PoB sees it.
 fn load_tree(lab: &Lab, a: &Analysis, max_dist: usize) -> anyhow::Result<Tree> {
-    let r = lab.call("treeReach", json!({ "maxDist": max_dist }))?;
+    let r = lab.ask("treeReach", json!({ "maxDist": max_dist }))?;
     let nodes: Vec<GNode> = crate::model::de_vec(r["nodes"].clone())?;
     let g = Graph::new(nodes);
     let same_class = a.divergence.as_ref().map_or(false, |d| d.class_match);
@@ -1543,7 +1585,7 @@ fn plan(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, ctx: &Cont
     let trace = std::env::var_os("POE2_TRACE").is_some();
     let mark = |lab: &Lab, what: &str| {
         if trace {
-            eprintln!("[brain] {what:<12} {:>7.0} ms {:>5} evals", lab.secs() * 1000.0, lab.evals);
+            eprintln!("[brain] {what:<12} {:>7.0} ms {:>5} evals ({} known)", lab.secs() * 1000.0, lab.evals, lab.reused);
         }
     };
 
@@ -2382,7 +2424,7 @@ fn gear_ways(lab: &mut Lab, a: &Analysis, on: &Change, d: &mut Draft, ctx: &Cont
     let (Some(base), Some(with_target)) = (base, lab.one(on, &d.change)?) else { return Ok(None) };
     if essences.is_none() {
         let classes: HashSet<String> = gd.bases.iter().map(cp::essence_class).collect();
-        *essences = Some(crate::model::de_vec(lab.call("essences", json!({ "classes": classes }))?["essences"].clone())?);
+        *essences = Some(crate::model::de_vec(lab.ask("essences", json!({ "classes": classes }))?["essences"].clone())?);
     }
     let worn = on.items.get(&slot).or_else(|| a.you().details.items.get(&slot).map(|i| &i.raw)).filter(|r| !r.is_empty());
     let id = format!("craft-{slot}");
