@@ -1,6 +1,7 @@
 //! Golden check for the engine bridge: record every call and its answer, then replay them and compare the numbers.
 //!   POE2_RECORD=calls.jsonl poe2-helper --selftest …     record
-//!   poe2-helper --replay calls.jsonl [--tol 1e-6]        replay in order, report differences and timings
+//!   poe2-helper --replay calls.jsonl [--tol 1e-6] [--rounds 2]    replay in order, report differences and timings;
+//!                                                                 more rounds in one process also show leftover state
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -17,7 +18,8 @@ fn canon(v: &Value) -> Value {
     match v {
         Value::Array(a) => {
             let mut b: Vec<Value> = a.iter().map(canon).collect();
-            let id = |v: &Value| v.get("id").or(v.get("var")).map(|x| x.to_string());
+            // charms and flasks have no id, only a name
+            let id = |v: &Value| v.get("id").or(v.get("var")).or(v.get("req").and(v.get("name"))).map(|x| x.to_string());
             if !b.is_empty() && b.iter().all(|x| id(x).is_some()) {
                 b.sort_by_key(|x| id(x));
             } else if !b.is_empty() && b.iter().all(|x| x.is_number()) {
@@ -25,7 +27,29 @@ fn canon(v: &Value) -> Value {
             }
             Value::Array(b)
         }
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), canon(v))).collect()),
+        Value::Object(o) => {
+            let mut o = o.clone();
+            // up to four of a mod's sources, which used to be whichever came first
+            if o.contains_key("var") {
+                o.remove("sources");
+            }
+            // tree links: the same link may be written from either end (the arc's side flips with it)
+            if let (Some(Value::Array(e)), Some(Value::Array(arc))) = (o.get("edges").cloned(), o.get("eo").cloned()) {
+                let mut links: Vec<(i64, i64, i64)> = e
+                    .iter()
+                    .zip(&arc)
+                    .map(|(l, a)| {
+                        let n = |v: &Value| v.as_f64().unwrap_or(0.0) as i64;
+                        let (p, q, a) = (n(&l[0]), n(&l[1]), n(a));
+                        if p < q { (p, q, a) } else { (q, p, -a) }
+                    })
+                    .collect();
+                links.sort();
+                o.remove("eo");
+                o.insert("edges".into(), Value::Array(links.iter().map(|l| Value::String(format!("{l:?}"))).collect()));
+            }
+            Value::Object(o.iter().map(|(k, v)| (k.clone(), canon(v))).collect())
+        }
         v => v.clone(),
     }
 }
@@ -73,10 +97,22 @@ pub fn replay() -> i32 {
         return 2;
     }
     println!("engine booted in {:?} ms", pob.boot_ms.lock().unwrap());
+    let rounds: usize = val("--rounds").and_then(|t| t.parse().ok()).unwrap_or(1);
+    let calls: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let mut all_bad = 0;
+    for round in 0..rounds {
+        if rounds > 1 {
+            println!("── round {}", round + 1);
+        }
+        all_bad += pass(&pob, &calls, tol);
+    }
+    i32::from(all_bad > 0)
+}
+
+fn pass(pob: &crate::pob::PobEngine, calls: &[Value], tol: f64) -> usize {
     let mut times: BTreeMap<String, (usize, f64, usize)> = BTreeMap::new();
     let (mut bad, mut total) = (0, 0.0);
-    for (i, l) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+    for (i, v) in calls.iter().enumerate() {
         let f = v["fn"].as_str().unwrap_or("");
         let t = std::time::Instant::now();
         let r = pob.call_value(f, v["args"].clone());
@@ -104,5 +140,5 @@ pub fn replay() -> i32 {
         println!("{k:<18} {n:>5} {ms:>10.1} {d:>6}");
     }
     println!("total {total:.0} ms, {bad} calls differ");
-    i32::from(bad > 0)
+    bad
 }

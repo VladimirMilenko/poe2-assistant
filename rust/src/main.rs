@@ -134,6 +134,21 @@ mod selftest {
         }
         let you = a.you();
         println!("analysis ok ({} ms): {} level {} — DPS {:.0}, life {:.0}", t0.elapsed().as_millis(), you.state.who(), you.state.level, crate::combat::dps_of(&you.state.stats), you.state.stats.g("Life"));
+        let mut early = 0; // failures before the feature checks below
+        if std::env::args().any(|x| x == "--again") {
+            // the same character under other circumstances, then the first request again: how fast, and is anything left over?
+            let with = |act: &str, mode: &str| Request { act: act.into(), combat: crate::assistant::CombatReq { mode: mode.into(), overrides: Default::default() }, ..req.clone() };
+            for (what, r) in [("boss", with("3", "boss")), ("act 5", with("5", "clear")), ("first", req.clone()), ("boss again", with("3", "boss")), ("first again", req.clone())] {
+                let t = std::time::Instant::now();
+                let b = s.assistant.analyze(&r);
+                let same = b.as_ref().ok().map(|b| {
+                    let j = |a: &crate::model::Analysis| { let mut v = serde_json::to_value(a).unwrap_or_default(); v["at"] = 0.into(); v };
+                    j(b) == j(&a)
+                });
+                early += usize::from(what.starts_with("first") && same != Some(true));
+                println!("re-analysis, {what}: {} ms{}", t.elapsed().as_millis(), if !what.starts_with("first") { "" } else if same == Some(true) { ", same as before" } else { ", FAIL: differs" });
+            }
+        }
         println!("campaign rewards seen on the character: {:?}", crate::journey::inferred(&a));
         if let Some(p) = &a.plan {
             println!("plan: {} ({} nodes)", p.name, p.details.node_ids.len());
@@ -152,6 +167,17 @@ mod selftest {
         for ad in build_advice(&a).iter().take(10) {
             println!("  - {} {}", ad.title, ad.impact.as_ref().map(|d| format!("({})", impact_text(d))).unwrap_or_default());
         }
+        match s.assistant.pob.call_value("selfCheck", serde_json::json!({})) {
+            Ok(c) if c["differ"].as_array().map_or(true, |d| d.is_empty()) => println!("engine self-check: {} stats equal PoB's own full calculation", c["stats"]),
+            Ok(c) => {
+                println!("FAIL engine self-check: {}", c["differ"]);
+                early += 1;
+            }
+            Err(e) => {
+                println!("FAIL engine self-check: {e:#}");
+                early += 1;
+            }
+        }
         // item check with one of the plan's items
         if let Some((slot, it)) = a.plan.as_ref().and_then(|p| p.details.items.iter().next()) {
             match s.assistant.compare(a.key.as_deref().unwrap_or(""), &it.raw) {
@@ -166,7 +192,7 @@ mod selftest {
             Ok(t) => println!("tree: {} nodes, {} edges", t.nodes.len(), t.edges.len()),
             Err(e) => println!("FAIL tree: {e:#}"),
         }
-        let mut fails = 0;
+        let mut fails = early;
         // new features on the real character
         let sv = crate::assess::stat_values(&a);
         println!("stat values: {}", sv.iter().take(5).map(|(v, d)| format!("{} → {}", v.roll_text, impact_text(d))).collect::<Vec<_>>().join(" | "));

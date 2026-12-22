@@ -98,6 +98,21 @@ function hookCalcs(calcs)
 end
 hookCalcs(build.calcsTab.calcs)
 
+-- PoB saves every build it closes to a temporary file when it runs from its source folder.
+main.disableDevAutoSave = true
+
+-- PoB shows an error in its window and carries on with the previous build; here the call has to fail instead.
+local function orFail(open)
+	return function(...)
+		launch.promptMsg = nil
+		open(...)
+		local msg = launch.promptMsg
+		launch.promptMsg = nil
+		if msg then error("Path of Building could not open this build: " .. (msg:gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", ""):match("Error:%s*([^\n]+)") or msg), 0) end
+	end
+end
+newBuild, loadBuildFromXML = orFail(newBuild), orFail(loadBuildFromXML)
+
 -- The unique item database, read name by name when PoB looks one up (boot.lua skips loading all of it at start).
 if main.uniqueDB and not next(main.uniqueDB.list) then
 	local byTitle
@@ -138,6 +153,7 @@ end
 
 -- Undo history and gem edit boxes belong to PoB's window; both cost time on every pasted skill group.
 local quietTab
+local gemByName = {}
 local function quietUI()
 	local st = build.skillsTab
 	if quietTab == st then return end
@@ -147,6 +163,14 @@ local function quietUI()
 	function st:SetDisplayGroup(group)
 		self.displayGroup = group
 		if group then self:ProcessSocketGroup(group) end
+	end
+	local find = st.FindSkillGem
+	function st:FindSkillGem(name) -- tries five patterns on every gem in the game
+		local hit = gemByName[name]
+		if hit then return nil, hit end
+		local err, gem = find(self, name)
+		gemByName[name] = gem
+		return err, gem
 	end
 end
 
@@ -158,6 +182,10 @@ local function miscCalc()
 	return ct.miscCalculator[1], ct.miscCalculator[2]
 end
 
+-- true: a temporary change left its marks on the skill groups (PoB notes there what each gem does). Bridge.call brings them up to date for whoever needs
+-- them, so a row of measurements pays for that once.
+local stale = false
+
 -- Everything PoB derives from the build (mainEnv, mainOutput, skills granted by items and passives, …), brought up to date.
 local function recalc()
 	wipeGlobalCache()
@@ -165,24 +193,33 @@ local function recalc()
 	build.buildFlag = false
 	build.calcsTab:BuildOutput()
 	build.configTab.calcFunc, build.configTab.calcBase = nil, nil
+	stale = false
 end
 
--- Just the numbers for a temporary change (same calculation as recalc). Callers finish with recalc().
+-- Just the numbers, for the build as it is now (same calculation as recalc). mainEnv / mainOutput stay as they were.
 local function quick()
 	local ct = build.calcsTab
-	wipeGlobalCache()
-	build.outputRevision = build.outputRevision + 1
-	local env = ct.calcs.initEnv(build, "MAIN")
-	ct.calcs.perform(env)
-	local out = env.player.output
-	out.FullDPS = ct.calcs.calcFullDPS(build, "CALCULATOR", {}, {}).combinedDPS
-	ct.mainEnv, ct.mainOutput = env, out
-	local charms = build.itemsTab:ReconcileCharmSlots(out.CharmLimit)
-	if build.skillsTab:ReconcileSocketGroupWeaponSets(env) or charms then
+	local prevEnv, prevOut = ct.mainEnv, ct.mainOutput
+	local ok, out = pcall(function()
+		wipeGlobalCache()
+		build.outputRevision = build.outputRevision + 1
+		local env, playerDB, enemyDB, minionDB = ct.calcs.initEnv(build, "MAIN")
+		ct.calcs.perform(env)
+		local full = ct.calcs.calcFullDPS(build, "CALCULATOR", {}, { cachedPlayerDB = playerDB, cachedEnemyDB = enemyDB, cachedMinionDB = minionDB })
+		local o = env.player.output
+		o.SkillDPS, o.FullDPS, o.FullDotDPS = full.skills, full.combinedDPS, full.TotalDotDPS
+		ct.mainEnv, ct.mainOutput = env, o
+		local charms = build.itemsTab:ReconcileCharmSlots(o.CharmLimit)
+		if build.skillsTab:ReconcileSocketGroupWeaponSets(env) or charms then return nil end
+		return pick(o)
+	end)
+	if not ok or not out then -- a skill had to change weapon sets, or this PoB version works differently: the long way
 		recalc()
-		out = ct.mainOutput
+		out = pick(ct.mainOutput)
 	end
-	return pick(out)
+	ct.mainEnv, ct.mainOutput = prevEnv, prevOut
+	stale = true
+	return out
 end
 
 local function itemSummary(item)
@@ -458,7 +495,7 @@ end
 -- What-if: socket a skill group (PoB paste format), make it the main skill, measure, then revert.
 function Bridge.skillImpact(a)
 	local st = build.skillsTab
-	local before = pick(build.calcsTab.mainOutput)
+	local before = quick()
 	local prevMain = build.mainSocketGroup
 	local prevCount = #st.socketGroupList
 	st:PasteSocketGroup(a.text)
@@ -470,7 +507,6 @@ function Bridge.skillImpact(a)
 	table.remove(st.socketGroupList, newIndex)
 	build.mainSocketGroup = prevMain
 	build.calcsTab.input.skill_number = prevMain
-	recalc()
 	return { before = before, after = after }
 end
 
@@ -511,9 +547,42 @@ function Bridge.importBuildFile(a)
 	return equip
 end
 
+-- Config changes can set hidden defaults ("placeholders", e.g. boss presets set enemy stats), so snapshot/restore the whole set
+-- and let PoB settle with two passes (apply functions run during BuildModList and may change placeholders).
+local function activeConfigSet() return build.configTab.configSets[build.configTab.activeConfigSetId] end
+local function snapshotConfig()
+	local cs = activeConfigSet()
+	return { input = copyTable(cs.input), placeholder = copyTable(cs.placeholder or {}), custom = copyTable(cs.customModsList or {}) }
+end
+local function restoreConfig(s)
+	local cs = activeConfigSet()
+	wipeTable(cs.input); for k, v in pairs(s.input) do cs.input[k] = v end
+	cs.placeholder = cs.placeholder or {}
+	wipeTable(cs.placeholder); for k, v in pairs(s.placeholder) do cs.placeholder[k] = v end
+	cs.customModsList = copyTable(s.custom)
+end
+local function settleConfig()
+	build.configTab:BuildModList()
+	build.configTab:BuildModList()
+end
+local function settle()
+	settleConfig()
+	recalc()
+end
+
 -- Import a character from the PoE API JSON (what PoB's "Import from account" downloads) using PoB's own importer.
 -- Then pick the main skill as the socket group with the highest DPS (PoB does not choose one on import).
+local loaded -- the character PoB holds: { json, config as it was after the import, answer }; nil once something else changed it
 function Bridge.loadCharacter(a)
+	if loaded and loaded.json == a.json then
+		-- same character again (another act, another kind of fight): only the configuration has to go back
+		restoreConfig(loaded.config)
+		settle()
+		local st = Bridge.state()
+		st.characterName, st.league = loaded.name, loaded.league
+		return st
+	end
+	loaded = nil
 	local data, _, err = dkjson.decode(a.json)
 	if type(data) ~= "table" then error("Invalid character JSON: " .. tostring(err)) end
 	local char = data.character or data
@@ -543,6 +612,7 @@ function Bridge.loadCharacter(a)
 	local st = Bridge.state()
 	st.characterName = char.name
 	st.league = char.league
+	loaded = { json = a.json, config = snapshotConfig(), name = char.name, league = char.league }
 	return st
 end
 
@@ -621,25 +691,6 @@ function Bridge.combat()
 	}
 end
 
--- Config changes can set hidden defaults ("placeholders", e.g. boss presets set enemy stats), so snapshot/restore the whole set
--- and let PoB settle with two passes (apply functions run during BuildModList and may change placeholders).
-local function activeConfigSet() return build.configTab.configSets[build.configTab.activeConfigSetId] end
-local function snapshotConfig()
-	local cs = activeConfigSet()
-	return { input = copyTable(cs.input), placeholder = copyTable(cs.placeholder or {}), custom = copyTable(cs.customModsList or {}) }
-end
-local function restoreConfig(s)
-	local cs = activeConfigSet()
-	wipeTable(cs.input); for k, v in pairs(s.input) do cs.input[k] = v end
-	cs.placeholder = cs.placeholder or {}
-	wipeTable(cs.placeholder); for k, v in pairs(s.placeholder) do cs.placeholder[k] = v end
-	cs.customModsList = copyTable(s.custom)
-end
-local function settle()
-	build.configTab:BuildModList()
-	build.configTab:BuildModList()
-	recalc()
-end
 local function applyValues(values)
 	local input = activeConfigSet().input
 	for k, v in pairs(values or {}) do if v == false then input[k] = nil else input[k] = v end end
@@ -652,21 +703,20 @@ function Bridge.scenarios(a)
 	local res = {}
 	for _, set in ipairs(a.sets or {}) do
 		applyValues(set.values)
-		build.configTab:BuildModList()
-		build.configTab:BuildModList()
+		settleConfig()
 		res[#res + 1] = { name = set.name, stats = quick() }
 		restoreConfig(snap)
 	end
-	settle()
-	return { base = pick(build.calcsTab.mainOutput), sets = res }
+	settleConfig()
+	return { base = quick(), sets = res }
 end
 
 -- Measure stat lines by adding each one as a temporary PoB custom modifier. a = { lines = { "25% increased Cold Damage", ... } }
 function Bridge.probeStats(a)
 	local snap = snapshotConfig()
 	local cs = activeConfigSet()
-	settle()
-	local res = { base = pick(build.calcsTab.mainOutput), lines = {} }
+	settleConfig()
+	local res = { base = quick(), lines = {} }
 	for i, line in ipairs(a.lines or {}) do
 		cs.customModsList = copyTable(snap.custom)
 		table.insert(cs.customModsList, { title = "__probe", enabled = true, text = line })
@@ -674,7 +724,8 @@ function Bridge.probeStats(a)
 		res.lines[i] = quick()
 	end
 	restoreConfig(snap)
-	settle()
+	settleConfig()
+	stale = true
 	return res
 end
 
@@ -708,7 +759,7 @@ function Bridge.evalGroups(a)
 	end
 	build.mainSocketGroup = prevMain
 	build.calcsTab.input.skill_number = prevMain
-	recalc()
+	stale = true
 	return { results = out }
 end
 
@@ -1026,12 +1077,41 @@ function Bridge.whatIf(a)
 	return { base = pick(baseOut), results = out }
 end
 
+-- Is what this file leaves out really without effect? The loaded character calculated by PoB's untouched code, compared
+-- with every shorter way used here. Returns the stats that differ (none, unless a new PoB version changed something).
+function Bridge.selfCheck()
+	local short = quick()
+	recalc()
+	local ways = { quick = short, full = pick(build.calcsTab.mainOutput), after = quick() }
+	plain = true
+	local ok, err = pcall(recalc)
+	local want = pick(build.calcsTab.mainOutput)
+	plain = false
+	recalc()
+	if not ok then error(err, 0) end
+	local differ, n = {}, 0
+	for _, k in ipairs(OUT_KEYS) do
+		if want[k] then n = n + 1 end
+		for way, got in pairs(ways) do
+			if want[k] ~= got[k] then differ[#differ + 1] = { stat = k, way = way, want = want[k], got = got[k] } end
+		end
+	end
+	return { stats = n, differ = differ }
+end
+
+-- These calculate for themselves and need nothing from the last full calculation.
+local MEASURES = { scenarios = true, probeStats = true, skillImpact = true, evalGroups = true }
+-- These put another build (or other gear) in place.
+local REPLACES = { load = true, configure = true, equip = true, importBuildFile = true, newBuild = true }
+
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
 function Bridge.call(name, json)
 	local args = dkjson.decode(json) or {}
 	local fn = Bridge[name]
 	if not fn then return dkjson.encode({ ok = false, error = "unknown function " .. tostring(name) }) end
 	quietUI()
+	if stale and not MEASURES[name] and not REPLACES[name] then recalc() end
+	if REPLACES[name] then loaded = nil end
 	local ok, res = pcall(fn, args)
 	if not ok then return dkjson.encode({ ok = false, error = tostring(res) }) end
 	return dkjson.encode({ ok = true, result = res })

@@ -233,6 +233,30 @@ impl Request {
     }
 }
 
+/// The target build as Path of Building calculated it. It only changes with the plan, the kind of fight, PoB itself or this
+/// app, so it is kept (also on disk) and an analysis doesn't import the plan again.
+#[derive(Clone, Serialize, Deserialize)]
+struct PlanEntry {
+    key: String,
+    /// character level this is for, when the plan has stages picked by level
+    level: Option<f64>,
+    spec: Option<i64>,
+    set: Option<i64>,
+    plan: Plan,
+}
+const PLAN_ENTRIES: usize = 8;
+fn plan_cache_file() -> std::path::PathBuf {
+    crate::paths::state_dir().join("plan-cache.json")
+}
+/// Everything that decides the numbers besides the request: PoB's version, our bridge, this app's rules.
+fn engine_id() -> String {
+    use sha1::Digest;
+    let mut h = sha1::Sha1::new();
+    h.update(crate::pob::BOOT_LUA);
+    h.update(crate::pob::BRIDGE_LUA);
+    format!("{}|{}|{}|{}", crate::paths::pob_version().unwrap_or_default(), crate::paths::pob_commit().unwrap_or_default(), hex::encode(&h.finalize()[..8]), env!("CARGO_PKG_VERSION"))
+}
+
 pub struct Assistant {
     pub pob: Arc<PobEngine>,
     pub gd: RwLock<Option<Arc<GameData>>>,
@@ -243,11 +267,13 @@ pub struct Assistant {
     pub last: Mutex<Option<Arc<Analysis>>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
     misc: Mutex<Option<Arc<crate::extras::Misc>>>,
+    /// calculated target builds, oldest first; None = not read from disk yet
+    plans: Mutex<Option<Vec<PlanEntry>>>,
 }
 
 impl Assistant {
     pub fn new(pob: Arc<PobEngine>) -> Self {
-        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None) }
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
     }
 
     /// Forget everything PoB-derived (after a PoB update/restart).
@@ -256,6 +282,7 @@ impl Assistant {
         *self.you_key.lock().unwrap() = None;
         *self.tree.lock().unwrap() = None;
         *self.misc.lock().unwrap() = None;
+        *self.plans.lock().unwrap() = None; // entries of another PoB version no longer match their key
     }
 
     /// Respec gold prices and charm / flask bases from PoB's game data (read once).
@@ -377,6 +404,54 @@ impl Assistant {
         ))
     }
 
+    /// The target build in the same kind of fight as the character, from the cache or imported into PoB.
+    fn target_plan(&self, src: &Source, p: &Request, mode: &str) -> Result<PlanEntry> {
+        let key = {
+            use sha1::Digest;
+            let mut h = sha1::Sha1::new();
+            h.update(p.plan.trim());
+            format!("{}|{}|{mode}", hex::encode(h.finalize()), engine_id())
+        };
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let plans = plans.get_or_insert_with(|| std::fs::read(plan_cache_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        if let Some(i) = plans.iter().position(|e| e.key == key && e.level.map_or(true, |l| l == p.level)) {
+            return Ok(plans[i].clone());
+        }
+        let pob = &*self.pob;
+        let l = load_source(pob, src, p.level)?;
+        let spec = pick_stage(&l.st.specs, p.level, l.st.active_spec);
+        let set = pick_stage(&l.st.item_sets, p.level, l.st.active_item_set);
+        let lvl = if matches!(src, Source::Build(_)) { 90.0 } else if l.st.level > 0.0 { l.st.level } else { 90.0 };
+        let st: PobState = pob.call("configure", json!({ "spec": spec, "itemSet": set, "level": lvl }))?;
+        // the plan in the same kind of fight as you (its own skills decide what it applies), endgame resistance penalty
+        let cp: CombatProfile = pob.call("combat", json!({}))?;
+        let mut values = preset_for(&cp, mode, &BTreeMap::new()).values;
+        values.insert("resistancePenalty".into(), json!(-60));
+        let state: PobState = pob.call("setConfig", json!({ "values": values }))?;
+        let details: Details = pob.call("details", json!({}))?;
+        let staged = l.st.specs.len() > 1 || l.st.item_sets.len() > 1;
+        let entry = PlanEntry {
+            key,
+            level: staged.then_some(p.level),
+            spec,
+            set,
+            plan: Plan { name: l.name.unwrap_or_else(|| format!("{} plan", st.who())), state, details, notes: l.notes, extra: l.extra },
+        };
+        plans.push(entry.clone());
+        if plans.len() > PLAN_ENTRIES {
+            plans.remove(0);
+        }
+        // write aside, then swap in: a half-written file must never be read
+        let (file, tmp) = (plan_cache_file(), plan_cache_file().with_extension("tmp"));
+        let _ = std::fs::create_dir_all(crate::paths::state_dir());
+        if let Ok(b) = serde_json::to_vec(&*plans) {
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(&tmp, &file);
+            }
+        }
+        Ok(entry)
+    }
+
     fn run_analysis(&self, p: &Request) -> Result<Analysis> {
         let pob = &*self.pob;
         let plan_src = detect_source(&p.plan);
@@ -390,26 +465,10 @@ impl Assistant {
         let mut plan_details: Option<Details> = None;
         let mut plan_stage = (None, None);
         if let Some(ps) = &plan_src {
-            let l = load_source(pob, ps, p.level)?;
-            let spec = pick_stage(&l.st.specs, p.level, l.st.active_spec);
-            let set = pick_stage(&l.st.item_sets, p.level, l.st.active_item_set);
-            plan_stage = (spec, set);
-            let lvl = if matches!(ps, Source::Build(_)) { 90.0 } else if l.st.level > 0.0 { l.st.level } else { 90.0 };
-            let st: PobState = pob.call("configure", json!({ "spec": spec, "itemSet": set, "level": lvl }))?;
-            // the plan in the same kind of fight as you (its own skills decide what it applies), endgame resistance penalty
-            let cp: CombatProfile = pob.call("combat", json!({}))?;
-            let mut values = preset_for(&cp, &mode, &BTreeMap::new()).values;
-            values.insert("resistancePenalty".into(), json!(-60));
-            let st2: PobState = pob.call("setConfig", json!({ "values": values }))?;
-            let d: Details = pob.call("details", json!({}))?;
-            out.plan = Some(Plan {
-                name: l.name.unwrap_or_else(|| format!("{} plan", st.who())),
-                state: st2,
-                details: d.clone(),
-                notes: l.notes,
-                extra: l.extra,
-            });
-            plan_details = Some(d);
+            let e = self.target_plan(ps, p, &mode)?;
+            plan_stage = (e.spec, e.set);
+            plan_details = Some(e.plan.details.clone());
+            out.plan = Some(e.plan);
         }
 
         // ── you ──

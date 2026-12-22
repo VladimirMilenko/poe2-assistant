@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use crate::paths;
 
 pub const BRIDGE_LUA: &str = include_str!("../../pob-bridge/bridge.lua");
+/// Runs before PoB itself, to leave out loading only its window needs.
+pub const BOOT_LUA: &str = include_str!("../../pob-bridge/boot.lua");
 const MARK: u8 = 0x1e;
 
 // ───────────────────────── child side ─────────────────────────
@@ -37,6 +39,7 @@ mod lua {
         settop: unsafe extern "C" fn(L, c_int),
         pushlstring: unsafe extern "C" fn(L, *const c_char, usize),
         getfield: unsafe extern "C" fn(L, c_int, *const c_char),
+        gc: unsafe extern "C" fn(L, c_int, c_int) -> c_int,
     }
 
     impl Lua {
@@ -57,6 +60,7 @@ mod lua {
                     settop: *lib.get(b"lua_settop\0")?,
                     pushlstring: *lib.get(b"lua_pushlstring\0")?,
                     getfield: *lib.get(b"lua_getfield\0")?,
+                    gc: *lib.get(b"lua_gc\0")?,
                     l,
                     _lib: lib,
                 })
@@ -85,6 +89,14 @@ mod lua {
                 }
                 Ok(s)
             }
+        }
+        /// Lua heap in MB.
+        pub fn heap_mb(&self) -> i32 {
+            unsafe { (self.gc)(self.l, 3, 0) / 1024 } // LUA_GCCOUNT
+        }
+        /// A slice of garbage collection (about a millisecond); true when a whole cycle has finished.
+        pub fn gc_slice(&self) -> bool {
+            unsafe { (self.gc)(self.l, 5, 1024) != 0 } // LUA_GCSTEP
         }
         /// Bridge.call(fn, json) with both passed as real Lua strings.
         pub fn call_bridge(&self, f: &str, args: &str) -> anyhow::Result<String> {
@@ -131,11 +143,30 @@ pub fn host_main() -> ! {
     std::process::exit(code)
 }
 
+/// Garbage that may pile up before it is worth tidying while nobody is waiting for the engine.
+const IDLE_GARBAGE_MB: i32 = 24;
+
+/// Clean up while the engine has nothing to do, so calculations don't stop for it and the memory goes back down.
+/// Stops as soon as a request arrives and returns it.
+fn idle_gc(lua: &lua::Lua, rx: &mpsc::Receiver<String>, clean: &mut i32) -> Option<String> {
+    // twice: the first cycle may have been under way already and miss what was thrown away since
+    for _ in 0..2 {
+        while !lua.gc_slice() {
+            if let Ok(l) = rx.try_recv() {
+                return Some(l);
+            }
+        }
+        *clean = lua.heap_mb();
+    }
+    None
+}
+
 fn host_loop() -> Result<()> {
     let t0 = Instant::now();
     let lua = lua::Lua::open(&paths::lua_dll()).context("loading lua51.dll")?;
     let rt = paths::fwd(&paths::runtime_dir());
     let lua_dir = paths::fwd(&paths::pob_dir().join("runtime").join("lua"));
+    lua.run(BOOT_LUA, "boot.lua")?;
     lua.run(
         &format!(
             "package.path = \"{lua_dir}/?.lua;{lua_dir}/?/init.lua;\" .. package.path\npackage.cpath = \"{rt}/?.dll;\" .. package.cpath\narg = {{}}\ndofile(\"HeadlessWrapper.lua\")\nreturn \"ok\""
@@ -145,9 +176,33 @@ fn host_loop() -> Result<()> {
     lua.run(BRIDGE_LUA, "bridge")?;
     let mut out = std::io::stdout().lock();
     host_write(&mut out, "READY", &t0.elapsed().as_millis().to_string());
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut clean = 0; // heap after the last cleanup
+    let mut next = None;
+    loop {
+        let line = match next.take() {
+            Some(l) => l,
+            None if lua.heap_mb() > clean + IDLE_GARBAGE_MB => match rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(l) => l,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    next = idle_gc(&lua, &rx, &mut clean);
+                    continue;
+                }
+                Err(_) => break,
+            },
+            None => match rx.recv() {
+                Ok(l) => l,
+                Err(_) => break, // the app closed
+            },
+        };
         if line.trim().is_empty() {
             continue;
         }
