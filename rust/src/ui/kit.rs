@@ -294,6 +294,7 @@ pub fn change_parts(t: &str) -> Vec<String> {
                 Some((what, n)) => format!("{n} {what}"),
                 None => p.to_string(),
             };
+            let p = if p.ends_with(" movement") { p + " speed" } else { p };
             let n = p.split('%').next().and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0);
             (n, p)
         })
