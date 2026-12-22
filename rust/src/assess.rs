@@ -117,17 +117,6 @@ pub enum Tone {
     Gold,
     Violet,
 }
-pub fn impact_level(v: f64) -> (&'static str, Tone) {
-    if v >= 0.25 {
-        ("Huge", Tone::Red)
-    } else if v >= 0.1 {
-        ("Big", Tone::Orange)
-    } else if v >= 0.03 {
-        ("Medium", Tone::Yellow)
-    } else {
-        ("Small", Tone::Gray)
-    }
-}
 /// Gear rating = how much a typical level-appropriate rare would improve on it (PoB-measured).
 pub fn gear_rating(upgrade: Option<f64>, has_item: bool) -> (&'static str, Tone) {
     if !has_item {
@@ -172,6 +161,12 @@ pub struct RefundBranch {
     pub ids: Vec<i64>,
     pub points: usize,
     pub loss: Delta,
+}
+impl RefundBranch {
+    /// Worth giving back: it does (almost) nothing for you. The rest is off the build but useful, so it stays for now.
+    pub fn give_back(&self) -> bool {
+        self.loss.value < 0.02
+    }
 }
 pub struct Connector {
     pub id: i64,
@@ -235,17 +230,6 @@ impl VerdictKind {
     pub fn is_upgrade(self) -> bool {
         matches!(self, VerdictKind::BigUpgrade | VerdictKind::Upgrade)
     }
-    /// (title, colour, arrow)
-    pub fn text(self, slot: &str, req_level: f64) -> (String, Tone, &'static str) {
-        match self {
-            VerdictKind::BigUpgrade => ("Equip it — big upgrade".into(), Tone::Teal, "▲"),
-            VerdictKind::Upgrade => ("Equip it".into(), Tone::Green, "▲"),
-            VerdictKind::Sidegrade => ("About the same — your call".into(), Tone::Yellow, "="),
-            VerdictKind::Downgrade => ("Skip it".into(), Tone::Red, "▼"),
-            VerdictKind::KeepForLater => (format!("Keep it — usable at level {req_level}"), Tone::Blue, "◷"),
-            VerdictKind::CantUse => (format!("Can't use it in {slot}"), Tone::Gray, "▼"),
-        }
-    }
 }
 #[derive(Clone)]
 pub struct DropVerdict {
@@ -253,7 +237,6 @@ pub struct DropVerdict {
     pub slot: String,
     pub delta: Delta,
     pub reasons: Vec<String>,
-    pub vs_realistic: Option<f64>,
     pub vs_plan: Option<f64>,
     pub req_level: f64,
     pub alternatives: Vec<(String, Delta)>,
@@ -291,19 +274,7 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
     if let Some(s) = &best.2.spirit_problem {
         reasons.push(format!("Careful: {s}."));
     }
-    let mut vs_realistic = None;
     let mut vs_plan = None;
-    if let Some(e) = a.slots.as_ref().and_then(|s| s.slots.get(&best.0)) {
-        if let Some(ideal) = &e.ideal {
-            let realistic = delta(ideal, &e.empty).value;
-            if let Some(r) = c.results.iter().find(|r| r.slot == best.0) {
-                let cand = delta(&r.stats, &e.empty).value;
-                if realistic > 0.005 {
-                    vs_realistic = Some(cand / realistic);
-                }
-            }
-        }
-    }
     if let Some(p) = a.divergence.as_ref().and_then(|d| d.plan_items.get(&best.0)) {
         let gain = delta(&p.stats, &p.base).value;
         if gain > 0.005 {
@@ -315,7 +286,6 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
         slot: best.0.clone(),
         delta: best.2.clone(),
         reasons,
-        vs_realistic,
         vs_plan,
         req_level,
         alternatives: scored.iter().skip(1).map(|s| (s.0.clone(), s.2.clone())).collect(),
@@ -383,6 +353,9 @@ pub fn slot_name(s: &str) -> String {
     match s {
         "Weapon 1" => "weapon".into(),
         "Weapon 2" => "off-hand".into(),
+        "Flask 1" => "life flask".into(),
+        "Flask 2" => "mana flask".into(),
+        _ if s.starts_with("Charm") => "charm".into(),
         "Ring 1" => "left ring".into(),
         "Ring 2" => "right ring".into(),
         _ => s.to_lowercase(),
@@ -437,9 +410,9 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
     }
     if let Some(su) = s.get("SpiritUnreserved").filter(|v| *v < 0.0) {
         out.push(
-            Advice::new("spirit", "skills", Tab::Skills, 0.2, "One of your buffs is switched off (not enough spirit)")
-                .why(format!("Your persistent skills need {} more spirit than you have, so at least one of them isn't active.", (-su).round()))
-                .how("Remove one herald/aura/buff, or find +Spirit on body armour, amulet or sceptre."),
+            Advice::new("spirit", "skills", Tab::Skills, 0.2, "One of your buffs is off")
+                .why(format!("They need {} more spirit than you have, so at least one of them isn't running.", (-su).round()))
+                .how("Turn one of them off, or find spirit on body armour, amulet or sceptre."),
         );
     }
     for (k, r, label) in [("Str", "ReqStr", "Strength"), ("Dex", "ReqDex", "Dexterity"), ("Int", "ReqInt", "Intelligence")] {
@@ -472,9 +445,9 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
             let name = regex::Regex::new(r"(?i)^\+?\d+%? (to |increased )?").unwrap().replace(&p0.line, "").to_string();
             let name = regex::Regex::new(r"^Adds \d+ to \d+ ").unwrap().replace(&name, "added ").to_string();
             out.push(
-                Advice::new("best-stat", "gear", Tab::Gear, 0.04, format!("Your best damage stat right now: {name}"))
-                    .why(format!("Measured on your character: {}.", best.iter().take(3).map(|(p, d)| format!("{} → +{:.1}% damage", p.line, d.dps_pct)).collect::<Vec<_>>().join("; ")))
-                    .how("Prefer these when choosing between items — the gear suggestions already do."),
+                Advice::new("best-stat", "gear", Tab::Gear, 0.04, format!("Your best stat for damage: {name}"))
+                    .why(format!("Measured on your character: {}.", best.iter().take(3).map(|(p, d)| format!("{} gives +{:.0}%", p.line, d.dps_pct)).collect::<Vec<_>>().join(", ")))
+                    .how("Prefer these when you choose between items. The gear suggestions already do."),
             );
         }
     }
@@ -492,7 +465,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
             format!("Level up {} skill gem{}", under.len(), if under.len() > 1 { "s" } else { "" }),
         )
         .why(format!("{}{} can be higher at your level.", list(&names), if under.len() > 4 { " and more" } else { "" }))
-        .how("Use Uncut Skill Gems of the higher level on them (from drops or the vendor).");
+        .how("Use an uncut skill gem of the higher level on each, from drops or the gem vendor.");
         if imp.is_some() {
             x.impact_note = Some("main skill only".into());
         }
@@ -533,7 +506,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
                         .why(format!(
                             "The build runs {} supports on it; you have {sockets}{}. Each extra socket fits one more support.",
                             sp.plan_support_count,
-                            if sp.sockets_known { "" } else { " (as far as we can tell)" }
+                            if sp.sockets_known { "" } else { " (as far as the app can tell)" }
                         ))
                         .how("Use a Jeweller's Orb on the skill gem."),
                 );
@@ -551,7 +524,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
             let mut steps: Vec<String> = sk.tier_upgrades.iter().map(|t| format!("upgrade {} to {}", t.from, t.to)).collect();
             steps.extend(sk.missing_supports.iter().take(free).map(|x| format!("add {x}")));
             if free < sk.missing_supports.len() {
-                steps.push(format!("consider swapping in {} (sockets are full)", list(&sk.missing_supports[free..].to_vec())));
+                steps.push(format!("or swap in {}, the sockets are full", list(&sk.missing_supports[free..].to_vec())));
             }
             let mut x = Advice::new(format!("sup-{}", sk.skill), "skills", Tab::Skills, 0.03, format!("Adjust the supports on {}", sk.skill)).how(format!("{}.", cap(&list(&steps))));
             if let Some(s) = sk.slots {
@@ -571,7 +544,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
             out.push(
                 Advice::new("skills-off", "skills", Tab::Skills, 0.01, format!("You use {} skill{} the build doesn't", dv.off_plan_skills.len(), if dv.off_plan_skills.len() > 1 { "s" } else { "" }))
                     .why(format!("{}.", list(&dv.off_plan_skills)))
-                    .how("Fine for levelling — swap to the build's setup when it's stronger."),
+                    .how("Fine for levelling. Change to the build's when it's stronger."),
             );
         }
 
@@ -596,14 +569,13 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
         }
         // off-build passives: refund the ones that give (almost) nothing; mention the useful ones to keep for now
         let (branches, _) = refund_plan(a);
-        let cheap: Vec<&RefundBranch> = branches.iter().filter(|b| b.loss.value < 0.01).collect();
-        let useful: Vec<&RefundBranch> = branches.iter().filter(|b| b.loss.value >= 0.01).collect();
+        let (cheap, useful): (Vec<&RefundBranch>, Vec<&RefundBranch>) = branches.iter().partition(|b| b.give_back());
         if !cheap.is_empty() {
             let pts: usize = cheap.iter().map(|b| b.points).sum();
             let names: Vec<String> = cheap.iter().map(|b| if b.points > 1 { format!("{} (+{} on that branch)", b.name, b.points - 1) } else { b.name.clone() }).collect();
-            let mut x = Advice::new("passives-off", "passives", Tab::Passives, 0.03 + pts as f64 * 0.01, format!("Refund {pts} off-build passive point{}", if pts > 1 { "s" } else { "" }))
-                .why(format!("{} — not in the build and they add almost nothing now.", list(&names)))
-                .how("Respec them (gold) and spend the points on the build's next notables.");
+            let mut x = Advice::new("passives-off", "passives", Tab::Passives, 0.03 + pts as f64 * 0.01, format!("Give back {pts} passive point{}", if pts > 1 { "s" } else { "" }))
+                .why(format!("{}. Not in the build, and they add almost nothing now.", list(&names)))
+                .how("It costs gold. Spend the points on what the build takes next.");
             if !useful.is_empty() {
                 x.detail = Some(format!("Keep for now (they still help): {}.", list(&useful.iter().map(|b| b.name.clone()).collect::<Vec<_>>())));
             }
@@ -618,9 +590,9 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
             if d.value > 0.03 {
                 let unique = p.item.rarity == "UNIQUE";
                 let what = if unique { p.item.display_name() } else { format!("{} like the build's", cap(&article(&p.item.base_name))) };
-                let mut x = Advice::new(format!("planitem-{slot}"), "gear", Tab::Gear, d.value, format!("Get the build's {} — you can already wear it", slot_name(slot)))
-                    .why(format!("{what} needs level {}.", p.item.req.level))
-                    .how(if unique { "Buy it on trade or keep an eye out for it." } else { "Craft or buy one with the same kind of stats (see the Gear tab)." });
+                let mut x = Advice::new(format!("planitem-{slot}"), "gear", Tab::Gear, d.value, format!("Get the build's {}", slot_name(slot)))
+                    .why(format!("{what}. You can already wear it."))
+                    .how(if unique { "Buy it on trade or keep an eye out for it." } else { "Craft or buy one with the same kind of stats." });
                 x.impact = Some(d);
                 out.push(x);
             }
@@ -688,9 +660,9 @@ pub fn health_checks(a: &Analysis) -> Vec<Health> {
         ok: low.is_empty(),
         tab: Tab::Gear,
         text: if low.is_empty() {
-            "Fire, cold, lightning capped".into()
+            "Fire, cold and lightning at the 75% limit".into()
         } else {
-            format!("{} — aim for 75%", low.iter().map(|e| format!("{e} {}%", s.g(&format!("{e}Resist")).round())).collect::<Vec<_>>().join(", "))
+            format!("{}. Aim for 75%", low.iter().map(|e| format!("{e} {}%", s.g(&format!("{e}Resist")).round())).collect::<Vec<_>>().join(", "))
         },
     });
     let spirit = s.get("SpiritUnreserved");
@@ -700,7 +672,7 @@ pub fn health_checks(a: &Analysis) -> Vec<Health> {
         ok: spirit.map_or(true, |v| v >= 0.0),
         tab: Tab::Skills,
         text: match spirit {
-            Some(v) if v < 0.0 => format!("{} short — a buff/herald isn't running", (-v).round()),
+            Some(v) if v < 0.0 => format!("{} short, so one of your buffs isn't running", (-v).round()),
             _ => "Enough for your buffs".into(),
         },
     });
@@ -727,7 +699,7 @@ pub fn health_checks(a: &Analysis) -> Vec<Health> {
         ok: ms.unwrap_or(1.0) >= 1.1 || you.state.level < 10.0,
         tab: Tab::Gear,
         text: match ms {
-            Some(m) => format!("{}{}%{}", if m >= 1.0 { "+" } else { "" }, ((m - 1.0) * 100.0).round(), if m < 1.1 { " — boots with movement speed help a lot" } else { "" }),
+            Some(m) => format!("{}{}%{}", if m >= 1.0 { "+" } else { "" }, ((m - 1.0) * 100.0).round(), if m < 1.1 { ". Boots with movement speed help a lot" } else { "" }),
             None => "–".into(),
         },
     });
@@ -740,19 +712,6 @@ pub fn glossary(key: &str) -> Option<&'static str> {
         "attr" => "Gear and gems need Strength/Dexterity/Intelligence. Below the requirement, they don't work properly.",
         _ => return None,
     })
-}
-
-/// Gear rating per slot that has an item or a suggestion.
-pub fn ratings(a: &Analysis) -> Vec<(String, &'static str, Tone)> {
-    let you = a.you();
-    slot_values(a)
-        .into_iter()
-        .filter(|v| you.details.items.contains_key(&v.slot) || v.realistic.is_some())
-        .map(|v| {
-            let (l, t) = gear_rating(v.upgrade.as_ref().map(|u| u.value), you.details.items.contains_key(&v.slot));
-            (v.slot, l, t)
-        })
-        .collect()
 }
 
 pub fn fmt_num(x: Option<f64>, digits: usize) -> String {
@@ -773,7 +732,7 @@ pub fn fmt_num(x: Option<f64>, digits: usize) -> String {
                 }
                 out.push(ch);
             }
-            format!("{}{}{}", if neg { "-" } else { "" }, out, frac)
+            format!("{}{}{}", if neg { "−" } else { "" }, out, frac)
         }
         _ => "–".into(),
     }

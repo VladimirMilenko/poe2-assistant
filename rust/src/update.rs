@@ -15,7 +15,7 @@ fn git(args: &[&str]) -> Result<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().context("git is not installed (https://git-scm.com) — it is needed to update Path of Building")?;
+    let out = cmd.output().context("Updating the game data needs git, which isn't installed (https://git-scm.com)")?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -32,7 +32,7 @@ pub struct Status {
 /// Fetch the branch head (shallow) and compare with what's checked out.
 pub fn check() -> Result<Status> {
     if !paths::pob_dir().join(".git").exists() {
-        bail!("Path of Building isn't a git checkout here — delete the vendor\\pob folder and restart the app to reinstall it.");
+        bail!("The game data can't be updated in place. Delete the vendor\\pob folder and restart the app to get it fresh.");
     }
     git(&["fetch", "--depth", "1", "origin", BRANCH])?;
     let current = git(&["rev-parse", "--short", "HEAD"])?;

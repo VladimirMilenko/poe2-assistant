@@ -1375,7 +1375,7 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
         if let Some(c) = cur {
             if let Some(rl) = c.req_level {
                 if level - rl >= 10.0 {
-                    notes.push(format!("Item requirement is level {rl} — {} levels behind you.", level - rl));
+                    notes.push(format!("Made for level {rl}, {} levels behind you.", level - rl));
                 }
             }
             if slot == "Boots" && !c.has("#% increased movement speed") {
@@ -1386,12 +1386,12 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
                 if ctx.p.archetype == "spell" && is_caster(&b.ty) {
                     let blocked: Vec<&String> = ctx.p.elements.iter().filter(|e| b.tag_set.contains(&format!("no_{e}_spell_mods"))).collect();
                     if !blocked.is_empty() {
-                        notes.push(format!("{} can never roll +{} spell skill levels — switch base.", b.n, blocked.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("/")));
+                        notes.push(format!("{} can never have levels to {} spells. Another kind would.", b.n, blocked.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" or ")));
                     }
                 }
                 if let Some(bb) = best_base {
                     if bb != cb && gd.bases[bb].req.l > b.req.l + 8.0 {
-                        notes.push(format!("Better base available: {} (level {}).", gd.bases[bb].n, gd.bases[bb].req.l));
+                        notes.push(format!("You can already use a better kind: {} (level {}).", gd.bases[bb].n, gd.bases[bb].req.l));
                     }
                 }
             }
@@ -1401,7 +1401,8 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
             _ => vec![],
         };
         if let (Some(c), Some(r)) = (cur, runes.first()) {
-            notes.push(format!("{} empty socket(s) — best rune for you: {} ({}).", c.sockets as i64 - c.rune_count as i64, r.name, r.text));
+            let free = c.sockets as i64 - c.rune_count as i64;
+            notes.push(format!("{} empty socket{}. Best rune: {}, {}.", free, if free == 1 { "" } else { "s" }, r.name, r.text));
         }
         let mut look_keys: Vec<String> = vec![];
         let mut affixes = vec![];

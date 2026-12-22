@@ -115,7 +115,7 @@ impl PoeAccount {
                 break;
             }
         }
-        let Some((server, port)) = server else { bail!("Ports 49082-49084 are busy (is Path of Building open and logging in?).") };
+        let Some((server, port)) = server else { bail!("Another program is signing in right now (Path of Building?). Close it and try again.") };
         // Same as PoB: LaunchServer.lua appends the redirect for the port it managed to bind.
         let url = format!(
             "{AUTH_URL}?client_id={CLIENT_ID}&response_type=code&scope={}&state={state}&code_challenge={challenge}&code_challenge_method=S256&redirect_uri=http://localhost:{port}",
@@ -149,8 +149,8 @@ impl PoeAccount {
             };
             *pending.lock().unwrap() = None;
             let res = match result {
-                None => Err(anyhow!("Login timed out.")),
-                Some((_, false)) => Err(anyhow!("OAuth state mismatch — try again.")),
+                None => Err(anyhow!("The sign-in took too long. Try again.")),
+                Some((_, false)) => Err(anyhow!("The sign-in didn't match. Try again.")),
                 Some((code, true)) => {
                     let redirect = format!("http://localhost:{port}");
                     let scope = SCOPES.join(" ");
@@ -188,7 +188,7 @@ impl PoeAccount {
 
     fn token(&self) -> Result<String> {
         let p = self.poe();
-        let Some(refresh) = p.refresh_token.clone() else { bail!("Not connected to a PoE account.") };
+        let Some(refresh) = p.refresh_token.clone() else { bail!("Your Path of Exile account isn't connected.") };
         if let (Some(at), Some(exp)) = (&p.access_token, p.expiry) {
             if exp > now_ms() + 60_000 {
                 return Ok(at.clone());
@@ -237,7 +237,7 @@ impl PoeAccount {
         let policy = Self::policy_of(endpoint);
         let wait = self.blocked.lock().unwrap().get(policy).copied().unwrap_or(0) - now_ms();
         if wait > 30_000 {
-            bail!("Rate limited by GGG — retry in {} s.", (wait + 999) / 1000);
+            bail!("The game's website asks for a pause. Try again in {} seconds.", (wait + 999) / 1000);
         }
         if wait > 0 {
             std::thread::sleep(Duration::from_millis(wait as u64 + 250)); // short waits: just wait them out
@@ -258,13 +258,13 @@ impl PoeAccount {
                 let mut b = self.blocked.lock().unwrap();
                 let cur = b.get(policy).copied().unwrap_or(0);
                 b.insert(policy, cur.max(now_ms() + wait * 1000));
-                bail!("Rate limited by GGG — retry in {wait} s.")
+                bail!("The game's website asks for a pause. Try again in {wait} seconds.")
             }
             Err(ureq::Error::Status(code, r)) => {
                 let t = r.into_string().unwrap_or_default();
                 bail!("PoE API {code}: {}", t.chars().take(200).collect::<String>())
             }
-            Err(e) => bail!("Could not reach pathofexile.com: {e}"),
+            Err(e) => bail!("Couldn't reach pathofexile.com: {e}"),
         }
     }
 

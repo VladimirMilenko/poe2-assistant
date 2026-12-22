@@ -1870,7 +1870,7 @@ pub fn demo(a: &Analysis) -> BrainPlan {
         full: cur,
         steps,
         insights: vec![
-            Insight { title: "Elemental resistance is your weakest point".into(), text: "At 16% fire resistance you take more than three times the fire damage of a capped character.".into() },
+            Insight { title: "Elemental resistance is your weakest point".into(), text: format!("At {:.0}% fire resistance, fire hits you about {:.1} times as hard as it should.", a.you().state.stats.g("FireResist"), (100.0 - a.you().state.stats.g("FireResist")) / 25.0) },
             Insight { title: "More crit would be wasted".into(), text: "At 9% critical chance, a full critical damage roll adds only 2% damage. Attack speed adds 13%.".into() },
         ],
         evals: 1240,

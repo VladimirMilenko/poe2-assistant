@@ -164,6 +164,10 @@ impl AppState {
         std::fs::read_to_string(paths::state_dir().join("app-state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
     pub fn save(&self) {
+        // screenshots never keep the state they make up
+        if cfg!(feature = "shots") && std::env::args().any(|a| a == "--shots") {
+            return;
+        }
         let dir = paths::state_dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("app-state.json"), serde_json::to_string(self).unwrap_or_default());
