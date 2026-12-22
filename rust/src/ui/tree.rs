@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::store::Store;
-use super::tabs::gold;
+use super::tabs::{counted, gold};
 use crate::assess::RefundBranch;
 use super::view::MainView;
 use super::*;
@@ -37,6 +37,45 @@ pub struct TreeView {
     /// passives a step of the plan asks for: lit up and brought into view
     asked: Vec<i64>,
     pending_fit: bool,
+    /// worked out once and kept until what they're made from changes: a frame is drawn for every move of the mouse
+    map: Option<Rc<Map>>,
+    marks: Option<Marked>,
+    lines: Rc<RefCell<Option<Lines>>>,
+}
+
+/// The tree's own geometry, for one loaded tree.
+struct Map {
+    tree: Arc<TreeLayout>,
+    /// (one end, other end, how it runs, the box around it), without the connections that aren't drawn
+    edges: Vec<(i64, i64, Run, [f32; 4])>,
+    /// the box around the passives that are drawn
+    all: [f32; 4],
+}
+/// The marks, with what they were made from.
+struct Marked {
+    analysis: Option<Arc<Analysis>>,
+    brain: Option<Arc<BrainPlan>>,
+    asked: Vec<i64>,
+    marks: Rc<Marks>,
+}
+impl Marked {
+    fn still(&self, analysis: &Option<Arc<Analysis>>, brain: &Option<Arc<BrainPlan>>, asked: &[i64]) -> bool {
+        same(&self.analysis, analysis) && same(&self.brain, brain) && self.asked == asked
+    }
+}
+/// The connections as drawn, for one view of the tree.
+struct Lines {
+    map: Rc<Map>,
+    marks: Rc<Marks>,
+    view: (f32, f32, f32, Bounds<Pixels>),
+    paths: Vec<(Path, Hsla)>,
+}
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,11 +185,38 @@ fn tone_hex_of(k: Cls) -> u32 {
     }
 }
 
-/// World-space polyline for a connection, following PoB: arcs along a cluster orbit, or across a circle of the
-/// connection's own orbit radius (PoE2 `connection.orbit`, sign = which side), else a straight line.
-fn edge_points(a: &crate::model::TreeNode, b: &crate::model::TreeNode, orb: f64, radii: &[f64]) -> Vec<(f64, f64)> {
+/// How a connection runs, in the tree's own coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Run {
+    Line((f32, f32), (f32, f32)),
+    /// centre, radius, from this angle, by this much
+    Arc((f32, f32), f32, f32, f32),
+}
+impl Run {
+    /// The points to draw it through at `zoom`: as few as look round.
+    fn points(&self, zoom: f32, mut to: impl FnMut(f32, f32)) {
+        match *self {
+            Run::Line(a, b) => {
+                to(a.0, a.1);
+                to(b.0, b.1);
+            }
+            Run::Arc((cx, cy), r, from, by) => {
+                // a straight piece may cut a fifth of a pixel off the curve
+                let step = 2.0 * (1.0 - 0.2 / (r * zoom).max(0.4)).acos();
+                let n = (by.abs() / step).ceil().clamp(1.0, 48.0) as usize;
+                for i in 0..=n {
+                    let t = from + by * i as f32 / n as f32;
+                    to(cx + r * t.cos(), cy + r * t.sin());
+                }
+            }
+        }
+    }
+}
+/// Following PoB: arcs along a cluster orbit, or across a circle of the connection's own orbit radius (PoE2
+/// `connection.orbit`, sign = which side), else a straight line.
+fn run_of(a: &crate::model::TreeNode, b: &crate::model::TreeNode, orb: f64, radii: &[f64]) -> Run {
     use std::f64::consts::PI;
-    let arc = |cx: f64, cy: f64, r: f64| -> Vec<(f64, f64)> {
+    let arc = |cx: f64, cy: f64, r: f64| {
         let a1 = (a.y - cy).atan2(a.x - cx);
         let mut d = (b.y - cy).atan2(b.x - cx) - a1;
         while d > PI {
@@ -159,11 +225,7 @@ fn edge_points(a: &crate::model::TreeNode, b: &crate::model::TreeNode, orb: f64,
         while d < -PI {
             d += 2.0 * PI;
         }
-        let n = ((d.abs() * r) / 18.0).ceil().clamp(2.0, 48.0) as usize;
-        (0..=n).map(|i| {
-            let t = a1 + d * i as f64 / n as f64;
-            (cx + r * t.cos(), cy + r * t.sin())
-        }).collect()
+        Run::Arc((cx as f32, cy as f32), r as f32, a1 as f32, d as f32)
     };
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let dist = (dx * dx + dy * dy).sqrt();
@@ -181,13 +243,95 @@ fn edge_points(a: &crate::model::TreeNode, b: &crate::model::TreeNode, orb: f64,
             return arc(a.gx, a.gy, r);
         }
     }
-    vec![(a.x, a.y), (b.x, b.y)]
+    Run::Line((a.x as f32, a.y as f32), (b.x as f32, b.y as f32))
+}
+fn around(points: impl Iterator<Item = (f32, f32)>) -> [f32; 4] {
+    points.fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)])
+}
+impl Map {
+    fn new(tree: Arc<TreeLayout>) -> Map {
+        let idx: HashMap<i64, &crate::model::TreeNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
+        let drawn = |id: &i64| idx.get(id).copied().filter(|n| n.a.is_none() && n.t != "mastery");
+        let edges = tree
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (a, b))| {
+                let run = run_of(drawn(a)?, drawn(b)?, tree.eo.get(i).copied().unwrap_or(0.0), &tree.radii);
+                let mut pts = vec![];
+                run.points(1.0, |x, y| pts.push((x, y)));
+                Some((*a, *b, run, around(pts.into_iter())))
+            })
+            .collect();
+        let all = around(tree.nodes.iter().filter(|n| n.a.is_none()).map(|n| (n.x as f32, n.y as f32)));
+        Map { edges, all, tree }
+    }
+}
+/// The connections that are in view, batched per look: the glow under them first, then each kind over the plainer ones.
+fn lines(map: &Map, m: &Marks, cam: &Cam, b: &Bounds<Pixels>) -> Vec<(Path, Hsla)> {
+    let z = cam.zoom;
+    let w0 = (z * 7.0).clamp(0.7, 3.2);
+    let rank = |k: Cls| match k {
+        Cls::Other => 0usize,
+        Cls::Plan => 1,
+        Cls::Refund => 2,
+        Cls::Win => 3,
+        Cls::Yours => 4,
+    };
+    let width = [w0, w0 * 1.3, w0 * 1.8, w0 * 1.8, w0 * 1.8];
+    let mut thin: [Option<PathBuilder>; 5] = Default::default();
+    let mut glow: [Option<PathBuilder>; 5] = Default::default();
+    // the part of the tree that's in view, with room for the lines' width
+    let (hw, hh) = ((f32::from(b.size.width) / 2.0 + 40.0) / z, (f32::from(b.size.height) / 2.0 + 40.0) / z);
+    let view = [cam.cx - hw, cam.cy - hh, cam.cx + hw, cam.cy + hh];
+    for (a_, b_, run, bx) in &map.edges {
+        if bx[2] < view[0] || bx[0] > view[2] || bx[3] < view[1] || bx[1] > view[3] {
+            continue;
+        }
+        let ka = m.cls.get(a_).copied().unwrap_or(Cls::Other);
+        let kb = m.cls.get(b_).copied().unwrap_or(Cls::Other);
+        // an edge takes the weaker of its two ends (a path into the build is blue, not gold)
+        let k = rank(ka).min(rank(kb));
+        let add = |pb: &mut PathBuilder| {
+            let mut first = true;
+            run.points(z, |x, y| {
+                let p = TreeView::to_screen(cam, b, x as f64, y as f64);
+                if std::mem::take(&mut first) { pb.move_to(p) } else { pb.line_to(p) }
+            });
+        };
+        add(thin[k].get_or_insert_with(|| PathBuilder::stroke(px(width[k]))));
+        if k > 1 {
+            add(glow[k].get_or_insert_with(|| PathBuilder::stroke(px(w0 * 4.5))));
+        }
+    }
+    let ink = [(0x2a2a2e, if z < 0.08 { 0.6 } else { 0.9 }), (tone_hex_of(Cls::Plan), 0.6), (WARN, 0.95), (GOOD, 0.95), (INK, 0.9)];
+    let glows = glow.into_iter().enumerate().map(|(k, pb)| (pb, ca(ink[k].0, 0.10)));
+    glows.chain(thin.into_iter().enumerate().map(|(k, pb)| (pb, ca(ink[k].0, ink[k].1)))).filter_map(|(pb, ink)| Some((pb?.build().ok()?, ink))).collect()
 }
 
 impl TreeView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        TreeView { store, cam: Default::default(), hover: None, selected: None, drag: None, pending_focus: None, asked: vec![], pending_fit: false }
+        TreeView { store, cam: Default::default(), hover: None, selected: None, drag: None, pending_focus: None, asked: vec![], pending_fit: false, map: None, marks: None, lines: Default::default() }
+    }
+    fn map(&mut self, tree: &Arc<TreeLayout>) -> Rc<Map> {
+        if let Some(m) = self.map.as_ref().filter(|m| Arc::ptr_eq(&m.tree, tree)) {
+            return m.clone();
+        }
+        self.map.insert(Rc::new(Map::new(tree.clone()))).clone()
+    }
+    /// What lights up: the character, the plan and the step you asked to see.
+    fn marks(&mut self, analysis: Option<Arc<Analysis>>, brain: Option<Arc<BrainPlan>>) -> Rc<Marks> {
+        if let Some(m) = self.marks.as_ref().filter(|m| m.still(&analysis, &brain, &self.asked)) {
+            return m.marks.clone();
+        }
+        let mut m = marks(analysis.as_deref(), brain.as_deref());
+        for id in &self.asked {
+            if m.cls.get(id) != Some(&Cls::Yours) {
+                m.cls.insert(*id, Cls::Win);
+            }
+        }
+        self.marks.insert(Marked { analysis, brain, asked: self.asked.clone(), marks: Rc::new(m) }).marks.clone()
     }
     pub fn focus(&mut self, id: i64, cx: &mut Context<Self>) {
         self.selected = Some(id);
@@ -200,6 +344,13 @@ impl TreeView {
         self.asked = ids;
         self.pending_fit = true;
         cx.notify();
+    }
+    /// Move the view a little (to time a frame while panning).
+    #[cfg(feature = "shots")]
+    pub fn nudge(&mut self) {
+        let mut cam = self.cam.borrow_mut();
+        cam.chosen = true;
+        cam.cx += 1.0;
     }
     fn to_screen(cam: &Cam, b: &Bounds<Pixels>, x: f64, y: f64) -> Point<Pixels> {
         let o = b.center();
@@ -227,13 +378,9 @@ impl Render for TreeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.store.read(cx);
         let Some(tree) = s.tree.clone() else { return div().into_any_element() };
-        let mut m = marks(s.analysis.as_deref(), s.brain.as_deref());
-        for id in &self.asked {
-            if m.cls.get(id) != Some(&Cls::Yours) {
-                m.cls.insert(*id, Cls::Win);
-            }
-        }
-        let m = Rc::new(m);
+        let (analysis, brain, art) = (s.analysis.clone(), s.brain.clone(), s.tree_art.clone());
+        let map = self.map(&tree);
+        let m = self.marks(analysis, brain);
         // all asked-for passives in view, as large as fits (needs the size measured by an earlier frame)
         if self.pending_fit {
             let pts: Vec<(f32, f32)> = tree.nodes.iter().filter(|n| self.asked.contains(&n.id)).map(|n| (n.x as f32, n.y as f32)).collect();
@@ -264,101 +411,34 @@ impl Render for TreeView {
         }
         let cam = self.cam.clone();
         let tree2: Arc<TreeLayout> = tree.clone();
-        let m2 = m.clone();
+        let (m2, kept) = (m.clone(), self.lines.clone());
         let selected = self.selected;
-        let art = s.tree_art.clone();
         let canvas_el = canvas(
             {
-                let cam = cam.clone();
-                let tree = tree.clone();
+                let (cam, [x0, y0, x1, y1]) = (cam.clone(), map.all);
                 move |b, _, _| {
                     let mut cam = cam.borrow_mut();
                     cam.bounds = Some(b);
-                    if !cam.chosen {
-                        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-                        for n in tree.nodes.iter().filter(|n| n.a.is_none()) {
-                            x0 = x0.min(n.x);
-                            y0 = y0.min(n.y);
-                            x1 = x1.max(n.x);
-                            y1 = y1.max(n.y);
-                        }
-                        if x1 > x0 {
-                            cam.cx = ((x0 + x1) / 2.0) as f32;
-                            cam.cy = ((y0 + y1) / 2.0) as f32;
-                            cam.zoom = (f32::from(b.size.width) / (x1 - x0) as f32).min(f32::from(b.size.height) / (y1 - y0) as f32) * 0.95;
-                        }
+                    if !cam.chosen && x1 > x0 {
+                        cam.cx = (x0 + x1) / 2.0;
+                        cam.cy = (y0 + y1) / 2.0;
+                        cam.zoom = (f32::from(b.size.width) / (x1 - x0)).min(f32::from(b.size.height) / (y1 - y0)) * 0.95;
                     }
                 }
             },
             move |b, _, window, _| {
                 let cam = cam.borrow();
-                let idx: HashMap<i64, &crate::model::TreeNode> = tree2.nodes.iter().map(|n| (n.id, n)).collect();
                 window.paint_quad(fill(b, c(BG)));
                 let z = cam.zoom;
-                let w0 = (z * 7.0).clamp(0.7, 3.2);
 
-                // ── connections: arcs and lines, batched per style ──
-                let rank = |k: Cls| match k {
-                    Cls::Other => 0u8,
-                    Cls::Plan => 1,
-                    Cls::Refund => 2,
-                    Cls::Win => 3,
-                    Cls::Yours => 4,
-                };
-                let mut batches: HashMap<(u8, bool), PathBuilder> = HashMap::new();
-                for (i, (a_, b_)) in tree2.edges.iter().enumerate() {
-                    let (Some(na), Some(nb)) = (idx.get(a_), idx.get(b_)) else { continue };
-                    if na.a.is_some() || nb.a.is_some() || na.t == "mastery" || nb.t == "mastery" {
-                        continue;
-                    }
-                    let ka = m2.cls.get(a_).copied().unwrap_or(Cls::Other);
-                    let kb = m2.cls.get(b_).copied().unwrap_or(Cls::Other);
-                    // an edge takes the weaker of its two ends (a path into the build is blue, not gold)
-                    let k = if rank(ka) <= rank(kb) { ka } else { kb };
-                    let k = if k == Cls::Yours && !(ka == Cls::Yours && kb == Cls::Yours) { Cls::Plan } else { k };
-                    let pts = edge_points(na, nb, tree2.eo.get(i).copied().unwrap_or(0.0), &tree2.radii);
-                    // cull edges fully off-screen
-                    let sp: Vec<Point<Pixels>> = pts.iter().map(|(x, y)| Self::to_screen(&cam, &b, *x, *y)).collect();
-                    if !sp.iter().any(|p| b.dilate(px(40.)).contains(p)) {
-                        continue;
-                    }
-                    let lit = k != Cls::Other && k != Cls::Plan;
-                    let mut add = |glow: bool| {
-                        let w = match (k, glow) {
-                            (_, true) => w0 * 4.5,
-                            (Cls::Other, _) => w0,
-                            (Cls::Plan, _) => w0 * 1.3,
-                            _ => w0 * 1.8,
-                        };
-                        let pb = batches.entry((rank(k), glow)).or_insert_with(|| PathBuilder::stroke(px(w)));
-                        pb.move_to(sp[0]);
-                        for p in &sp[1..] {
-                            pb.line_to(*p);
-                        }
-                    };
-                    if lit {
-                        add(true);
-                    }
-                    add(false);
+                // ── connections: kept while the view stays where it is (hovering, a new label) ──
+                let view = (z, cam.cx, cam.cy, b);
+                let mut kept = kept.borrow_mut();
+                if !kept.as_ref().map_or(false, |l| l.view == view && Rc::ptr_eq(&l.marks, &m2) && Rc::ptr_eq(&l.map, &map)) {
+                    *kept = Some(Lines { paths: lines(&map, &m2, &cam, &b), map: map.clone(), marks: m2.clone(), view });
                 }
-                let style = |r: u8, glow: bool| -> Hsla {
-                    let (hex, a) = match r {
-                        0 => (0x2a2a2e, if z < 0.08 { 0.6 } else { 0.9 }),
-                        1 => (tone_hex_of(Cls::Plan), 0.6),
-                        2 => (WARN, 0.95),
-                        3 => (GOOD, 0.95),
-                        _ => (INK, 0.9),
-                    };
-                    ca(hex, if glow { 0.10 } else { a })
-                };
-                for glow in [true, false] {
-                    for r in 0..=4u8 {
-                        if let Some(pb) = batches.remove(&(r, glow)) {
-                            if let Ok(p) = pb.build() {
-                                window.paint_path(p, style(r, glow));
-                            }
-                        }
-                    }
+                for (path, ink) in kept.iter().flat_map(|l| &l.paths) {
+                    window.paint_path(path.clone(), *ink);
                 }
 
                 // ── nodes ──
@@ -612,7 +692,7 @@ impl MainView {
             out = out.child(
                 col()
                     .gap(px(S16))
-                    .child(side_head(&st.title, &st.gain, &st.why))
+                    .child(side_head(&st.title, &st.gain, &st.why).children(counted(s.brain.as_deref(), st)))
                     .child(how_lines(&st.how, true))
                     .children(st.note.clone().map(small))
                     .when(!ids.is_empty(), |d| d.child(row().pt(px(S4)).child(primary("tree-show", "Show me").on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx)))))),
@@ -633,9 +713,13 @@ impl MainView {
         let win_row = |id: i64, name: &str, n: f64, d: &Delta| {
             press_row(("win", id as usize)).py(px(10.)).gap(px(S12)).child(art_tile(art(id), Ico::Star, 36.)).child(col().flex_1().gap(px(0.)).child(body(name.to_string())).child(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(label(points(n))).child(gain_or(d, false, "").text_size(px(T_SMALL)).line_height(px(19.))))).on_click(go(id))
         };
-        // the step's own goal isn't repeated here
-        let goal = step.and_then(|st| step_nodes(a, st).last().copied()).or(wins.first().filter(|_| step.is_none()).map(|w| w.0));
-        let rest: Vec<_> = wins.iter().filter(|w| Some(w.0) != goal).take(8).collect();
+        // what the step takes, and what it names as its goal, isn't repeated here (alone, from where you are now, it has other
+        // numbers)
+        let (ids, title_) = match step {
+            Some(st) => (step_nodes(a, st), st.title.as_str()),
+            None => (wins.first().map(|w| w.0).into_iter().collect(), ""),
+        };
+        let rest: Vec<_> = wins.iter().filter(|w| !ids.contains(&w.0) && !title_.contains(&w.1)).take(8).collect();
         if !rest.is_empty() {
             let heading = if a.divergence.is_some() { "Close by in the build" } else { "Close by" };
             out = out.child(col().gap(px(S4)).child(title(heading)).child(rows(rest.iter().map(|(id, name, n, d, _)| win_row(*id, name, *n, d)))));
@@ -714,4 +798,34 @@ fn minus(d: &Delta) -> Delta {
 }
 fn cap_count(n: usize) -> String {
     crate::assess::cap(&count(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{marks, Analysis, Arc, BrainPlan, Marked, Rc, Run}; // (all of it would bring in gpui's own `test`)
+    #[test]
+    fn marks_are_made_again_when_their_source_changes() {
+        let (a, b, plan) = (Arc::new(Analysis::default()), Arc::new(Analysis::default()), Arc::new(BrainPlan::default()));
+        let m = Marked { analysis: Some(a.clone()), brain: None, asked: vec![1], marks: Rc::new(marks(None, None)) };
+        assert!(m.still(&Some(a.clone()), &None, &[1]));
+        assert!(!m.still(&Some(b), &None, &[1])); // another analysis, even an equal one
+        assert!(!m.still(&None, &None, &[1]));
+        assert!(!m.still(&Some(a.clone()), &Some(plan), &[1]));
+        assert!(!m.still(&Some(a), &None, &[1, 2]));
+    }
+    #[test]
+    fn arcs_look_round_at_every_zoom() {
+        let run = Run::Arc((100.0, 50.0), 335.0, 0.5, 1.8);
+        for zoom in [0.01, 0.03, 0.1, 0.4, 1.2] {
+            let mut p = vec![];
+            run.points(zoom, |x, y| p.push((x, y)));
+            let end = |t: f32| (100.0 + 335.0 * t.cos(), 50.0 + 335.0 * t.sin());
+            for (got, want) in [(p[0], end(0.5)), (p[p.len() - 1], end(2.3))] {
+                assert!((got.0 - want.0).abs() < 0.1 && (got.1 - want.1).abs() < 0.1);
+            }
+            // the middle of a piece is where it's furthest from the curve
+            let off = p.windows(2).map(|w| 335.0 - ((w[0].0 + w[1].0) / 2.0 - 100.0).hypot((w[0].1 + w[1].1) / 2.0 - 50.0)).fold(0.0, f32::max);
+            assert!(off * zoom < 0.25, "{off} at {zoom} with {} points", p.len());
+        }
+    }
 }

@@ -394,7 +394,8 @@ impl Busy for Button {
 /// A few choices of one thing.
 pub fn segmented<K: Clone + PartialEq + 'static>(id: &str, options: &[(K, &str)], current: &K, pick: impl Fn(&K, &mut Window, &mut App) + 'static) -> Div {
     let pick = std::rc::Rc::new(pick);
-    div().flex().flex_row().flex_none().p(px(2.)).gap(px(2.)).rounded(px(R_CTRL + 2.)).bg(c(SURFACE)).children(options.iter().enumerate().map(|(i, (k, text))| {
+    // (see-through, so the track shows on the background and on a surface alike)
+    div().flex().flex_row().flex_none().p(px(2.)).gap(px(2.)).rounded(px(R_CTRL + 2.)).bg(ca(0xffffff, 0.05)).children(options.iter().enumerate().map(|(i, (k, text))| {
         let on = k == current;
         let (k, pick) = (k.clone(), pick.clone());
         div()

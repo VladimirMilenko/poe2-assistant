@@ -7,6 +7,7 @@ use super::store::Store;
 use super::view::MainView;
 use super::*;
 use crate::assess::Tab;
+use crate::brain::{BrainPlan, Step};
 use crate::model::Analysis;
 
 /// Click handler that runs a store action.
@@ -49,6 +50,15 @@ impl MainView {
         let s = self.store.read(cx);
         match &s.analysis {
             Some(a) if a.you.is_some() => Ok(a.clone()),
+            _ if s.waiting() => Err(match s.svc.account.poe().last_error.filter(|_| !s.syncing) {
+                Some(e) => {
+                    let retry = on(&self.store, |s: &mut Store, cx| s.sync_now(cx));
+                    let setup = on(&self.store, |s: &mut Store, cx| s.set_tab(Tab::Setup, cx));
+                    let buttons = row().gap(px(S16)).child(primary("retry", "Try again").on_click(retry)).child(link("err-setup", "Open setup").on_click(setup));
+                    col().gap(px(S24)).child(empty("Your character couldn't be read", sentences(&e))).child(buttons).into_any_element()
+                }
+                None => col().gap(px(S16)).child(lead("Reading your character")).child(working("From the game's website. This takes a few seconds.")).into_any_element(),
+            }),
             _ if s.busy => Err(col().gap(px(S16)).child(lead("Working out your numbers")).child(working("The first time takes a few seconds.")).into_any_element()),
             _ if s.error.is_some() => {
                 let e = s.error.clone().unwrap_or_default();
@@ -85,6 +95,10 @@ pub fn best_gain(d: &crate::assess::Delta) -> String {
         k.dps_pct = 0.0; // the bigger of the two
     }
     crate::assess::phrases(&k, true).0.into_iter().next().unwrap_or_else(|| "a little".into()).replace(' ', "\u{a0}")
+}
+/// Under a step's gain, away from Home: the plan counts it on top of the steps before it, if there are any.
+pub fn counted(plan: Option<&BrainPlan>, step: &Step) -> Option<Div> {
+    plan?.steps.first().filter(|f| f.id != step.id).map(|_| label("Counted after the steps before it on Home."))
 }
 /// A step of the plan (or a tip) leading a page: what to do in display type, what it gives, and why.
 pub fn step_head(title: &str, gain_: &crate::assess::Delta, why: &str) -> Div {

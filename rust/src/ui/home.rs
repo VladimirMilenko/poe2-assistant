@@ -33,13 +33,11 @@ struct Todo {
 }
 impl Todo {
     fn from_step(s: &Step, a: &Analysis) -> Self {
-        // every gem it's about, not a selection
-        let how = if s.kind == StepKind::Gems { all_gems(a) } else { s.how.clone() };
         Todo {
             id: s.id.clone(),
             title: sentences(&s.title),
             why: Some(sentences(&s.why)).filter(|w| !w.is_empty()),
-            how: if how.len() < s.how.len() { s.how.clone() } else { how },
+            how: s.how.clone(),
             in_order: matches!(s.kind, StepKind::Points | StepKind::Respec | StepKind::Supports),
             note: s.note.clone(),
             gain: Some(s.gain.clone()),
@@ -87,13 +85,10 @@ impl Todo {
         move |_, _, cx| {
             let (slot, nodes) = (slot.clone(), nodes.clone());
             me.update(cx, |this, cx| {
-                if let Some(s) = slot {
-                    this.open(&s);
-                }
                 if tab == Tab::Passives && !nodes.is_empty() {
                     this.tree_view.update(cx, |t, cx| t.show(nodes, cx));
                 }
-                this.store.update(cx, |s, cx| s.set_tab(tab, cx));
+                this.go_to(tab, slot.as_deref(), cx);
             })
         }
     }
@@ -103,8 +98,8 @@ impl Todo {
             .then(|| col().gap(px(S12)).when(!self.how.is_empty(), |d| d.child(how_lines(&self.how, self.in_order))).children(self.note.clone().map(|n| small(n).max_w(px(620.)))))
     }
 }
-/// Every gem that can be higher: "Herald of Ice 5 → 10".
-pub fn all_gems(a: &Analysis) -> Vec<String> {
+/// Every gem that can be higher, for the tips shown before there's a plan: "Herald of Ice 5 → 10".
+fn all_gems(a: &Analysis) -> Vec<String> {
     a.you().details.groups.iter().flat_map(|g| g.to_level()).map(|x| format!("{} {} → {}", x.name, x.level, x.max_level.unwrap_or(x.level))).collect()
 }
 fn lowest_res(a: &Analysis) -> f64 {
@@ -112,7 +107,7 @@ fn lowest_res(a: &Analysis) -> f64 {
     ["FireResist", "ColdResist", "LightningResist"].iter().map(|k| st.g(k)).fold(f64::MAX, f64::min)
 }
 /// The page's sentence before there's a plan: what the best tip would give.
-fn tip_headline(t: &Advice) -> Option<Div> {
+fn tip_headline(t: &Advice, a: &Analysis) -> Option<Div> {
     let d = t.impact.as_ref().filter(|d| d.value > 0.005)?;
     let what = match t.id.as_str() {
         "gems" => "Higher gems".into(),
@@ -120,14 +115,20 @@ fn tip_headline(t: &Advice) -> Option<Div> {
         "passives-next" => "Your next passive points".into(),
         id => {
             let slot = id.strip_prefix("gear-").or(id.strip_prefix("planitem-"))?;
-            better(slot)
+            better(slot, a.you().details.items.contains_key(slot))
         }
     };
     Some(says(&[(format!("{what} would give "), INK), (super::tabs::best_gain(d), GOOD)]))
 }
-/// "A better weapon", "Better boots"
-pub fn better(slot: &str) -> String {
-    format!("{} {}", if slot.contains("Gloves") || slot.contains("Boots") { "Better" } else { "A better" }, crate::assess::slot_name(slot))
+/// "A better weapon", "Better boots"; with nothing worn there: "A body armour", "Boots", "A ring"
+pub fn better(slot: &str, worn: bool) -> String {
+    let name = crate::assess::slot_name(slot);
+    match (worn, slot.contains("Gloves") || slot.contains("Boots")) {
+        (true, true) => format!("Better {name}"),
+        (true, false) => format!("A better {name}"),
+        (false, true) => crate::assess::cap(&name),
+        (false, false) => crate::assess::cap(&crate::assess::article(if name.ends_with(" ring") { "ring" } else { &name })),
+    }
 }
 
 /// The page's sentence and the line under it.
@@ -148,13 +149,16 @@ fn headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
         0 => {
             let (g, other) = if damage { (ehp_of as fn(&crate::model::Stats) -> f64, "tankiness") } else { (dps_of as fn(&crate::model::Stats) -> f64, "damage") };
             let too = if g(&p.full) > g(&p.now) * 1.03 { format!(", and {}", line(g, &p.full, other)) } else { String::new() };
-            format!("That's with every step below{too}. The step that's worth most comes first.")
+            format!("That's with every step below{too}. What helps most for the least trouble comes first.")
         }
         1 => "One change you can make right now.".to_string(),
         k => format!("{} changes you can make right now, in this order.", crate::assess::cap(&count(k))),
     };
     if free > 0 && f(&p.full) > f(goal) * 1.03 {
         note += &format!(" After that, the steps below take you to {}.", n(f(&p.full)));
+    }
+    if p.steps.len() > 1 {
+        note += " Each gain counts on top of the steps before it.";
     }
     (says, note)
 }
@@ -194,7 +198,7 @@ impl MainView {
             None => {
                 let note = if s.brain_busy { "The best order for you is being worked out. Until then, what helps most is at the top." } else { "What helps most is at the top." };
                 let head = match tips.first() {
-                    Some(t) => tip_headline(t).unwrap_or_else(|| lead("Here's what helps most")),
+                    Some(t) => tip_headline(t, &a).unwrap_or_else(|| lead("Here's what helps most")),
                     None => lead("You're in good shape"),
                 };
                 (page_head(head, note), tips.iter().map(|t| Todo::from_advice(t, &a)).collect(), vec![])
@@ -206,7 +210,7 @@ impl MainView {
             out = out.child(n);
         }
         // the page's sentence already said what the first tip gives
-        let said = plan.is_none() && tips.first().map_or(false, |t| tip_headline(t).is_some());
+        let said = plan.is_none() && tips.first().map_or(false, |t| tip_headline(t, &a).is_some());
         let mut first = col().gap(px(S32)).child(head);
         if let Some(t) = now_list.first() {
             first = first.child(
@@ -234,7 +238,7 @@ impl MainView {
         });
         out = out.child(first);
         if !later.is_empty() {
-            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet. Each gain counts on top of the steps before it.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
+            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
         }
 
         out = out.child(self.standing(&a, plan.as_deref(), &store));

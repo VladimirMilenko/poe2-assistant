@@ -4,7 +4,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::store::Store;
-use super::tabs::{best_gain, step_head};
+use super::tabs::{best_gain, counted, step_head};
 use super::view::MainView;
 use super::*;
 use crate::assess::{delta, list, Delta};
@@ -38,7 +38,12 @@ impl MainView {
         };
         let gem_rows = || rows(low.iter().map(|x| slim_row().child(body(x.name.clone()).flex_1()).child(body(inks(&[(format!("{} → ", x.level), SOFT), (format!("{}", x.max_level.unwrap_or(x.level)), INK)])).flex_none().font_features(tabular()))));
         const HOW_GEMS: &str = "Use an uncut gem of the higher level on each, from drops or a gem vendor.";
-        let step_part = |st: &Step| if st.kind == StepKind::Gems && !low.is_empty() { col().gap(px(S12)).child(small(HOW_GEMS)).child(gem_rows()) } else { how_lines(&st.how, true) }.children(st.note.clone().map(small));
+        // (the step's own lines: they also say which gem has to wait, and for what)
+        let step_part = |st: &Step| {
+            let gems = st.kind == StepKind::Gems;
+            col().gap(px(S12)).when(gems, |d| d.child(small(HOW_GEMS))).child(how_lines(&st.how, !gems)).children(st.note.clone().map(small))
+        };
+        let after = |st: &Step| counted(s.brain.as_deref(), st);
         let swap_card = swap.as_ref().map(|(p, d)| object().child(supports(p, d, !swap_first)));
         let gems = (!low.is_empty()).then(|| {
             let heading = row()
@@ -50,12 +55,12 @@ impl MainView {
         });
         let mut out = page();
         if let Some(st) = steps.first() {
-            out = out.child(col().gap(px(S24)).child(step_head(&st.title, &st.gain, &sentences(&st.why))).child(step_part(st)));
+            out = out.child(col().gap(px(S24)).child(step_head(&st.title, &st.gain, &sentences(&st.why)).children(after(st))).child(step_part(st)));
             for st in &steps[1..] {
                 out = out.child(
                     col()
                         .gap(px(S12))
-                        .child(col().gap(px(S4)).child(row().items_start().gap(px(S16)).child(title(sentences(&st.title)).flex_1()).child(gain_end(&st.gain, false).pt(px(4.)))).when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why)))))
+                        .child(col().gap(px(S4)).child(row().items_start().gap(px(S16)).child(title(sentences(&st.title)).flex_1()).child(gain_end(&st.gain, false).pt(px(4.)))).when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why)))).children(after(st)))
                         .child(step_part(st)),
                 );
             }

@@ -7,7 +7,10 @@
 //!   --item file.txt   the item to check (else the last one copied)
 //!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
 //!   --click 900,455/300,520   click these points (px) on the first tab before its picture is taken
+//!   --time 60   also draw each page that often and say how long a frame takes (CPU only)
 //! Tabs: home item journey coach gear skills tree combat stats setup hud verdict. No trade or update requests are made.
+//!   poe2-helper --shots <dir> --drill   no pictures: a level-up while planning, the engine dying, and a switch to another
+//!       character, checked on the real store. Changes the state folder: only with POE2_STATE_DIR and POE2_CONFIG set.
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -189,17 +192,137 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
     }
 }
 
+/// Wait until nothing is calculated any more, the plan included.
+async fn settle(store: &Entity<Store>, secs: u64, cx: &mut AsyncApp) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        cx.background_executor().timer(Duration::from_millis(100)).await;
+        if store.read_with(cx, |s, _| !s.busy && !s.brain_busy && !s.checking && !s.bulk_busy) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What goes wrong when things happen at the same time. Returns the number of failures.
+async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
+    use crate::brain::Cost;
+    use crate::config::{store_character, stored_character};
+    use crate::service::Event;
+    if std::env::var_os("POE2_STATE_DIR").is_none() || std::env::var_os("POE2_CONFIG").is_none() {
+        println!("FAIL drill: set POE2_STATE_DIR and POE2_CONFIG to copies");
+        return 1;
+    }
+    let mut fails = 0;
+    let mut check = |ok: bool, what: &str| {
+        println!("{} {what}", if ok { "OK  " } else { "FAIL" });
+        fails += i32::from(!ok);
+    };
+    let wait = |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms));
+    // the plan on screen is for the character on screen
+    let fits = |s: &Store| matches!((&s.brain, &s.analysis), (Some(p), Some(a)) if a.you.as_ref().map_or(false, |y| ["Life", "TotalEHP", "CombinedDPS"].iter().all(|k| (y.state.stats.g(k) - p.now.g(k)).abs() < 0.01)));
+
+    let done = settle(store, 120, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s)), "a plan after the start");
+    check(store.read_with(cx, |s, _| s.brain.iter().flat_map(|p| p.steps.iter()).all(|x| x.cost != Cost::Gold(0.0))), "the first plan knows what a respec costs");
+    let Some(was) = stored_character() else {
+        println!("FAIL drill: needs a synced character");
+        return 1;
+    };
+    let level = store.read_with(cx, |s, _| s.analysis.as_ref().map_or(0.0, |a| a.level()));
+    let own = store.read_with(cx, |s, _| s.analysis.as_ref().and_then(|a| a.you().details.items.get("Weapon 1").map(|i| i.raw.clone()))).unwrap_or_default();
+    // the same character under another name or level
+    let save = |name: &str, level: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&was.json).unwrap_or_default();
+        let ch = if v["character"].is_object() { &mut v["character"] } else { &mut v };
+        ch["level"] = serde_json::json!(level as i64);
+        ch["name"] = serde_json::json!(name);
+        store_character(&crate::config::StoredCharacter { hash: format!("{name}{level}"), at: 0, name: name.into(), json: v.to_string() });
+    };
+    let event = |name: &str| Event::Character { changed: true, level: None, name: name.into() };
+
+    // ── a level-up, and an item checked while the plan for it is being worked out ──
+    let kept = own.lines().map(|l| if l.starts_with("Physical Damage:") { "Physical Damage: 300-500".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+    let kept = regex::Regex::new(r"(?m)^(LevelReq:|Requires:? Level:?|Level:) *\d+").unwrap().replace(&kept, format!("$1 {}", level + 1.0).as_str()).to_string() + "\n100% increased Physical Damage\nAdds 50 to 90 Physical Damage\n";
+    save(&was.name, level + 1.0);
+    store.update(cx, |s, cx| {
+        s.st.level = level;
+        s.st.history.insert(0, crate::config::HistoryEntry { at: 0, name: "Kept".into(), rarity: "RARE".into(), slot: "Weapon 1".into(), verdict: "KEEP FOR LATER".into(), impact: String::new(), raw: kept });
+        s.on_event(event(&was.name), cx);
+    });
+    while store.read_with(cx, |s, _| s.busy) {
+        wait(50, cx).await;
+    }
+    wait(700, cx).await;
+    store.update(cx, |s, cx| s.check_item(own.clone(), true, cx));
+    let done = settle(store, 60, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level + 1.0)), "level-up and item check while planning: the new plan arrives");
+    check(store.read_with(cx, |s, _| s.bulk.iter().any(|b| b.source == "kept" && b.rows.iter().any(|r| r.kind.map_or(false, |k| k.is_upgrade())))), "the level-up: an item kept for this level can be worn now");
+
+    // ── the engine dies: before an item check, and in the middle of a plan ──
+    let answer = |s: &Store| s.check.as_ref().map(|c| (c.compare.base.g("Life"), c.compare.base.g("CombinedDPS"), c.verdict.as_ref().map(|v| v.kind)));
+    let before = store.read_with(cx, |s, _| answer(s));
+    store.update(cx, |s, cx| {
+        s.svc.pob.kill();
+        s.check_item(own.clone(), true, cx);
+    });
+    let done = settle(store, 60, cx).await;
+    let after = store.read_with(cx, |s, _| answer(s));
+    check(done && before.is_some() && before == after, &format!("the engine died: an item check gives the same answer ({before:?}, {after:?})"));
+    store.update(cx, |s, cx| {
+        s.brain = None;
+        s.think(cx);
+    });
+    wait(700, cx).await;
+    store.update(cx, |s, _| s.svc.pob.kill());
+    let done = settle(store, 60, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s)), "the engine died in the middle of a plan: the plan still arrives");
+
+    // ── another character ──
+    let other = "Someone else";
+    store.update(cx, |s, cx| {
+        s.svc.account.set_poe(serde_json::json!({ "character": other }));
+        s.st.use_account = true;
+        s.analyze(cx);
+        s.check_item(own.clone(), true, cx);
+    });
+    check(store.read_with(cx, |s, _| s.waiting() && s.analysis.is_none() && s.brain.is_none() && s.check.is_none()), "another character is picked: nothing of the first one stays");
+    save(other, level - 5.0);
+    store.update(cx, |s, cx| s.on_event(event(other), cx));
+    let mut mixed = false;
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(60) && store.read_with(cx, |s, _| s.busy || s.brain_busy) {
+        mixed |= store.read_with(cx, |s, _| s.brain.is_some() && !fits(s));
+        wait(50, cx).await;
+    }
+    check(!mixed && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level - 5.0)), "the other character gets its own plan");
+    store.update(cx, |s, cx| s.set_plan_text(if s.st.plan_text.is_empty() { was.json.clone() } else { String::new() }, String::new(), cx));
+    check(store.read_with(cx, |s, _| s.brain.is_none()), "another target build: the old plan goes away");
+    let _ = settle(store, 60, cx).await;
+
+    // ── nobody set up yet, several items pasted ──
+    store.update(cx, |s, cx| {
+        stage(s, "new", cx);
+        s.check_many(vec![own.clone(), own.clone()], "pasted".into(), cx);
+    });
+    check(store.read_with(cx, |s, _| s.check_failed.is_some()), "several items without a character: the page says what's missing");
+
+    store.update(cx, |s, _| s.svc.account.set_poe(serde_json::json!({ "character": null })));
+    store_character(&was);
+    fails
+}
+
 pub fn start(store: Entity<Store>, cx: &mut App) {
     let dir = std::path::PathBuf::from(arg("--shots").unwrap_or_else(|| "shots".into()));
     let _ = std::fs::create_dir_all(&dir);
     let tabs: Vec<String> = arg("--tabs").unwrap_or_else(|| "home,item,journey,coach,gear,skills,tree,combat,stats,setup,hud,verdict".into()).split(',').map(String::from).collect();
     let dim = arg("--size").unwrap_or_else(|| "1320x880".into());
-    let (w, h) = dim.split_once('x').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))).unwrap_or((1320., 880.));
+    let (dim_w, h) = dim.split_once('x').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))).unwrap_or((1320., 880.));
     let scrolls: Vec<i32> = arg("--scroll").unwrap_or_else(|| "0".into()).split(',').filter_map(|x| x.parse().ok()).collect();
     let wait = arg("--wait").and_then(|x| x.parse().ok()).unwrap_or(40u64);
     cx.spawn(async move |cx| {
         let s2 = store.clone();
-        let main = match cx.update(|cx| gpui_kit::open_window(hidden(w, h), cx, move |window, cx| cx.new(|cx| {
+        let main = match cx.update(|cx| gpui_kit::open_window(hidden(dim_w, h), cx, move |window, cx| cx.new(|cx| {
             let mut v = view::MainView::new(s2, window, cx);
             let light: Vec<i64> = arg("--light").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
             if !light.is_empty() {
@@ -214,14 +337,15 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
                 std::process::exit(1);
             }
         };
-        // wait for the analysis (and whatever it starts: art, item check)
+        // wait for the analysis and the plan
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(wait) {
-            cx.background_executor().timer(Duration::from_millis(200)).await;
-            if store.read_with(cx, |s, _| !s.busy) {
-                break;
-            }
+        if std::env::args().any(|a| a == "--drill") {
+            let fails = drill(&store, cx).await;
+            println!("{} in {:.0} s", if fails == 0 { "DRILL OK" } else { "DRILL FAILED" }, t0.elapsed().as_secs_f64());
+            store.update(cx, |s, _| s.svc.pob.kill());
+            std::process::exit(fails);
         }
+        settle(&store, wait, cx).await;
         println!("fonts: {} / {}", super::display_font(), super::text_font());
         println!("ready after {} ms", t0.elapsed().as_millis());
         store.update(cx, |s, cx| {
@@ -273,7 +397,7 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
                 cx.notify();
             });
             for p in clicks.drain(..) {
-                snap(main.0, (w, h), dir.join("click-before.png"), cx).await;
+                snap(main.0, (dim_w, h), dir.join("click-before.png"), cx).await;
                 let _ = main.0.update(cx, |_, w, cx| {
                     let m = Modifiers::default();
                     w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: None, modifiers: m }), cx);
@@ -281,10 +405,30 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
                     w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1 }), cx);
                 });
             }
+            if let Some(n) = arg("--time").and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0) {
+                let _ = main.0.update(cx, |_, w, _| w.resize(size(px(dim_w), px(h))));
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                for moving in [false, true].into_iter().take(if t == "tree" { 2 } else { 1 }) {
+                    let mut ms: Vec<f64> = vec![];
+                    for _ in 0..n {
+                        if moving {
+                            main.1.update(cx, |v, cx| v.tree_view.update(cx, |t, _| t.nudge()));
+                        }
+                        let _ = main.0.update(cx, |_, w, cx| {
+                            w.refresh();
+                            let t = Instant::now();
+                            w.draw(cx).clear(cx);
+                            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        });
+                    }
+                    ms.sort_by(|a, b| a.total_cmp(b));
+                    println!("{t}{}: {:.2} ms a frame in the middle, {:.2} at worst", if moving { ", moving" } else { "" }, ms[ms.len() / 2], ms[ms.len() - 1]);
+                }
+            }
             for y in &scrolls {
                 SCROLL.store(*y, std::sync::atomic::Ordering::Relaxed);
                 let name = if *y == 0 { format!("{t}.png") } else { format!("{t}-{y}.png") };
-                snap(main.0, (w, h), dir.join(name), cx).await;
+                snap(main.0, (dim_w, h), dir.join(name), cx).await;
             }
             SCROLL.store(0, std::sync::atomic::Ordering::Relaxed);
         }
