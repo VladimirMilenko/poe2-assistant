@@ -511,6 +511,12 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
             store.update(cx, |s, _| s.svc.pob.kill());
             std::process::exit(fails);
         }
+        if std::env::args().any(|a| a == "--drill-maps") {
+            let fails = super::shots_maps::drill(&store, cx).await;
+            println!("{} in {:.0} s", if fails == 0 { "DRILL OK" } else { "DRILL FAILED" }, t0.elapsed().as_secs_f64());
+            store.update(cx, |s, _| s.svc.pob.kill());
+            std::process::exit(fails);
+        }
         settle(&store, wait, cx).await;
         println!("fonts: {} / {}", super::display_font(), super::text_font());
         println!("ready after {} ms", t0.elapsed().as_millis());

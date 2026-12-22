@@ -9,8 +9,6 @@ use crate::maps::Choice;
 pub struct Place {
     /// `Boss::area_id`
     pub area: &'static str,
-    /// 1 to 5; the places of one stage come in any order
-    pub stage: u32,
     /// areas whose boss is beaten if this one is
     pub after: &'static [&'static str],
     /// areas whose boss is beaten if you've been inside. Fewer than `after` where the story takes you there before the fight
@@ -26,16 +24,17 @@ const PHYA: &str = "MapMothersoul_Female_Quest";
 const TOWER: &str = "MapUberBoss_Divinity";
 const FIVE: &[&str] = &[WEST, EAST, GEONOR, DORYANI, MONOLITH];
 /// From the areas' own "Complete X to access" and the steps of the quest. It takes you to the Burning Monolith before the fragments
-/// and to the Origin Tower before the Halls, so being there says less than winning there.
+/// and to the Origin Tower before the Halls, so being there says less than winning there. In order; the two gateways, chambers and
+/// halls can be done either way round.
 pub const PLACES: &[Place] = &[
-    Place { area: WEST, stage: 1, after: &[], proves: &[] },
-    Place { area: EAST, stage: 1, after: &[], proves: &[] },
-    Place { area: GEONOR, stage: 2, after: &[WEST], proves: &[WEST] },
-    Place { area: DORYANI, stage: 2, after: &[EAST], proves: &[EAST] },
-    Place { area: MONOLITH, stage: 3, after: &[WEST, EAST, GEONOR, DORYANI], proves: &[] },
-    Place { area: PHYX, stage: 4, after: FIVE, proves: FIVE },
-    Place { area: PHYA, stage: 4, after: FIVE, proves: FIVE },
-    Place { area: TOWER, stage: 5, after: &[WEST, EAST, GEONOR, DORYANI, MONOLITH, PHYX, PHYA], proves: FIVE },
+    Place { area: WEST, after: &[], proves: &[] },
+    Place { area: EAST, after: &[], proves: &[] },
+    Place { area: GEONOR, after: &[WEST], proves: &[WEST] },
+    Place { area: DORYANI, after: &[EAST], proves: &[EAST] },
+    Place { area: MONOLITH, after: &[WEST, EAST, GEONOR, DORYANI], proves: &[] },
+    Place { area: PHYX, after: FIVE, proves: FIVE },
+    Place { area: PHYA, after: FIVE, proves: FIVE },
+    Place { area: TOWER, after: &[WEST, EAST, GEONOR, DORYANI, MONOLITH, PHYX, PHYA], proves: FIVE },
 ];
 /// A path boss's place, by any name the log may have for it. (The Citadels without "_Quest" are other places: maps for later.)
 fn place(code: &str) -> Option<&'static Place> {
@@ -283,11 +282,10 @@ mod tests {
     #[test]
     fn the_table_is_sound() {
         assert_eq!(path().len(), PLACES.len());
-        assert!(PLACES.windows(2).all(|w| w[0].stage <= w[1].stage));
-        for x in PLACES {
+        for (i, x) in PLACES.iter().enumerate() {
             assert!(x.proves.iter().all(|a| x.after.contains(a)), "{}", x.area);
             // what comes before what's before it comes before it, too
-            assert!(x.after.iter().filter_map(|a| place(a)).all(|b| b.stage < x.stage && b.after.iter().all(|a| x.after.contains(a))), "{}", x.area);
+            assert!(x.after.iter().filter_map(|a| place(a)).all(|b| PLACES[..i].iter().any(|y| y.area == b.area) && b.after.iter().all(|a| x.after.contains(a))), "{}", x.area);
         }
         assert!(crate::boss::all().iter().filter(|b| b.act == 7).all(|b| place(&b.area_id).is_some()));
     }

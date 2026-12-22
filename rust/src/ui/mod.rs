@@ -12,6 +12,8 @@ mod overlay;
 mod setup;
 #[cfg(feature = "shots")]
 mod shots;
+#[cfg(feature = "shots")]
+mod shots_maps;
 mod skills;
 mod store;
 mod tabs;

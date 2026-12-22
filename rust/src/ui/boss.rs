@@ -206,7 +206,7 @@ impl Store {
         was
     }
     /// The other way is on its way. (Nothing on the pages waits for it.)
-    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    #[cfg(feature = "shots")]
     pub fn thinking_of_other(&self) -> bool {
         self.ways.going || self.ways.taking
     }
