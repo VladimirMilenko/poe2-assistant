@@ -509,7 +509,8 @@ mod selftest {
         check(same(&ask(vec![cases.last().cloned().unwrap_or_default()]), &p.full), "the full plan measured in one go differs");
         check(same(&ask(vec![serde_json::json!({})]), you), "the character changed");
         // the rare a step tells you to look for is the one it measured, stat for stat, and the one the item page counts with
-        for (x, c) in p.steps.iter().zip(cases.iter().skip(1)).filter(|(x, _)| x.kind == crate::brain::StepKind::Gear && x.how[0].starts_with("Look for")) {
+        // (when crafting is the best way, it's what that typically gives that was measured)
+        for (x, c) in p.steps.iter().zip(cases.iter().skip(1)).filter(|(x, _)| x.kind == crate::brain::StepKind::Gear && x.how[0].starts_with("Look for") && !crate::craftplan::craft_first(&x.ways)) {
             let slot = x.slot.clone().unwrap_or_default();
             let raw = c["items"][&slot].as_str().unwrap_or_default();
             let mut measured: Vec<String> = raw.lines().filter_map(|l| l.strip_prefix("{range:0.7}")).map(crate::assess::tidy).collect();

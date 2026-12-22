@@ -1,6 +1,7 @@
 vendor/
 .cache/
 config.local.json
+config.local.tmp
 test/fixtures/user-build.*
 test/fixtures/target.build
 dist-native/

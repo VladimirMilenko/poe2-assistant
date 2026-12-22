@@ -209,9 +209,17 @@ fn asc_unspent(spent: usize) -> usize {
 fn trial_level(spent: usize) -> f64 {
     match spent {
         0 | 1 => 22.0,
-        2 | 3 => 45.0,
+        2 | 3 => 36.0,
         4 | 5 => 60.0,
         _ => 75.0,
+    }
+}
+/// "take the Trial of Chaos, in act 3"
+fn trial_words(spent: usize) -> String {
+    match spent {
+        0 | 1 => "take the Trial of the Sekhemas, in act 2".into(),
+        2 | 3 => "take the Trial of Chaos, in act 3".into(),
+        n => format!("take a trial of level {:.0} or higher", trial_level(n)),
     }
 }
 fn asc_points(n: usize) -> String {
@@ -308,7 +316,7 @@ pub(super) fn say_ascend(you: &Details, w: Option<AscWords>, p: &mut BrainPlan) 
 }
 
 /// Ascendancy points: the ones lying around for free, or else what the next trial brings.
-pub(super) fn plan_ascend(lab: &mut Lab, a: &Analysis, cover: &Cover, tree: &Tree, st: &mut State, out: &mut Drafts, skill: &str, says: &mut Vec<Insight>) -> anyhow::Result<Option<AscWords>> {
+pub(super) fn plan_ascend(lab: &mut Lab, a: &Analysis, fight: Option<&BossFight>, cover: &Cover, tree: &Tree, st: &mut State, out: &mut Drafts, skill: &str, says: &mut Vec<Insight>) -> anyhow::Result<Option<AscWords>> {
     if lab.no.has("ascend") {
         return Ok(None);
     }
@@ -317,7 +325,9 @@ pub(super) fn plan_ascend(lab: &mut Lab, a: &Analysis, cover: &Cover, tree: &Tre
     let spent = asc.spent();
     let free = asc_unspent(spent);
     let n = if free > 0 { free } else { ASC_STEP.min(ASC_MAX.saturating_sub(spent)) };
-    if n == 0 {
+    // points of a trial you can't do before the fight are no help in it
+    let lv = trial_level(spent);
+    if n == 0 || free == 0 && fight.map_or(false, |f| lv > a.level() || lv > f.area_level) {
         return Ok(None);
     }
     let build = a.divergence.as_ref().map_or(false, |d| d.ascendancy_match && d.class_match);
@@ -387,10 +397,14 @@ pub(super) fn plan_ascend(lab: &mut Lab, a: &Analysis, cover: &Cover, tree: &Tre
     let mut d = draft("ascend", StepKind::Ascend, if free > 0 { Cost::Free } else { Cost::Later }, Tab::Passives, title, why, asc.take_lines(&path), path.change());
     let dear = "Taking one back costs five times as much gold as another passive.";
     if free == 0 {
-        let lv = trial_level(spent);
         // far away: good to know, but not what to do next
         d.weight = if a.level() + 8.0 >= lv { 1.0 } else { 0.25 };
-        d.step.add_note(Some(format!("A trial gives you {ASC_STEP} ascendancy points at a time, {ASC_MAX} in all, and the next ones usually take a trial of level {lv:.0} or higher. The app can't see points you haven't spent. If you have them already, do this now. {dear}")));
+        // on the character as it is, without what's planned before it
+        let none = Change::default();
+        let alone = lab.measure(&none, &[none.clone(), path.change()])?;
+        let good_now = matches!(&alone[..], [Some(b), Some(x)] if worth(x, b) >= 0.0);
+        let have = if good_now { "If you have them already, do this now." } else { "If you have them already, do the steps before this one first: with what you wear now it would make you weaker." };
+        d.step.add_note(Some(format!("A trial gives you {ASC_STEP} ascendancy points at a time, {ASC_MAX} in all. The next ones usually {}. The app can't see points you haven't spent. {have} {dear}", trial_words(spent))));
     } else if spent == 0 {
         d.step.add_note(Some(format!("You get two with your ascendancy, and none are spent yet. {dear}")));
     } else {
@@ -741,20 +755,18 @@ fn plan_socket(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, mut
     if v < 0.03 || v / (k as f64) < rate {
         return Ok(());
     }
-    let mut how = take_lines(tree, &path[..k - 1], &s);
-    how.push("Take the jewel socket".into());
-    match yours {
-        Some(i) => how.push(format!("Put {} in it, which you already have", spare[i - first].1.display_name())),
-        None => how.extend(want.iter().flat_map(|w| w.how())),
-    }
+    // (the socket does nothing while it's empty: what goes in comes first)
+    let mut how: Vec<String> = if yours.is_none() { want.iter().flat_map(|w| w.how()).collect() } else { vec![] };
+    how.extend(take_lines(tree, &path[..k - 1], &s));
+    how.push(match yours {
+        Some(i) => format!("Take the jewel socket and put {} in it, which you already have", spare[i - first].1.display_name()),
+        None => "When you have it, take the jewel socket and put it in".into(),
+    });
     let mut d = draft("jewel-socket", StepKind::Jewel, Cost::Later, Tab::Passives, format!("Go for the jewel socket {} away", points(k)), format!("With this jewel in it, {} more than anything else close by.", if k == 1 { "that point gives" } else { "these points give" }), how, change);
     d.step.nodes = path.clone();
     // the way may go on from points that come first
     if tree.g.path_to(&tree.alloc, socket).map_or(true, |p| p.len() > k) {
         d.after = Some("points");
-    }
-    if yours.is_none() {
-        d.step.add_note(Some("Get the jewel first: the socket does nothing while it's empty.".into()));
     }
     st.settle(lab, &d.change)?;
     out.later.push(d);
@@ -944,6 +956,7 @@ mod tests {
     fn unspent_ascendancy_points_only_when_sure() {
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 7, 8].map(asc_unspent), [2, 1, 0, 1, 0, 1, 0, 1, 0]);
         assert_eq!(asc(&[8, 9, 10]).spent(), 2); // the pick came for nothing
+        assert_eq!([1, 3, 5].map(|n| trial_words(n)).join("; "), "take the Trial of the Sekhemas, in act 2; take the Trial of Chaos, in act 3; take a trial of level 60 or higher");
     }
     #[test]
     fn a_hidden_drawback_is_never_the_best() {

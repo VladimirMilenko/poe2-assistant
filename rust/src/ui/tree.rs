@@ -830,7 +830,7 @@ fn side_head(what: &str, gives: &Delta, why: &str) -> Div {
 
 /// What you lose, as a change: a loss of 3% is −3%.
 fn minus(d: &Delta) -> Delta {
-    Delta { value: -d.value, dps_pct: -d.dps_pct, ehp_pct: -d.ehp_pct, ms_pct: -d.ms_pct, life: -d.life, es: -d.es, res: d.res.map(|r| -r), attr_problems: vec![], spirit_problem: None }
+    Delta { value: -d.value, dps_pct: -d.dps_pct, ehp_pct: -d.ehp_pct, ms_pct: -d.ms_pct, life: -d.life, es: -d.es, res: d.res.map(|r| -r), ..Default::default() }
 }
 fn cap_count(n: usize) -> String {
     crate::assess::cap(&count(n))

@@ -17,7 +17,7 @@ local OUT_KEYS = {
 	"Armour", "Evasion", "BlockChance", "SpellBlockChance", "TotalEHP", "PhysicalMaximumHitTaken", "FireMaximumHitTaken",
 	"ColdMaximumHitTaken", "LightningMaximumHitTaken", "ChaosMaximumHitTaken",
 	"LifeRegenRecovery", "ManaRegenRecovery", "EffectiveMovementSpeedMod", "MovementSpeedMod",
-	"TotalDPS", "CombinedDPS", "FullDPS", "TotalDot", "AverageHit", "AverageDamage", "Speed", "CritChance", "CritMultiplier", "HitChance", "ManaCost",
+	"TotalDPS", "CombinedDPS", "FullDPS", "TotalDot", "AverageHit", "AverageDamage", "Speed", "CritChance", "CritMultiplier", "HitChance", "ManaCost", "LifeCost",
 }
 
 local function finite(v) return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge end
@@ -283,16 +283,90 @@ end
 
 -- Items that are only tried on, never put into the build: reading one takes as long as calculating with it, and the same
 -- ones are tried again and again. `use` keeps apart copies that may be worn at the same time (one per slot).
-local triedOn, triedCount = {}, 0
+-- When it's full, only what wasn't used since the last time goes.
+local TRIED_MAX = 800
+local triedOn, triedBefore, triedCount = {}, {}, 0
 local function tryItem(raw, use, make)
 	local key = (use or "") .. "\0" .. raw
 	local hit = triedOn[key]
 	if hit then return hit end
-	local item, err = (make or newItem)(raw)
+	local item, err = triedBefore[key], nil
+	if not item then item, err = (make or newItem)(raw) end
 	if not item then return nil, err end
-	if triedCount >= 400 then triedOn, triedCount = {}, 0 end
+	if triedCount >= TRIED_MAX then triedOn, triedBefore, triedCount = {}, triedOn, 0 end
 	triedOn[key], triedCount = item, triedCount + 1
 	return item
+end
+
+-- ───────── skills that come with an item ─────────
+-- PoB only tidies its skill groups in a full calculation. For an item that is just tried on: the skills of the old one in the slot go,
+-- one both have gets the new one's level, and minions that cost no spirit come along. A buff that comes with a new item is left out:
+-- you turn it on yourself, if you have the spirit. `on`: it was worn like that before, so its buffs were on too.
+
+-- What PoB would call the number of minions that come for nothing with a skill (as in CalcSetup). nil: none do.
+local function freeMinions(s)
+	local e = data.skills[s.skillId]
+	if not e or not e.skillTypes[SkillType.MultipleReservation] then return nil end
+	local ok, stats = pcall(calcLib.buildSkillInstanceStats, { level = s.level, quality = 0 }, e, e.statSets[1])
+	return ok and stats.skill_desired_initial_amount and stats.first_X_minions_have_0_base_spirit_reservation
+		and math.min(stats.skill_desired_initial_amount, stats.first_X_minions_have_0_base_spirit_reservation) or nil
+end
+-- Worth a skill group of its own in a hypothetical?
+local function comesAlong(s, on)
+	local e = data.skills[s.skillId]
+	if not e then return nil end
+	local free = freeMinions(s)
+	if free and build.calcsTab.mainOutput.Army then return true, free end
+	return on and e.skillTypes[SkillType.HasReservation] and true or nil, free
+end
+local function grantedGroup(s, item, slotName, free)
+	local g = { label = "", enabled = true, source = s.source, sourceItem = item, slot = slotName, noSupports = s.noSupports, groupCount = free, gemList = { {
+		skillId = s.skillId, nameSpec = data.skills[s.skillId].name, fromItem = true, level = s.level, sourceLevel = s.level, quality = 0, enabled = true, count = 1,
+		corrupted = false, corruptLevel = 0, enableGlobal1 = true, enableGlobal2 = true, noSupports = s.noSupports, noReservation = s.noReservation,
+		triggered = s.triggered, triggerChance = s.triggerChance,
+	} } }
+	build.skillsTab:ProcessSocketGroup(g)
+	g.armyPart = free and true or nil
+	g.needsSpirit = not free or nil
+	return g
+end
+local function swapSkills(slotName, old, new, undo, on)
+	local list, brings = build.skillsTab.socketGroupList, {}
+	for _, s in ipairs(new and new.grantedSkills or {}) do brings[s.skillId] = s end
+	for i, g in ipairs(list) do
+		local gem = g.gemList[1]
+		local s = gem and brings[gem.skillId]
+		if not old or not g.sourceItem or g.slot ~= slotName or not gem then
+		elseif s then
+			brings[gem.skillId] = nil
+			local level, from, item = gem.level, gem.sourceLevel, g.sourceItem
+			if g.enabled ~= false and s.level then
+				undo[#undo + 1] = function() gem.level, gem.sourceLevel = level, from end
+				gem.level, gem.sourceLevel = s.level, from and s.level
+			end
+		elseif g.enabled ~= false and i ~= build.mainSocketGroup then
+			undo[#undo + 1] = function() g.enabled = true end
+			g.enabled = false
+		end
+	end
+	for _, s in ipairs(new and new.grantedSkills or {}) do
+		local add, free = nil, nil
+		if brings[s.skillId] then add, free = comesAlong(s, on) end
+		if add then
+			local g = grantedGroup(s, new, slotName, free)
+			undo[#undo + 1] = function() for k = #list, 1, -1 do if list[k] == g then table.remove(list, k) end end end
+			list[#list + 1] = g
+		end
+	end
+end
+-- The character with `item` in a slot (nil = empty), by PoB's calculator.
+local function tryOn(calcFunc, slotName, item)
+	local slot, undo = build.itemsTab.slots[slotName], {}
+	swapSkills(slotName, slot and build.itemsTab.items[slot.selItemId], item, undo)
+	local ok, out = pcall(calcFunc, { repSlotName = slotName, repItem = item })
+	for j = #undo, 1, -1 do undo[j]() end
+	if not ok then error(out, 0) end
+	return out
 end
 
 function Bridge.state()
@@ -382,7 +456,7 @@ function Bridge.compare(a)
 	local results = {}
 	for _, slotName in ipairs(slots) do
 		local valid = itemsTab:IsItemValidForSlot(item, slotName)
-		local out = calcFunc({ repSlotName = slotName, repItem = item })
+		local out = tryOn(calcFunc, slotName, item)
 		local cur = itemsTab.slots[slotName] and itemsTab.items[itemsTab.slots[slotName].selItemId]
 		results[#results + 1] = { slot = slotName, valid = valid, stats = checkWearable(pick(out), out, slotName, item), current = itemSummary(cur) }
 	end
@@ -421,7 +495,7 @@ function Bridge.uniqueMods()
 					for _, n in ipairs(skillNames(copy)) do left[n] = true end
 					local lost = {}
 					for _, n in ipairs(had) do if not left[n] then lost[#lost + 1] = n end end
-					mods[#mods + 1] = { text = l.line, without = pick(calcFunc({ repSlotName = slotName, repItem = copy })), skills = lost }
+					mods[#mods + 1] = { text = l.line, without = pick(tryOn(calcFunc, slotName, copy)), skills = lost }
 				end
 			end
 			res.slots[slotName] = { name = cur.title or cur.name, skills = had, mods = mods }
@@ -437,12 +511,12 @@ function Bridge.evaluateSlots(a)
 	local res = { base = pick(baseOut), slots = {} }
 	for slotName, spec in pairs(a.slots or {}) do
 		if MAIN[slotName] then
-			local entry = { empty = pick(calcFunc({ repSlotName = slotName })), tries = spec.tries and {} or nil }
+			local entry = { empty = pick(tryOn(calcFunc, slotName, nil)), tries = spec.tries and {} or nil }
 			local function with(raw)
 				local item = tryItem(raw)
 				-- (no off-hand next to a two-hander)
 				if not item or not build.itemsTab:IsItemValidForSlot(item, slotName) then return false end
-				local out = calcFunc({ repSlotName = slotName, repItem = item })
+				local out = tryOn(calcFunc, slotName, item)
 				return checkWearable(pick(out), out, slotName, item)
 			end
 			if spec.ideal then entry.ideal = with(spec.ideal) end
@@ -1203,6 +1277,7 @@ local function noSpirit(t, base) return (t.SpiritUnreserved or 0) < 0 and (base.
 -- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" | choice }, items = { [slot] = rawText | "" },
 --          set = { [id] = 1 | 2 } (passives taken with weapon set points), slots of jewels are called "Jewel <id of the socket>",
 --          group = text (replaces the main skill's gems), groups = { [group index] = text } }
+-- case.on: the items in it were worn before, so the buffs they come with count as on.
 -- a.charmsOn: charms in the cases count as working (PoB otherwise leaves them out until one is switched on).
 -- As on PoB's item page, an off-hand that doesn't go with the main hand weapon comes off (a shield next to a two-hander).
 -- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text }, offHandOff = { [case] = true } }.
@@ -1226,7 +1301,7 @@ function Bridge.evalPlan(a)
 		itemsTab.items[it.id], worn[it.id] = it, true
 		return it.id
 	end
-	local function wear(slot, id, undo)
+	local function wear(slot, id, undo, on)
 		local prev = slot.selItemId
 		if slot.nodeId then -- a jewel socket: PoB's own setter rebuilds the whole tree, which the numbers don't need
 			local had = spec.jewels[slot.nodeId]
@@ -1234,22 +1309,7 @@ function Bridge.evalPlan(a)
 			slot.selItemId, spec.jewels[slot.nodeId] = id, id
 			return
 		end
-		-- the skills the old item came with go with it (PoB only tidies its skill groups in a full calculation)
-		local old, brings = itemsTab.items[prev], {}
-		for _, s in ipairs(itemsTab.items[id] and itemsTab.items[id].grantedSkills or {}) do brings[s.skillId] = s.level or true end
-		for i, g in ipairs(st.socketGroupList) do
-			local gem = g.gemList[1]
-			local new = gem and brings[gem.skillId]
-			if not old or not g.sourceItem or g.slot ~= slot.slotName or g.enabled == false or not gem then
-			elseif type(new) == "number" then -- the new one has it too, at its own level
-				local level, from = gem.level, gem.sourceLevel
-				undo[#undo + 1] = function() gem.level, gem.sourceLevel = level, from end
-				gem.level, gem.sourceLevel = new, from and new
-			elseif not new and i ~= build.mainSocketGroup then
-				undo[#undo + 1] = function() g.enabled = true end
-				g.enabled = false
-			end
-		end
+		swapSkills(slot.slotName, itemsTab.items[prev], itemsTab.items[id], undo, on)
 		undo[#undo + 1] = function() slot:SetSelItemId(prev) end
 		slot:SetSelItemId(id)
 		local it = a.charmsOn and itemsTab.items[id]
@@ -1264,7 +1324,7 @@ function Bridge.evalPlan(a)
 		for slotName, raw in pairs(items) do
 			local slot = itemsTab.slots[slotName]
 			if not slot then error("no slot " .. tostring(slotName)) end
-			wear(slot, raw ~= "" and item(slotName, raw) or 0, undo)
+			wear(slot, raw ~= "" and item(slotName, raw) or 0, undo, case.on)
 		end
 		if items["Weapon 1"] or items["Weapon 2"] then
 			local off = itemsTab.slots["Weapon 2"]
@@ -1286,7 +1346,7 @@ function Bridge.evalPlan(a)
 		end
 		return offHandOff
 	end
-	local function nodes(case, add, remove)
+	local function nodes(case, add, remove, undo)
 		local attr, sets = case.attr or {}, case.set or {}
 		for _, id in ipairs(case.add or {}) do
 			local n = spec.nodes[id]
@@ -1307,12 +1367,38 @@ function Bridge.evalPlan(a)
 		end
 		for _, id in ipairs(case.remove or {}) do
 			local n = spec.allocNodes[id]
-			if n then remove[n] = true end
+			if n then
+				remove[n] = true
+				-- (a skill it gives goes with it)
+				for i, g in ipairs(st.socketGroupList) do
+					if g.sourceNode and g.sourceNode.id == id and g.enabled ~= false and i ~= build.mainSocketGroup then
+						undo[#undo + 1] = function() g.enabled = true end
+						g.enabled = false
+					end
+				end
+			end
 		end
 	end
 	local function rollback(undo) for j = #undo, 1, -1 do undo[j]() end end
 
 	local out, errors, offHandOff, common = {}, {}, {}, a.common or {}
+	-- everything a case changes besides the main skill's gems, for Army.full
+	local army = build.calcsTab.mainOutput.Army
+	local function restOf(case)
+		if not army then return nil end
+		local k = { build.outputRevision, tostring(a.charmsOn), tostring(case.on) }
+		for _, f in ipairs({ "add", "remove", "attr", "set", "items", "groups" }) do
+			local m, l = {}, {}
+			for _, src in ipairs({ common, case }) do
+				for x, v in pairs(src[f] or {}) do if type(x) == "number" then m[tostring(v)] = "" else m[x] = tostring(v) end end
+			end
+			if f == "groups" then m[tostring(build.mainSocketGroup)] = nil end
+			for x, v in pairs(m) do l[#l + 1] = x .. "=" .. v end
+			table.sort(l)
+			k[#k + 1] = table.concat(l, ";")
+		end
+		return table.concat(k, "|")
+	end
 	local cundo = {}
 	local ok, err = pcall(apply, common, cundo)
 	if ok then
@@ -1321,18 +1407,22 @@ function Bridge.evalPlan(a)
 			local ok2, res = pcall(function()
 				if apply(case, undo) then offHandOff[tostring(i)] = true end
 				local add, remove = {}, {}
-				nodes(common, add, remove)
-				nodes(case, add, remove)
+				nodes(common, add, remove, undo)
+				nodes(case, add, remove, undo)
 				local list, own = st.socketGroupList, #st.socketGroupList
 				undo[#undo + 1] = function() for k = #list, own + 1, -1 do list[k] = nil end end
 				for n in pairs(add) do
 					if n.ascendancyName then for _, g in ipairs(groupsOf(n)) do list[#list + 1] = g end end
 				end
 				local override = { addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }
+				Army.rest = restOf(case)
 				local res = calcFunc(override)
 				local t = pick(res)
-				if #list > own and noSpirit(t, base) then -- not enough to have it on
+				local buffs = #list > own
+				for k = 1, own do buffs = buffs or list[k].needsSpirit end
+				if buffs and noSpirit(t, base) then -- not enough to have it on
 					for k = #list, own + 1, -1 do list[k] = nil end
+					for _, g in ipairs(list) do if g.needsSpirit then g.enabled = false end end
 					res = calcFunc(override)
 					t = pick(res)
 				end
@@ -1342,6 +1432,7 @@ function Bridge.evalPlan(a)
 				end
 				return t
 			end)
+			Army.rest = nil
 			rollback(undo)
 			out[i] = ok2 and res or false
 			if not ok2 then errors[tostring(i)] = tostring(res) end
@@ -1411,6 +1502,7 @@ function Bridge.applyPlan(case)
 			elseif g.source:match("^Tree:") then
 				if standing(id) then given[#given + 1] = g else g.enabled = false end
 			elseif before then g.armyPart, g.armyDps, g.armyFit = before.armyPart, before.armyDps, before.armyFit
+			elseif g.groupCount and build.calcsTab.mainOutput.Army then g.armyPart = true
 			-- a buff that comes with a new item isn't in evalPlan's numbers: you turn it on yourself, if you have the spirit
 			elseif e.skillTypes[SkillType.HasReservation] then g.enabled = false end
 		end
@@ -1621,6 +1713,10 @@ function Bridge.call(name, json)
 	if not ok then return dkjson.encode({ ok = false, error = tostring(res) }) end
 	return dkjson.encode({ ok = true, result = res })
 end
+
+-- A plan runs hundreds of PoB's very long calculations: with the small limits PoB sets, the compiled code was thrown away several
+-- times in each and most of the long functions were never compiled.
+jit.opt.start("maxtrace=60000", "maxmcode=131072", "maxside=1000", "maxsnap=2000", "maxrecord=16000")
 
 -- Memory may double before a cleanup interrupts a calculation (PoB: quadruple); the host also cleans up while idle.
 collectgarbage("setpause", 220)

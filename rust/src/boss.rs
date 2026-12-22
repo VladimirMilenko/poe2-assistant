@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use crate::assess::{fmt_num, list};
-use crate::brain::{BossFight, BrainPlan};
+use crate::brain::{BossFight, BrainPlan, Insight, StepKind};
 use crate::combat::{ehp_of, tank_weight};
 use crate::model::{Analysis, Stats};
 
@@ -164,6 +164,19 @@ impl Drop for Aim {
 pub fn worth_of_fight(after: &Stats, before: &Stats) -> f64 {
     AIM.with(|a| a.borrow().as_ref().map_or(0.0, |f| fight_value(after, before, f)))
 }
+/// Getting ready for a fight, a change that makes you easier to kill by what the boss hits with is no help, however much damage it
+/// gives. True when there's no fight.
+pub fn holds_up(after: &Stats, before: &Stats) -> bool {
+    AIM.with(|a| a.borrow().as_ref().map_or(true, |f| hold_change(after, before, f) > -0.01))
+}
+/// Enough against this boss to be worth getting something for it alone: about 10%.
+pub fn clear_gain(after: &Stats, before: &Stats) -> bool {
+    AIM.with(|a| a.borrow().as_ref().map_or(false, |f| hold_change(after, before, f) >= 0.095))
+}
+/// ("fire", 34.0): what a change does to the biggest hit you survive, of the boss's main type that moves most.
+pub fn fight_gain(after: &Stats, before: &Stats) -> Option<(String, f64)> {
+    AIM.with(|a| moved(after, before, &a.borrow().as_ref()?.damage).map(|(t, x, y)| (t.to_lowercase(), (y / x - 1.0) * 100.0)))
+}
 fn fight_value(after: &Stats, before: &Stats, f: &BossFight) -> f64 {
     let ehp = ((ehp_of(after) + 1.0) / (ehp_of(before) + 1.0)).ln();
     tank_weight() * (HOLD * hold_change(after, before, f) + (GENERAL - 1.0) * ehp)
@@ -252,7 +265,9 @@ pub fn explain(p: &mut BrainPlan, a: &Analysis, f: &BossFight) {
             let _none = aim(None);
             crate::brain::worth(&s.after, &before)
         };
-        if lasting < 0.005 && hold_change(&s.after, &before, f) > 0.01 {
+        // (passives and gems stay, and so does what your build wants anyway)
+        let for_now = matches!(s.kind, StepKind::Gear | StepKind::Wear | StepKind::Utility) && !p.asks.iter().any(|a| a.id == s.id && a.about.iter().any(|x| x.id.starts_with("unique-")));
+        if for_now && lasting < 0.005 && hold_change(&s.after, &before, f) > 0.01 {
             let back = s.slot.as_ref().and_then(|x| a.you().details.items.get(x)).map(|i| format!(" Put {} back on afterwards.", i.summary.display_name())).unwrap_or_default();
             let t = format!("Only worth it for this fight.{back}");
             s.note = Some(match s.note.take() { Some(x) => format!("{t} {x}"), None => t });
@@ -260,6 +275,14 @@ pub fn explain(p: &mut BrainPlan, a: &Analysis, f: &BossFight) {
         before = s.after.clone();
     }
     p.boss = Some(f.clone());
+}
+/// Nothing in the plan makes a real difference to its hits: better said than left to find out.
+pub fn little_helps(p: &BrainPlan, f: &BossFight) -> Option<Insight> {
+    if f.damage.is_empty() || hold_change(&p.full, &p.now, f) >= 0.03 {
+        return None;
+    }
+    let of = list(&main_types(&f.damage).iter().map(|t| t.to_lowercase()).collect::<Vec<_>>());
+    Some(Insight { title: format!("Little helps against {} hits right now", of), text: format!("Nothing you can get at your level makes a real difference to the hits of {} you survive. Not getting hit counts more in this fight.", f.name) })
 }
 
 // ───────── charms ─────────
@@ -454,6 +477,19 @@ mod tests {
             assert_eq!(std::thread::spawn(move || crate::brain::worth(&a, &b)).join().unwrap(), plain);
         }
         assert_eq!(worth_of_fight(&hits([1.0; 5]), &hits([2.0; 5])), 0.0);
+    }
+    #[test]
+    fn a_step_for_the_fight_never_makes_it_harder() {
+        let (now, less, more) = (hits([900.0; 5]), hits([850.0, 1500.0, 900.0, 900.0, 900.0]), hits([1000.0, 900.0, 900.0, 900.0, 900.0]));
+        assert!(holds_up(&less, &now) && !clear_gain(&more, &now) && crate::assess::delta(&more, &now).fight.is_none());
+        let _aim = aim(Some(&boss("Silverfist").fight()));
+        assert!(!holds_up(&less, &now) && holds_up(&more, &now) && clear_gain(&more, &now));
+        // it says so when nothing else about the change does
+        assert_eq!(crate::assess::summary(&crate::assess::delta(&more, &now)), "+11% physical hit you survive");
+        let plan = |full: &Stats| BrainPlan { now: now.clone(), full: full.clone(), ..Default::default() };
+        let f = boss("Silverfist").fight();
+        assert!(little_helps(&plan(&more), &f).is_none());
+        assert_eq!(little_helps(&plan(&less), &f).unwrap().title, "Little helps against physical hits right now");
     }
     #[test]
     fn says_what_it_hits_with() {

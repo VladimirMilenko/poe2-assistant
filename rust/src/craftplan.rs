@@ -330,7 +330,7 @@ pub struct Ask<'a> {
     /// the character at this point of the plan, and with the item the step is about
     pub now: &'a Stats,
     pub with_target: &'a Stats,
-    /// buying didn't work out before: other ways first
+    /// buying didn't work out before: only other ways
     pub cant_buy: bool,
 }
 impl Ask<'_> {
@@ -346,6 +346,8 @@ impl Ask<'_> {
 pub struct Found {
     pub way: Way,
     pub item: Option<String>,
+    /// a new one you make: what a typical good result looks like
+    pub typical: Option<String>,
 }
 /// Tries item texts in the slot. None = can't be worn, or it stops something else from working.
 pub type Try<'a> = dyn FnMut(&[String]) -> Result<Vec<Option<Stats>>> + 'a;
@@ -356,7 +358,7 @@ const BETTER: f64 = 0.01;
 const TRIES: usize = 24;
 /// A craft that works out less often than this isn't worth its currency.
 const LEAST: f64 = 0.1;
-pub const BUY: &str = "Buy one on the trade site";
+pub const BUY: &str = "Buy on the trade site";
 
 /// The ways to get the step done, best first.
 pub fn find(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
@@ -371,13 +373,15 @@ pub fn find(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
     out.sort_by(|x, y| score(&y.way, budget).total_cmp(&score(&x.way, budget)));
     let how = vec!["Search the trade site for the stats above, and see which ones are really better for you.".into()];
     let way = Way { kind: WayKind::Buy, title: BUY.into(), how, chance: None, estimate: true, gain: Some(delta(q.with_target, q.now)), price: None };
+    // "better" for reasons no number shows, next to a loss that one does: nobody could tell why to do it
+    out.retain(|f| f.way.gain.as_ref().map_or(true, |g| { let (good, bad) = crate::assess::phrases(g, true); !good.is_empty() || bad.is_empty() }));
     let v = if q.ssf || q.cant_buy { 0.0 } else { score(&way, budget) };
     let top = out.first().map_or(0.0, |f| score(&f.way, budget)).max(v);
     out.retain(|f| score(&f.way, budget) >= 0.1 * top);
     out.truncate(3);
-    if !q.ssf {
-        let at = if q.cant_buy { out.len() } else { out.iter().position(|f| score(&f.way, budget) < v).unwrap_or(out.len()) };
-        out.insert(at, Found { way, item: None });
+    if !q.ssf && !q.cant_buy {
+        let at = out.iter().position(|f| score(&f.way, budget) < v).unwrap_or(out.len());
+        out.insert(at, Found { way, item: None, typical: None });
     }
     Ok(out)
 }
@@ -395,7 +399,7 @@ pub fn score(w: &Way, budget: f64) -> f64 {
 }
 /// A sure thing on the item you wear.
 fn sure(q: &Ask, title: String, how: Vec<String>, s: &Stats, price: Option<f64>, item: String) -> Found {
-    Found { way: Way { kind: WayKind::CraftWorn, title, how, chance: None, estimate: false, gain: Some(delta(s, q.now)), price }, item: Some(item) }
+    Found { way: Way { kind: WayKind::CraftWorn, title, how, chance: None, estimate: false, gain: Some(delta(s, q.now)), price }, item: Some(item), typical: None }
 }
 
 /// Runes and quality.
@@ -477,7 +481,7 @@ fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
     }
     if let Some((chance, gain)) = one_more(q, &all, try_on, &|a| w.plus(a))?.filter(|x| x.0 >= LEAST) {
         let how = vec![format!("{what} At worst that's a stat that does nothing for you.")];
-        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), w.name), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]) }, item: None });
+        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), w.name), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]) }, item: None, typical: None });
     }
     Ok(out)
 }
@@ -492,7 +496,7 @@ fn rare_from_white(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>>
     let good = odds(&res.iter().map(|s| q.value(s)).collect::<Vec<_>>(), &vec![1.0; res.len()]).filter(|o| o.0 >= LEAST);
     Ok(good.map(|(chance, i)| {
         let how = vec!["It becomes rare with four random stats. It has none now, so there's nothing to lose.".into()];
-        Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use an Orb of Alchemy on your {}", w.name), how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(&[("Orb of Alchemy", 1.0)]) }, item: None }
+        Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use an Orb of Alchemy on your {}", w.name), how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(&[("Orb of Alchemy", 1.0)]) }, item: None, typical: None }
     }))
 }
 fn with_lines(raw: &str, lines: &[String]) -> String {
@@ -581,23 +585,26 @@ fn stat(a: &Aff) -> String {
 fn make_new(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
     let (b, ilvl) = (q.base, q.level.max(1.0));
     let all = pool(q.gd, b, ilvl);
-    let one = if b.n.ends_with('s') { format!("white {}", b.n) } else { format!("a white {}", b.n) };
-    let get = format!("Get {one}, item level {ilvl:.0} or a little more. White means it has no stats yet.");
-    let again = "Not good enough? Try again with another one.".to_string();
-    const TWO: &str = "Use an Orb of Transmutation on it, then an Orb of Augmentation. That gives it two random stats.";
+    // boots and gloves are "them"
+    let many = b.n.ends_with('s');
+    let (one, it, becomes) = if many { (format!("white {}", b.n), "them", "They become rare") } else { (format!("a white {}", b.n), "it", "It becomes rare") };
+    let get = format!("Get {one}, item level {ilvl:.0} or a little more. White means no stats yet.");
+    let again = if many { "Not good enough? Try again with another pair." } else { "Not good enough? Try again with another one." }.to_string();
+    let two_orbs = format!("Use an Orb of Transmutation on {it}, then an Orb of Augmentation. That gives {it} two random stats.");
     let mut out = vec![];
     let mut judge = |sets: Vec<Vec<&Aff>>, title: String, how: Vec<String>, orbs: &[(&str, f64)], try_on: &mut Try| -> Result<()> {
-        let res = try_on(&sets.iter().map(|s| new_text(b, ilvl, s)).collect::<Vec<_>>())?;
+        let texts: Vec<String> = sets.iter().map(|s| new_text(b, ilvl, s)).collect();
+        let res = try_on(&texts)?;
         let v: Vec<f64> = res.iter().map(|s| q.value(s)).collect();
         if let Some((chance, i)) = odds(&v, &vec![1.0; v.len()]).filter(|o| o.0 >= LEAST) {
-            out.push(Found { way: Way { kind: WayKind::CraftNew, title, how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(orbs) }, item: None });
+            out.push(Found { way: Way { kind: WayKind::CraftNew, title, how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(orbs) }, item: None, typical: Some(texts[i].clone()) });
         }
         Ok(())
     };
     // (Orbs of Alchemy drop from level 5)
     if q.level >= 5.0 {
         let sets = results(&all, 4, 3, TRIES).iter().map(|s| s.iter().map(|i| &all[*i]).collect()).collect();
-        judge(sets, "Craft one with an Orb of Alchemy".into(), vec![get.clone(), "Use an Orb of Alchemy on it. It becomes rare with four random stats.".into(), again.clone()], &[("Orb of Alchemy", 1.0)], try_on)?;
+        judge(sets, "Craft with an Orb of Alchemy".into(), vec![get.clone(), format!("Use an Orb of Alchemy on {it}. {becomes} with four random stats."), again.clone()], &[("Orb of Alchemy", 1.0)], try_on)?;
     }
     let two = results(&all, 2, 1, TRIES);
     let es = usable(q, b, ilvl);
@@ -608,10 +615,10 @@ fn make_new(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
     if let Some(((e, a), _)) = best {
         // (the essence can't add what is on the item already)
         let with = |s: &Vec<usize>| s.iter().map(|i| &all[*i]).chain((!s.iter().any(|i| all[*i].group == a.group)).then_some(a)).collect();
-        let how = vec![get, TWO.into(), format!("Use {} on it. It becomes rare, keeps both, and always gets: {}.", article(&e.name), stat(a)), again];
-        judge(two.iter().map(with).collect(), format!("Craft one with {}", article(&e.name)), how, &[("Orb of Transmutation", 1.0), ("Orb of Augmentation", 1.0), (&e.name, 1.0)], try_on)?;
+        let how = vec![get, two_orbs, format!("Use {} on {it}. {becomes}, {} both, and always {}: {}.", article(&e.name), if many { "keep" } else { "keeps" }, if many { "get" } else { "gets" }, stat(a)), again];
+        judge(two.iter().map(with).collect(), format!("Craft with {}", article(&e.name)), how, &[("Orb of Transmutation", 1.0), ("Orb of Augmentation", 1.0), (&e.name, 1.0)], try_on)?;
     } else if q.level < 12.0 {
-        judge(two.iter().map(|s| s.iter().map(|i| &all[*i]).collect()).collect(), "Craft one with two cheap orbs".into(), vec![get, TWO.into(), again], &[("Orb of Transmutation", 1.0), ("Orb of Augmentation", 1.0)], try_on)?;
+        judge(two.iter().map(|s| s.iter().map(|i| &all[*i]).collect()).collect(), "Craft with two cheap orbs".into(), vec![get, two_orbs, again], &[("Orb of Transmutation", 1.0), ("Orb of Augmentation", 1.0)], try_on)?;
     }
     Ok(out)
 }
@@ -648,7 +655,7 @@ pub fn odds_and_price(w: &Way, worn: bool) -> String {
 }
 /// For the coach: one line per way.
 pub fn ways_text(s: &Step) -> Vec<String> {
-    let gain = |w: &Way| w.gain.as_ref().map(|g| format!("{} {}.", match w.kind { WayKind::Buy if w.estimate => "One with these stats gives", _ if w.chance.is_some() => "A typical good result gives", _ => "Gives" }, crate::assess::summary(g))).unwrap_or_default();
+    let gain = |w: &Way| w.gain.as_ref().map(|g| format!("{} {}.", match w.kind { WayKind::Buy if w.estimate => "These stats would give", _ if w.chance.is_some() => "A typical good result gives", _ => "Gives" }, crate::assess::summary(g))).unwrap_or_default();
     s.ways.iter().enumerate().map(|(i, w)| format!("   Way {}: {}. {} {}{} {}", i + 1, w.title, odds_and_price(w, has_item(s)), gain(w), if w.estimate { " (An estimate.)" } else { "" }, w.how.join(" "))).collect()
 }
 /// A step about crafting on the item you wear (not about finding another).
@@ -657,7 +664,7 @@ pub fn on_worn(s: &Step) -> bool {
 }
 /// The slot of a gear step isn't empty.
 pub fn has_item(s: &Step) -> bool {
-    !s.title.starts_with("Find") || s.title.contains("better")
+    !(s.title.starts_with("Find") || s.title.starts_with("Craft")) || s.title.contains("better")
 }
 /// Making a new one comes before looking for one.
 pub fn craft_first(ways: &[Way]) -> bool {
@@ -844,11 +851,13 @@ mod tests {
         let up = f.iter().find(|x| x.way.title.contains("Sanguar Oil")).unwrap();
         assert!(up.way.chance.is_none() && up.way.how[0].contains("+30–39 to maximum Life"), "{:?}", up.way);
 
-        // alone there's no buying; when it didn't work out, it comes last
+        // alone there's no buying, and none when it didn't work out
         let kinds = |q: Ask| find(&q, &mut |t| by_life(t)).unwrap().iter().map(|x| x.way.kind).collect::<Vec<_>>();
         let alone = kinds(ask(Some(RING), 25.0, true, false));
         assert!(!alone.is_empty() && !alone.contains(&WayKind::Buy));
-        assert_eq!(kinds(ask(Some(RING), 25.0, false, true)).last(), Some(&WayKind::Buy));
+        assert_eq!(kinds(ask(Some(RING), 25.0, false, true)), alone);
+        // a new one comes with what it typically looks like
+        assert!(f.iter().all(|x| x.typical.is_some() == (x.way.kind == WayKind::CraftNew)));
         // an empty slot
         assert!(kinds(ask(None, 40.0, true, false)).contains(&WayKind::CraftNew));
     }

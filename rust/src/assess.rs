@@ -14,6 +14,8 @@ pub struct Delta {
     pub res: [f64; 4], // fire, cold, lightning, chaos
     pub attr_problems: Vec<String>,
     pub spirit_problem: Option<String>,
+    /// getting ready for a boss: its main type that this does most for, and by how many percent the biggest hit of it you survive grows
+    pub fight: Option<(String, f64)>,
 }
 
 fn ratio(a: f64, b: f64) -> f64 {
@@ -57,6 +59,7 @@ pub fn delta(after: &Stats, before: &Stats) -> Delta {
         res: [d("FireResist"), d("ColdResist"), d("LightningResist"), d("ChaosResist")],
         attr_problems,
         spirit_problem,
+        fight: crate::boss::fight_gain(after, before),
     }
 }
 
@@ -94,6 +97,10 @@ pub fn phrases(d: &Delta, with_res: bool) -> (Vec<String>, Vec<String>) {
     add(d.dps_pct, "#% damage", 1.0);
     add(d.ehp_pct, "#% tankiness", 1.0);
     add(d.ms_pct, "#% movement speed", 1.0);
+    // (next to damage and tankiness it would say much the same twice)
+    if let Some((ty, v)) = d.fight.as_ref().filter(|f| f.1 > 0.0 && d.dps_pct < 1.0 && d.ehp_pct < 1.0) {
+        add(*v, &format!("#% {ty} hit you survive"), 1.0);
+    }
     if with_res {
         for (i, e) in ["fire", "cold", "lightning", "chaos"].iter().enumerate() {
             add(d.res[i], &format!("#% {e} resistance"), 3.0);

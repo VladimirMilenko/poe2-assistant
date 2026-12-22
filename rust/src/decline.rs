@@ -2,6 +2,7 @@
 //!
 //! A `Declined.id` names what it was about, several things joined with `|`:
 //!   gear-<slot>     a rare for that slot          unique-<name>   one unique of the build
+//!   craft-<slot>    currency on what you wear     make-<slot>     a new one you make yourself
 //!   wear-<name>     an item you own               gem-<name>      a higher level for one gem
 //!   support-<name>  one support gem               node-<id>       a passive to go for
 //!   attr            points for attributes only    respec          refunding passives
@@ -74,6 +75,10 @@ impl No {
     pub fn rare(&self, slot: &str) -> bool {
         self.has(&format!("gear-{slot}"))
     }
+    /// A rare for this slot is welcome, but not to be had: only what you can make yourself.
+    pub fn only_craft(&self, slot: &str) -> bool {
+        self.cant_get.contains(slot) && !self.ids.contains(&format!("gear-{slot}"))
+    }
     /// "Not now" to a better item for a slot is about the slot; "can't get it" only about the rare.
     pub fn unique(&self, name: &str, slot: &str) -> bool {
         self.has(&format!("unique-{name}")) || self.ids.contains(&format!("gear-{slot}"))
@@ -113,6 +118,7 @@ mod tests {
         assert!(no.rare("Helmet") && no.unique("Deidbell", "Helmet"));
         // no luck with rare boots: the build's own are still an idea
         assert!(no.rare("Boots") && !no.unique("Wanderlust", "Boots"));
+        assert!(no.only_craft("Boots") && !no.only_craft("Helmet") && !no.only_craft("Belt"));
         // not this unique: a rare may still come
         assert!(no.unique("Goldrim", "Gloves") && !no.rare("Gloves"));
         let no = No::new(&[d("gear-Ring 1", DeclineWhy::CantGet, 1.0)]);

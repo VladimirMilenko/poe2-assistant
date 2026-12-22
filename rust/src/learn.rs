@@ -22,7 +22,7 @@ pub struct Memory {
     pub tracks: Vec<Track>,
 }
 /// A part of the state file that can't be read is empty, it doesn't take the rest of the file with it.
-pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Memory, D::Error> {
+pub fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
@@ -245,6 +245,26 @@ struct Progress {
     /// the same item, worked on
     same_item: bool,
 }
+/// A stat without its numbers: a higher tier of it is still the same stat.
+fn stat_kind(l: &str) -> Option<String> {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\(?\d[\d.\-–]*\)?").unwrap());
+    let text = l.rsplit('}').next().unwrap_or(l).trim();
+    (!text.is_empty()).then(|| NUMBER.replace_all(text, "#").into_owned())
+}
+/// The stats of an item text, after its header and implicits.
+fn stats_of(raw: &str) -> Vec<String> {
+    let mut l = raw.lines().skip_while(|l| !l.trim().starts_with("Implicits:"));
+    let n: usize = l.next().and_then(|x| x.trim().strip_prefix("Implicits:")?.trim().parse().ok()).unwrap_or(0);
+    l.skip(n).filter_map(stat_kind).collect()
+}
+/// Is it the item that was there before, with something done to it? An essence or a Regal Orb gives it another name; its base and the
+/// stats it had stay.
+fn worked_on(on: &crate::model::DetailItem, was: &str) -> bool {
+    let head = |raw: &str| raw.lines().skip(1).take(2).map(String::from).collect::<Vec<_>>();
+    let (old, new) = (stats_of(was), stats_of(&on.raw));
+    let base = &on.summary.base_name;
+    head(&on.raw) == head(was) || (!base.is_empty() && head(was).iter().any(|l| l.contains(base.as_str())) && !old.is_empty() && old.iter().all(|s| new.contains(s)))
+}
 impl Ask {
     fn key(&self) -> String {
         format!("{}@{}", self.id, self.since)
@@ -252,6 +272,10 @@ impl Ask {
     /// It asks for a rare: the item measured is a wish.
     pub fn rare(&self) -> bool {
         self.about.iter().any(|p| p.id.starts_with("gear-"))
+    }
+    /// Currency on the item you wear.
+    fn craft(&self) -> bool {
+        self.id.starts_with("craft-")
     }
     /// Flasks, charms and jewels aren't among the character's items here, so a step about those alone can't be recognised.
     pub fn can_be_judged(&self) -> bool {
@@ -302,6 +326,10 @@ impl Ask {
         if on.raw == was || before.values().any(|x| *x == on.raw) || self.name.as_ref().map_or(false, |n| *n != on.summary.display_name()) {
             return None;
         }
+        let same_item = worked_on(on, &was);
+        if self.craft() && !same_item {
+            return None;
+        }
         let mut back: BTreeMap<&str, &str> = [(slot.as_str(), was.as_str())].into();
         let mut ideal: BTreeMap<&str, &str> = [(slot.as_str(), want.as_str())].into();
         for (s, raw) in self.items.iter().filter(|x| x.0 != slot) {
@@ -317,8 +345,8 @@ impl Ask {
                 back.insert(other, before.get(*other).map_or("", |x| x));
             }
         }
-        let first = |raw: &str| raw.lines().skip(1).take(2).map(String::from).collect::<Vec<_>>();
-        Some(Progress { done: 1, of: 1, back: json!({ "items": back }), ideal: self.rare().then(|| json!({ "items": ideal })), same_item: first(&on.raw) == first(&was) })
+        // (working on the old one says nothing about how good your finds are)
+        Some(Progress { done: 1, of: 1, back: json!({ "items": back, "on": true }), ideal: (self.rare() && !same_item).then(|| json!({ "items": ideal })), same_item })
     }
     /// Started, not finished, and what's left of it is still in the new plan's step.
     fn goes_on_in(&self, new: &Ask, now: &Details) -> bool {
@@ -340,7 +368,9 @@ impl Last {
     fn done(&self, now: &Details) -> Vec<(usize, &Ask, Progress)> {
         // an item the plan had a step for by name isn't also the find it hoped for in that slot
         let named = |x: &Ask| self.asks.iter().filter_map(|y| y.name.as_ref()).any(|n| x.name.is_none() && x.items.keys().any(|s| now.items.get(s).map_or(false, |i| i.summary.display_name() == *n)));
-        self.asks.iter().enumerate().filter(|(_, x)| !named(x)).filter_map(|(i, x)| Some((i, x, x.progress(now, &self.worn)?))).collect()
+        // what was done to the item you wear isn't a find for its slot as well
+        let crafted = |x: &Ask| !x.craft() && self.asks.iter().any(|y| y.craft() && y.items.keys().any(|s| x.items.contains_key(s)) && y.progress(now, &self.worn).is_some());
+        self.asks.iter().enumerate().filter(|(_, x)| !named(x) && !crafted(x)).filter_map(|(i, x)| Some((i, x, x.progress(now, &self.worn)?))).collect()
     }
 }
 
@@ -405,6 +435,7 @@ struct Look {
 }
 /// "Find a better crossbow" → "Better crossbow"
 fn short(t: &str) -> String {
+    let t = &t.replacen("Find or craft ", "Find ", 1).replacen("Craft ", "Find ", 1);
     if t == "Find a second ring" {
         return "Ring".into(); // it may be the first one you found
     }
@@ -498,6 +529,9 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, a: &Analysis, ctx
                 Ok(n) => {
                     println!("without {} ({why:?}, {} ms): {}", d.id, t.elapsed().as_millis(), n.steps.iter().map(|x| format!("{} ({:+.3})", x.title, x.gain.value)).collect::<Vec<_>>().join(" | "));
                     check(n.steps.iter().all(|x| n.about(x).iter().all(|q| !no.has(&q.id))), format!("{} is still planned", d.id));
+                    // not to be had isn't not wanted: a sure craft on what you wear stays
+                    let sure = s.slot.as_ref().map(|k| format!("craft-{k}")).filter(|c| *why == DeclineWhy::CantGet && s.id != *c && p.steps.iter().any(|x| x.id == *c));
+                    check(sure.map_or(true, |c| n.steps.iter().any(|x| x.id == c)), format!("without {} the craft for that slot is gone too", d.id));
                     let mut before = &n.now;
                     for x in &n.steps {
                         check((delta(&x.after, before).value - x.gain.value).abs() < 1e-9, format!("gain of {} without {}", x.id, d.id));
@@ -620,12 +654,13 @@ mod tests {
         assert!(wand.progress(&d, &before).is_none());
         d.items.insert("Weapon 1".into(), item("Rarity: RARE\nNew Wand\nWand"));
         let p = wand.progress(&d, &before).unwrap();
-        assert_eq!(p.back, json!({ "items": { "Weapon 1": before["Weapon 1"] } }));
+        assert_eq!(p.back, json!({ "items": { "Weapon 1": before["Weapon 1"] }, "on": true }));
         assert_eq!(p.ideal, Some(json!({ "items": { "Weapon 1": "wish" } })));
         assert!(!p.same_item);
         // the same wand with a rune in it
         d.items.insert("Weapon 1".into(), item("Rarity: RARE\nOld Wand\nWand\nrune"));
-        assert!(wand.progress(&d, &before).unwrap().same_item);
+        let p = wand.progress(&d, &before).unwrap();
+        assert!(p.same_item && p.ideal.is_none());
         // the plan wanted one certain unique
         let mut unique = gear("Weapon 1", &before["Weapon 1"], "unique-Lifesprig");
         unique.name = Some("Lifesprig".into());
@@ -637,6 +672,26 @@ mod tests {
         assert_eq!(last.done(&d).iter().map(|f| f.0).collect::<Vec<_>>(), vec![0]);
     }
     #[test]
+    fn a_craft_and_a_find_are_not_the_same() {
+        let (old, mut d) = (who(), who());
+        let raw = |rarity: &str, name: &str, stats: &str| format!("Rarity: {rarity}\n{name}\nItem Level: 30\nImplicits: 1\n10% increased Fire Damage\n{stats}");
+        let was = raw("MAGIC", "Hot Bone Wand of Skill", "{range:0.5}(20-30)% increased Spell Damage");
+        let mut last = Last { worn: worn(&old), asks: vec![Ask { id: "craft-Weapon 1".into(), ..gear("Weapon 1", &was, "craft-Weapon 1") }, gear("Weapon 1", &was, "gear-Weapon 1")], ..Default::default() };
+        last.worn.insert("Weapon 1".into(), was.clone());
+        let mut put = |text: String, base: &str| {
+            let mut i = item(&text);
+            i.summary.base_name = base.into();
+            d.items.insert("Weapon 1".into(), i);
+            last.done(&d).iter().map(|f| (f.1.id.clone(), f.2.same_item)).collect::<Vec<_>>()
+        };
+        // a rune in it, or an essence that made it rare under another name: the craft
+        assert_eq!(put(was.clone() + "\nAdds 1 to 9 Fire Damage", "Bone Wand"), [("craft-Weapon 1".to_string(), true)]);
+        assert_eq!(put(raw("RARE", "Doom Song\nBone Wand", "35% increased Spell Damage\n+40 to maximum Life"), "Bone Wand"), [("craft-Weapon 1".to_string(), true)]);
+        // another wand: the find
+        assert_eq!(put(raw("RARE", "Doom Song\nBone Wand", "+40 to maximum Life"), "Bone Wand"), [("gear-Weapon 1".to_string(), false)]);
+        assert_eq!(put(raw("RARE", "Doom Song\nAcrid Wand", "35% increased Spell Damage"), "Acrid Wand"), [("gear-Weapon 1".to_string(), false)]);
+    }
+    #[test]
     fn rings_changing_hands_are_no_find() {
         let (old, mut d) = (who(), who());
         let before = worn(&old);
@@ -646,7 +701,7 @@ mod tests {
         assert!(ask.progress(&d, &before).is_none());
         // a new one on the left, the old left one on the right: undone, both hands are as they were
         d.items.insert("Ring 1".into(), item("Rarity: RARE\nNew\nRing"));
-        assert_eq!(ask.progress(&d, &before).unwrap().back, json!({ "items": { "Ring 1": before["Ring 1"], "Ring 2": before["Ring 2"] } }));
+        assert_eq!(ask.progress(&d, &before).unwrap().back, json!({ "items": { "Ring 1": before["Ring 1"], "Ring 2": before["Ring 2"] }, "on": true }));
     }
     #[test]
     fn a_shield_that_came_off_goes_back_on() {
@@ -658,7 +713,7 @@ mod tests {
         ask.was.insert("Weapon 2".into(), before["Weapon 2"].clone());
         d.items.insert("Weapon 1".into(), item("Rarity: RARE\nTall\nStaff"));
         let p = ask.progress(&d, &before).unwrap();
-        assert_eq!(p.back, json!({ "items": { "Weapon 1": before["Weapon 1"], "Weapon 2": before["Weapon 2"] } }));
+        assert_eq!(p.back, json!({ "items": { "Weapon 1": before["Weapon 1"], "Weapon 2": before["Weapon 2"] }, "on": true }));
         assert_eq!(p.ideal, Some(json!({ "items": { "Weapon 1": "wish", "Weapon 2": "" } })));
     }
     #[test]
@@ -719,6 +774,7 @@ mod tests {
         let look = |dps: f64, ehp: f64, fit: Option<f64>, waits: bool| Look { got: Gain { dps, ehp, ..Default::default() }, fit, done: (1, 1), waits, more: false };
         let say = |l: Look| tell(&x, &l).unwrap();
         assert_eq!(short("Find a better crossbow"), "Better crossbow");
+        assert_eq!(["Find or craft a better ring than Golem Grasp", "Find or craft boots", "Find or craft a second ring", "Craft a better belt", "Craft a second ring"].map(short), ["Better ring than Golem Grasp", "Boots", "Ring", "Better belt", "Ring"]);
         assert_eq!(say(look(71.0, 0.0, Some(0.8), false)), "Promised +96% damage, you got +71%. A weaker roll than the plan looked for.");
         assert_eq!(say(look(94.0, -12.0, Some(0.8), false)), "Promised +96% damage, you got +94% and −12% tankiness.");
         // the item is as good as the wish: the character is what differs

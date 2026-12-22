@@ -10,7 +10,19 @@ pub fn read() -> Map<String, Value> {
     std::fs::read_to_string(paths::config_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 pub fn write(c: &Map<String, Value>) {
-    let _ = std::fs::write(paths::config_file(), serde_json::to_string_pretty(c).unwrap_or_default());
+    write_whole(&paths::config_file(), &serde_json::to_string_pretty(c).unwrap_or_default());
+}
+/// Never half a file, whatever happens in the middle: it's written next to the old one and then takes its place.
+fn write_whole(file: &std::path::Path, text: &str) {
+    let aside = file.with_extension("tmp");
+    let done = std::fs::File::create(&aside).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if done.and_then(|_| std::fs::rename(&aside, file)).is_err() {
+        let _ = std::fs::write(file, text); // (something holds the old one open)
+    }
 }
 pub fn api_key() -> Option<String> {
     std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| read().get("apiKey").and_then(|v| v.as_str()).map(String::from))
@@ -93,6 +105,7 @@ pub struct AppState {
     #[serde(deserialize_with = "crate::learn::lenient")]
     pub learn: crate::learn::Memory,
     /// how far each character is among the bosses, and which one the plan aims at, by character name ("" = pasted)
+    #[serde(deserialize_with = "crate::learn::lenient")]
     pub bosses: BTreeMap<String, crate::boss::Progress>,
 }
 /// A saved setup: which build you follow with which character.
@@ -168,7 +181,21 @@ impl Default for AppState {
 }
 impl AppState {
     pub fn load() -> AppState {
-        std::fs::read_to_string(paths::state_dir().join("app-state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        AppState::load_from(&paths::state_dir())
+    }
+    /// A file that can't be read is kept as app-state.bad.json (the next save would be the end of it), and the copy of the start
+    /// before is used.
+    fn load_from(dir: &std::path::Path) -> AppState {
+        let (file, last) = (dir.join("app-state.json"), dir.join("app-state.last.json"));
+        let read = |f: &std::path::Path| std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str::<AppState>(&s).ok());
+        if let Some(s) = read(&file) {
+            let _ = std::fs::copy(&file, &last);
+            return s;
+        }
+        if file.is_file() {
+            let _ = std::fs::copy(&file, dir.join("app-state.bad.json"));
+        }
+        read(&last).unwrap_or_default()
     }
     pub fn save(&self) {
         // screenshots never keep the state they make up
@@ -177,7 +204,9 @@ impl AppState {
         }
         let dir = paths::state_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("app-state.json"), serde_json::to_string(self).unwrap_or_default());
+        if let Ok(t) = serde_json::to_string(self) {
+            write_whole(&dir.join("app-state.json"), &t);
+        }
     }
     /// Current setup as a profile.
     pub fn to_profile(&self, name: &str, character: Option<String>) -> Profile {
@@ -224,5 +253,29 @@ pub fn stored_character() -> Option<StoredCharacter> {
 pub fn store_character(c: &StoredCharacter) {
     let dir = paths::state_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("character.json"), serde_json::to_string(c).unwrap_or_default());
+    write_whole(&dir.join("character.json"), &serde_json::to_string(c).unwrap_or_default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_broken_state_file_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!("poe2-helper-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app-state.json");
+        assert_eq!(AppState::load_from(&dir), AppState::default());
+        let st = AppState { plan_label: "Mine".into(), ..Default::default() };
+        let text = serde_json::to_string(&st).unwrap();
+        write_whole(&file, &text);
+        assert_eq!(AppState::load_from(&dir), st);
+        std::fs::write(&file, &text[..text.len() / 2]).unwrap();
+        assert_eq!(AppState::load_from(&dir), st);
+        assert_eq!(std::fs::read_to_string(dir.join("app-state.bad.json")).unwrap(), text[..text.len() / 2]);
+        // one odd part doesn't take the rest with it
+        std::fs::write(&file, r#"{"planLabel":"Mine","bosses":{"Ann":7}}"#).unwrap();
+        assert_eq!(AppState::load_from(&dir), st);
+        assert!(!dir.join("app-state.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

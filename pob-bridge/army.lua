@@ -54,6 +54,14 @@ local function kept(skill)
 	return max(floor(data.duration * calcLib.mod(list, cfg, "Duration") / each) * max(calcLib.val(list, "MinionPerCastCount", cfg), 1), 1)
 end
 
+-- Uses a second it takes to keep `count` of them up. 0: they stay until they die.
+local function upkeep(skill, count)
+	local data, list, cfg = skill.skillData, skill.skillModList, skill.skillCfg
+	if skill.skillTypes[SkillType.HasReservation] or not data.duration then return 0 end
+	local lasts = data.duration * calcLib.mod(list, cfg, "Duration") * max(calcLib.val(list, "MinionPerCastCount", cfg), 1)
+	return lasts > 0 and count / lasts or 0
+end
+
 -- Made from corpses: with none around, as against a boss, only a skill you play with is worth counting.
 local function corpses(skill) return skill.skillTypes[SkillType.TargetsDestructibleCorpses] and true or false end
 local function onBoss()
@@ -149,6 +157,16 @@ local function together(parts)
 end
 local function parts(row, player, minion) return { out = minion, count = row.count }, { out = player, count = 1 } end
 
+-- While supports for the main skill are tried, the other minions stay as they are: their last numbers, and everything else about
+-- the character they were calculated with (evalPlan says what that is in Army.rest). Not used when the main skill puts something
+-- on allies or enemies.
+local others, othersFor = nil, nil
+local function alone(skill)
+	if skill.buffList[1] then return false end
+	for _, s in ipairs(skill.minion and skill.minion.activeSkillList or {}) do if s.buffList[1] then return false end end
+	return true
+end
+
 local AGAIN = { nodeAlloc = true, requirementsItems = true, requirementsGems = true, skills = true, everything = true }
 -- In place of PoB's sum over several skills (Full DPS): the minions that fight together. PoB's own way calculates the main
 -- skill twice. `sum` is PoB's, for files that mark skills for it. nil: nothing to add up.
@@ -161,13 +179,25 @@ function Army.full(calcs, marked, sum, mode, override, spec)
 		return res
 	end
 	local a = last
-	if not a or #a.rows < 2 then return nil end
+	if not a then return nil end
+	-- One kind alone: no sum, but PoB's calculator for hypotheticals has to keep asking. An item may bring a second kind.
+	if #a.rows < 2 then return { combinedDPS = 0, TotalDotDPS = 0, skills = { { name = "Minions", dps = 0, count = 1 } } } end
 	local all = { parts(a.main, a.out, a.out.Minion) }
+	local rest = Army.rest and alone(a.main.skill) and Army.rest
+	local known, keep = rest and othersFor == rest and others, rest and {}
+	for _, row in ipairs(known and a.rows or {}) do
+		local k = not row.main and known[row.skill.socketGroup]
+		if k then
+			row.dps = k.dps
+			all[#all + 1], all[#all + 2] = parts(row, k.player, k.minion)
+		elseif not row.main then known = nil break end
+	end
+	if rest and not known then all = { parts(a.main, a.out, a.out.Minion) } end
 	summing = true
 	local ok, err = pcall(function()
 		local db = { cachedPlayerDB = spec.cachedPlayerDB, cachedEnemyDB = spec.cachedEnemyDB, cachedMinionDB = spec.cachedMinionDB }
 		local env, skills
-		for _, row in ipairs(a.rows) do
+		for _, row in ipairs(known and {} or a.rows) do
 			if not row.main then
 				local g, use = row.skill.socketGroup, nil
 				if g.usingSkillSet and a.set and g.usingSkillSet ~= a.set then -- from the other weapon set
@@ -188,6 +218,7 @@ function Army.full(calcs, marked, sum, mode, override, spec)
 						calcs.perform(use, true)
 						local x, y = parts(row, copyTable(use.player.output, true), copyTable(use.minion and use.minion.output or {}, true))
 						all[#all + 1], all[#all + 2] = x, y
+						if keep then keep[g] = { player = y.out, minion = x.out, dps = row.dps } end
 						break
 					end
 				end
@@ -196,6 +227,7 @@ function Army.full(calcs, marked, sum, mode, override, spec)
 	end)
 	summing = false
 	if not ok then error(err, 0) end
+	if keep and not known then others, othersFor = keep, rest end
 	local total = together(all)
 	return { combinedDPS = total, TotalDotDPS = 0, skills = { { name = "Minions", dps = total, count = 1 } } }
 end
@@ -203,6 +235,7 @@ end
 -- The character itself is about to be calculated: the numbers in the file hold for it. Not so while a change is carried out
 -- (Army.carryingOut): that has to come out as it was measured.
 function Army.fresh()
+	others, othersFor = nil, nil
 	for _, g in ipairs(Army.carryingOut and {} or build.skillsTab.socketGroupList) do g.armyFit = nil end
 end
 
@@ -260,6 +293,7 @@ function Army.apply(t, out)
 	-- the spirit left over is part of the next one's price: that part of what the next one would add to the damage
 	local total = many and t.FullDPS or t.CombinedDPS
 	if a.room and total > 0 then t.MinionRoom = a.room * (a.fill.main and m.TotalDPS or a.fill.dps or 0) / total end
+	t.MinionCasts = upkeep(a.main.skill, n)
 	t.MinionLife = type(m.Life) == "number" and m.Life or nil
 	-- hits of an average enemy that one of them survives (they come back on their own, short-lived ones are made again)
 	local function hits(o) return type(o.TotalNumberOfHits) == "number" and o.TotalNumberOfHits < 1e6 and o.TotalNumberOfHits or nil end
