@@ -400,6 +400,7 @@ mod selftest {
             owned,
             ssf: false,
             gold_per_point: s.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
+            ..Default::default()
         };
         // an item check now and then while it thinks, as when you play: how long does it wait?
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

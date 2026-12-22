@@ -582,6 +582,7 @@ impl Store {
             owned: crate::extras::backpack_items().into_iter().chain(self.kept()).collect(),
             ssf: self.ssf_mode(),
             gold_per_point: 0.0,
+            ..Default::default()
         };
         self.brain_busy = true;
         let svc = self.svc.clone();

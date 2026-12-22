@@ -27,6 +27,12 @@ pub enum StepKind {
     Wear,
     /// find / craft / buy a better item for a slot
     Gear,
+    /// spend ascendancy points
+    Ascend,
+    /// a jewel for a socket you have, or can reach
+    Jewel,
+    /// charms and flasks
+    Utility,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +77,67 @@ pub struct Step {
     /// equipment slot, for Wear / Gear
     pub slot: Option<String>,
     pub tab: crate::assess::Tab,
+    /// ways to get it done, the best one first (Gear: craft on what you wear, craft a new one, buy). Empty = `how` says it all.
+    pub ways: Vec<Way>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WayKind {
+    /// currency on the item you wear
+    CraftWorn,
+    /// currency on a fresh base
+    CraftNew,
+    Buy,
+}
+/// One way to get a step done.
+#[derive(Clone, Debug)]
+pub struct Way {
+    pub kind: WayKind,
+    /// imperative, short: "Use a Lesser Essence of the Body on your Expert Vest"
+    pub title: String,
+    /// what to do, in order
+    pub how: Vec<String>,
+    /// chance that it ends up better than what you wear, 0..1. None = certain (an essence's stat), or nothing is known
+    pub chance: Option<f64>,
+    /// the chance rests on an assumption (the game keeps how often each stat rolls to itself): show it as "roughly"
+    pub estimate: bool,
+    /// what a typical success gives, on top of the steps before
+    pub gain: Option<Delta>,
+    /// Exalted Orbs, when known
+    pub price: Option<f64>,
+}
+
+/// Advice you turned down: a step id, or a finer name for what it was about ("gear-Weapon 1", "unique-<name>", …).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Declined {
+    pub id: String,
+    /// what it said, to show in the list of things you turned down
+    pub title: String,
+    pub why: DeclineWhy,
+    pub at: i64,
+    /// your level then
+    pub level: f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeclineWhy {
+    /// not until you bring it back
+    Never,
+    /// ask again after a few levels
+    Later,
+    /// too expensive or can't find one: ask again after a few levels, and prefer other ways until then
+    CantGet,
+}
+
+/// The fight the plan should get you ready for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BossFight {
+    pub name: String,
+    pub area: String,
+    pub area_level: f64,
+    /// how much of its damage is of each type: ("Physical" | "Fire" | "Cold" | "Lightning" | "Chaos", share), adding up to 1
+    pub damage: Vec<(String, f64)>,
 }
 
 /// What holds the character back, backed by a measurement.
@@ -108,6 +175,10 @@ pub struct Context {
     /// skip trade suggestions
     pub ssf: bool,
     pub gold_per_point: f64,
+    /// advice turned down that still counts (the caller leaves out what has run out)
+    pub declined: Vec<Declined>,
+    /// get ready for this fight first
+    pub boss: Option<BossFight>,
 }
 
 // ───────── how it works ─────────
@@ -1132,7 +1203,7 @@ struct Draft {
     keep: bool,
 }
 fn draft(id: impl Into<String>, kind: StepKind, cost: Cost, tab: Tab, title: String, why: String, how: Vec<String>, change: Change) -> Draft {
-    Draft { step: Step { id: id.into(), kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab }, change, keep: false }
+    Draft { step: Step { id: id.into(), kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab, ways: vec![] }, change, keep: false }
 }
 
 static LATEST: Mutex<Option<(String, Arc<BrainPlan>)>> = Mutex::new(None);
@@ -1560,7 +1631,9 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         StepKind::Gems => 3.0,
         StepKind::Supports => 2.0,
         StepKind::Points | StepKind::Respec => 1.5,
+        StepKind::Ascend => 3.0,
         StepKind::Wear => 1.0,
+        StepKind::Jewel | StepKind::Utility => 1.0,
         StepKind::Gear => if ssf { 0.5 } else { 1.0 },
     };
     let paid: Vec<Draft> = d.gems.into_iter().chain(d.gold).chain(d.later).chain(d.find).collect();
@@ -2116,7 +2189,7 @@ pub fn demo(a: &Analysis) -> BrainPlan {
     for (id, kind, cost, title, why, how, d, e, slot, tab) in defs {
         let after = scaled(&cur, d, e);
         let f = cost == Cost::Free;
-        steps.push(Step { id: id.into(), kind, cost, title: title.into(), why: why.into(), how: how.iter().map(|x| x.to_string()).collect(), note: None, gain: delta(&after, &cur), after: after.clone(), nodes: vec![], slot: slot.map(String::from), tab });
+        steps.push(Step { id: id.into(), kind, cost, title: title.into(), why: why.into(), how: how.iter().map(|x| x.to_string()).collect(), note: None, gain: delta(&after, &cur), after: after.clone(), nodes: vec![], slot: slot.map(String::from), tab, ways: vec![] });
         cur = after;
         if f {
             free = cur.clone();
