@@ -40,6 +40,14 @@ pub fn refresh(league: &str) {
     if known(league).map_or(false, |p| crate::account::now_ms() - p.at < HOUR) {
         return;
     }
+    // no answer a moment ago: not again at every look at your character
+    static TRIED: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if tried.as_ref().map_or(false, |(l, t)| l == league && t.elapsed().as_secs() < 600) {
+        return;
+    }
+    *tried = Some((league.to_string(), std::time::Instant::now()));
+    drop(tried);
     let mut ex = HashMap::new();
     for ty in ["Currency", "Essences", "Runes"] {
         let url = format!("https://poe.ninja/poe2/api/economy/exchange/current/overview?league={}&type={ty}", urlencoding::encode(league));

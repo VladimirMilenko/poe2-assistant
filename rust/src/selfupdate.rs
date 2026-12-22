@@ -1,6 +1,6 @@
 //! Updating the app itself. The update source is set in Setup (config.local.json "appUpdateSource"):
 //!   - "owner/repo" — GitHub releases; the latest release's .zip asset (as made by scripts\package-native.ps1).
-//!     Private repos work with a login: config "githubToken", or the GitHub CLI's (`gh auth login`).
+//!     Private repos work with a login: config "githubToken".
 //!   - a folder — a newer packaged build (its version.txt is compared), e.g. your own dist-native\PoE2 Assistant
 //! Applying it copies the new files over this install after the app exits, then starts it again. Your settings
 //! (config.local.json, .cache, the downloaded Path of Building) are kept.
@@ -23,24 +23,9 @@ pub enum Source {
     Folder(PathBuf),
 }
 
-/// GitHub login for private release repos: config "githubToken", else the GitHub CLI's (`gh auth token`).
+/// GitHub login for a private release repo: config "githubToken". (Public ones, like this app's own, need none.)
 fn github_token() -> Option<String> {
-    if let Some(t) = crate::config::read().get("githubToken").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
-        return Some(t.trim().to_string());
-    }
-    let mut cands = vec![PathBuf::from("gh")];
-    for base in ["ProgramFiles", "LOCALAPPDATA"] {
-        if let Ok(b) = std::env::var(base) {
-            cands.push(Path::new(&b).join("GitHub CLI").join("gh.exe"));
-            cands.push(Path::new(&b).join("Programs").join("GitHub CLI").join("gh.exe"));
-        }
-    }
-    use std::os::windows::process::CommandExt;
-    cands.into_iter().find_map(|gh| {
-        let o = std::process::Command::new(gh).args(["auth", "token"]).creation_flags(0x08000000).output().ok()?;
-        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        (o.status.success() && !t.is_empty()).then_some(t)
-    })
+    crate::config::read().get("githubToken").and_then(|v| v.as_str()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 fn gh_get(url: &str, accept: &str) -> ureq::Request {
     let mut r = ureq::AgentBuilder::new().redirects(0).build().get(url).set("User-Agent", "poe2-assistant/3.0").set("Accept", accept).timeout(std::time::Duration::from_secs(60));

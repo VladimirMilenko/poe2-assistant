@@ -367,9 +367,10 @@ impl Render for MainView {
             Tab::Setup => self.setup_tab(window, cx),
             Tab::Journey => self.journey_tab(cx),
             Tab::Coach => self.coach_tab(window, cx),
+            Tab::Passives if crate::update::missing() => empty("The passive tree comes next", "It's drawn as soon as Path of Building is here.").into_any_element(),
             Tab::Passives => self.passives(window, cx),
         };
-        let body: AnyElement = if tab == Tab::Passives {
+        let body: AnyElement = if tab == Tab::Passives && !crate::update::missing() {
             // the tree goes to the edges of the window; its page places the rest
             div().flex_1().min_w_0().h_full().child(content).into_any_element()
         } else {

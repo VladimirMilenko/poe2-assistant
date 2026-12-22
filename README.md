@@ -217,7 +217,7 @@ It's one `.exe`, with no Node, browser or Electron.
 - *Ask the coach* gets the boss's mechanics from the coach.
 
 **App and Windows (Setup → App).**
-- **Self-update:** release builds from GitHub Actions update themselves from this repository's latest release (a private repository needs a login: `gh auth login`, or `githubToken` in config.local.json). You can also set the update source to a GitHub `owner/repo` (latest release .zip) or a folder with a newer packaged build (its `version.txt`). The app updates and restarts; your settings and PoB stay.
+- **Self-update:** release builds from GitHub Actions update themselves from this repository's latest release. You can also set the update source to a GitHub `owner/repo` (latest release .zip) or a folder with a newer packaged build (its `version.txt`). The app updates and restarts; your settings and PoB stay.
 - **Start with Windows:** starts hidden in the tray (`--tray`). The overlay shows while the game runs and hides when it closes.
 - **Close to tray:** closing the window keeps the app running.
 - **Start-menu entry, Copy diagnostics and Open log folder:** *Copy diagnostics* copies the version, status and log tail, with API keys redacted.
@@ -281,7 +281,7 @@ Path of Building calculates one minion. When your main skill is a minion skill, 
 - The app re-analyses itself whenever the character changes.
 
 The AI coach uses **Claude Sonnet 5.5** by default. Set `POE2_HELPER_MODEL=claude-opus-5-5` to use Opus.
-- **Caution:** this borrows PoB's API client registration for personal use. GGG could consider that outside their API terms, so keep sync intervals relaxed.
+- **Caution:** the app signs in with Path of Building's registration at GGG, because GGG isn't taking new ones at the moment. GGG or the Path of Building team may object, and account sign-in would stop working then; a Path of Building code of your character still would. Keep sync intervals relaxed.
 
 ## What it does
 
@@ -330,14 +330,14 @@ The value of a change is `ln(DPS ratio) + w·ln(EHP ratio) + 1.5·Δmovement spe
 
 ## Privacy
 
-Everything is kept in the app's own folder. There is no server of ours, and nothing is collected. The app talks to:
+Everything is kept in the app's own folder, except the loot filter, which goes where the game looks for it, if you switch it on. There is no server of ours, and nothing is collected. The app talks to:
 
-- **pathofexile.com:** your characters, if you connect your account; the trade site, when you search or press a seller's button. Your sign-in goes only there.
-- **poe.ninja:** prices, at most once an hour. It is told the league's name.
+- **pathofexile.com:** your characters, if you connect your account; the trade site, when you search, press a seller's button or open the Gear page (it looks for upgrades by itself, at most every 30 minutes, and never in solo self-found). Your sign-in goes only there.
+- **poe.ninja:** prices, about once an hour. It is told the league's name.
 - **github.com:** Path of Building, and new versions of the app.
-- **poe2db.tw:** pictures of items and gems.
+- **web.poecdn.com:** the game's own pictures of your items and gems.
 - **Build sites:** only for a link you paste.
-- **anthropic.com:** only if you enter an API key for the coach. It gets your question and your character's numbers.
+- **anthropic.com:** only if you enter an API key for the coach, or have one in `ANTHROPIC_API_KEY`. It gets your question and your character's numbers.
 
 ## Licence
 

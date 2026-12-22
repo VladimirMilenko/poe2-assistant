@@ -40,6 +40,14 @@ static STAGE: Mutex<Stage> = Mutex::new(Stage::Idle);
 pub fn stage() -> Stage {
     STAGE.lock().unwrap().clone()
 }
+/// There's nothing to calculate with yet.
+pub fn missing() -> bool {
+    !paths::pob_installed() || stage() != Stage::Idle
+}
+/// The engine runs: nothing to wait for any more. True if someone did.
+pub fn arrived() -> bool {
+    std::mem::take(&mut *STAGE.lock().unwrap()) != Stage::Idle
+}
 
 #[cfg(feature = "shots")]
 pub fn pretend(s: Stage) {
@@ -182,18 +190,25 @@ fn get(commit: &str, f: &File, agent: &ureq::Agent, stage: &Path) -> Result<()> 
     bail!("Couldn't download {} ({wrong}). Try again: what's here already is kept.", f.path)
 }
 
-/// Bring the folder to a commit. Nothing in it changes until every new file is here and checked.
-fn bring_to(commit: &str, all: &[File], place: &Place, tick: &(dyn Fn(usize, usize) + Sync)) -> Result<()> {
-    let need: Vec<&File> = all.iter().filter(|f| !std::fs::read(place.of(&f.path)).map_or(false, |b| same(&b, &f.sha))).collect();
+/// Everything a commit has that isn't in the folder yet, downloaded and checked. Nothing in the folder has changed so far.
+pub struct Ready {
+    commit: String,
+    all: Vec<File>,
+    need: Vec<File>,
+}
+fn download(commit: &str, place: &Place, tick: &(dyn Fn(usize, usize) + Sync)) -> Result<Ready> {
+    let all = files(commit)?;
+    let need: Vec<File> = all.iter().filter(|f| !std::fs::read(place.of(&f.path)).map_or(false, |b| same(&b, &f.sha))).cloned().collect();
     let have = all.len() - need.len();
     let stage = place.stage();
     std::fs::create_dir_all(&stage).with_context(|| format!("Couldn't write to {}", stage.display()))?;
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(have));
     let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    tick(have, all.len());
     // (one content can have several names: no two lanes on the same one)
     let mut seen = HashSet::new();
-    let once: Vec<&&File> = need.iter().filter(|f| seen.insert(f.sha.as_str())).collect();
+    let once: Vec<&File> = need.iter().filter(|f| seen.insert(f.sha.as_str())).collect();
+    let of = have + once.len();
+    tick(have, of);
     let agent = agent();
     std::thread::scope(|s| {
         for _ in 0..LANES.min(once.len()) {
@@ -201,7 +216,7 @@ fn bring_to(commit: &str, all: &[File], place: &Place, tick: &(dyn Fn(usize, usi
                 while failed.lock().unwrap().is_none() {
                     let Some(f) = once.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                     match get(commit, f, &agent, &stage) {
-                        Ok(()) => tick(done.fetch_add(1, Ordering::Relaxed) + 1, all.len()),
+                        Ok(()) => tick(done.fetch_add(1, Ordering::Relaxed) + 1, of),
                         Err(e) => *failed.lock().unwrap() = Some(e),
                     }
                 }
@@ -211,32 +226,39 @@ fn bring_to(commit: &str, all: &[File], place: &Place, tick: &(dyn Fn(usize, usi
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }
-    put(commit, all, &need, place)?;
-    let _ = std::fs::remove_dir_all(&stage);
-    Ok(())
+    Ok(Ready { commit: commit.into(), all, need })
 }
-/// Move what was downloaded into place, and take away what PoB no longer has.
-fn put(commit: &str, all: &[File], need: &[&File], place: &Place) -> Result<()> {
+/// Put what was downloaded in place, and take away what PoB no longer has.
+fn put(new: &Ready, place: &Place) -> Result<()> {
+    let Ready { commit, all, need } = new;
     let old = Kept::read(&place.pob);
+    // cut short from here on, the folder is a mix of two versions: the next start has to finish it (`unfinished`)
+    std::fs::create_dir_all(&place.pob)?;
+    Kept { unfinished: true, commit: old.commit.clone(), files: old.files.clone() }.write(&place.pob)?;
     // what marks PoB as installed goes last
-    let last = |f: &&&File| f.path == "src/HeadlessWrapper.lua";
+    let last = |f: &&File| f.path == "src/HeadlessWrapper.lua";
     for f in need.iter().filter(|f| !last(f)).chain(need.iter().filter(last)) {
         let to = place.of(&f.path);
         std::fs::create_dir_all(to.parent().context("no folder")?)?;
         // (a copy, not a move: another file may have the same content)
         std::fs::copy(place.stage().join(&f.sha), &to).with_context(|| format!("Couldn't write {}. Close Path of Building if it's open, and try again.", to.display()))?;
     }
-    let now: HashSet<&str> = all.iter().map(|f| f.path.as_str()).collect();
-    for p in old.files.iter().filter(|p| !now.contains(p.as_str()) && wanted(p)) {
+    // (to Windows, a file whose name only changed its capitals is the same file)
+    let now: HashSet<String> = all.iter().map(|f| f.path.to_lowercase()).collect();
+    for p in old.files.iter().filter(|p| !now.contains(&p.to_lowercase()) && wanted(p)) {
         let _ = std::fs::remove_file(place.of(p));
     }
-    Kept { commit: commit.into(), files: all.iter().map(|f| f.path.clone()).collect() }.write(&place.pob)
+    Kept { unfinished: false, commit: commit.clone(), files: all.iter().map(|f| f.path.clone()).collect() }.write(&place.pob)?;
+    let _ = std::fs::remove_dir_all(place.stage());
+    Ok(())
 }
 
-/// What's in the folder, written once it's complete.
+/// What's in the folder.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Kept {
+    /// files are being replaced
+    unfinished: bool,
     commit: String,
     files: Vec<String>,
 }
@@ -258,17 +280,27 @@ pub fn commit(pob: &Path) -> Option<String> {
     Some(Kept::read(pob).commit).filter(|c| !c.is_empty()).map(|c| short(&c))
 }
 
+/// An update was cut short while files were being replaced.
+pub fn unfinished() -> bool {
+    Kept::read(&paths::pob_dir()).unfinished
+}
+
 /// Is there a newer one than what's here?
 pub fn check() -> Result<Status> {
     let latest = short(&newest()?);
     let current = paths::pob_commit().unwrap_or_else(|| "unknown".into());
     Ok(Status { available: current != latest, current, latest })
 }
-/// Get the newest one. The caller has stopped PoB, restarts it and rebuilds the item data.
-pub fn apply() -> Result<String> {
-    let commit = newest()?;
-    bring_to(&commit, &files(&commit)?, &Place::real(), &|_, _| {})?;
-    Ok(short(&commit))
+/// Download the newest one. PoB can go on running meanwhile.
+pub fn fetch() -> Result<Ready> {
+    download(&newest()?, &Place::real(), &|_, _| {})
+}
+impl Ready {
+    /// Put it in place. The caller has stopped PoB, restarts it and rebuilds the item data.
+    pub fn apply(&self) -> Result<String> {
+        put(self, &Place::real())?;
+        Ok(short(&self.commit))
+    }
 }
 /// The first download. `tick`: it got on, `stage()` says how far.
 pub fn install(tick: &(dyn Fn() + Sync)) -> Result<()> {
@@ -278,17 +310,18 @@ pub fn install(tick: &(dyn Fn() + Sync)) -> Result<()> {
     };
     say(Stage::Getting(0, 0));
     let r = newest().and_then(|commit| {
-        bring_to(&commit, &files(&commit)?, &Place::real(), &|got, of| {
+        let new = download(&commit, &Place::real(), &|got, of| {
             *STAGE.lock().unwrap() = Stage::Getting(got, of);
             if got % 15 == 0 || got == of {
                 tick();
             }
-        })
+        })?;
+        put(&new, &Place::real())
     });
-    say(match &r {
-        Ok(()) => Stage::Idle,
-        Err(e) => Stage::Failed(format!("{e:#}")),
-    });
+    // (when it's here, it still has to start: `arrived`)
+    if let Err(e) = &r {
+        say(Stage::Failed(format!("{e:#}")));
+    }
     r
 }
 
@@ -328,13 +361,23 @@ mod tests {
         };
         let read = |p: &str| std::fs::read_to_string(place.of(p)).ok();
         let one = [file("src/HeadlessWrapper.lua", "a"), file("src/Data/old.lua", "b"), file("src/Data/twin.lua", "b"), file("runtime/lua/xml.lua", "c")];
-        put("1111111aaa", &one, &one.iter().collect::<Vec<_>>(), &place).unwrap();
+        let new = |commit: &str, all: &[File], need: &[File]| Ready { commit: commit.into(), all: all.to_vec(), need: need.to_vec() };
+        put(&new("1111111aaa", &one, &one), &place).unwrap();
         assert_eq!((commit(&place.pob).as_deref(), read("src/Data/old.lua").as_deref(), read("src/Data/twin.lua").as_deref()), (Some("1111111"), Some("b"), Some("b")));
         // PoB's own files, which it made itself, stay
         std::fs::write(place.pob.join("src/Settings.xml"), "mine").unwrap();
         let two = [one[0].clone(), file("src/Data/twin.lua", "new"), one[3].clone()];
-        put("2222222bbb", &two, &[&two[1]], &place).unwrap();
+        put(&new("2222222bbb", &two, &two[1..2]), &place).unwrap();
         assert_eq!((commit(&place.pob).as_deref(), read("src/Data/old.lua"), read("src/Data/twin.lua").as_deref(), read("src/Settings.xml").as_deref()), (Some("2222222"), None, Some("new"), Some("mine")));
+        // only its capitals changed: it's not an old file to take away
+        let three = [one[0].clone(), file("src/Data/Twin.lua", "newer"), one[3].clone()];
+        put(&new("3333333ccc", &three, &three[1..2]), &place).unwrap();
+        assert_eq!(read("src/Data/Twin.lua").as_deref(), Some("newer"));
+        // cut short: a download that isn't there can't be put in place, and the next start knows
+        let four = [one[0].clone(), File { path: "src/Data/more.lua".into(), sha: blob_sha(b"never came") }];
+        assert!(!Kept::read(&place.pob).unfinished);
+        assert!(put(&new("4444444ddd", &four, &four[1..]), &place).is_err());
+        assert!(Kept::read(&place.pob).unfinished && commit(&place.pob).as_deref() == Some("3333333"));
         assert_eq!(place.of("runtime/lua51.dll"), dir.join("pob-runtime").join("lua51.dll"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -60,6 +60,7 @@ impl MainView {
                 None => col().gap(px(S16)).child(lead("Reading your character")).child(working("From the game's website. This takes a few seconds.")).into_any_element(),
             }),
             _ if s.busy => Err(col().gap(px(S16)).child(lead("Working out your numbers")).child(working("The first time takes a few seconds.")).into_any_element()),
+            _ if crate::update::missing() && s.st.configured() => Err(empty("Your numbers come next", "They're worked out as soon as Path of Building is here.").into_any_element()),
             _ if s.error.is_some() => {
                 let e = s.error.clone().unwrap_or_default();
                 // trying again only helps when it was slow or fell over; anything else needs a look at the character

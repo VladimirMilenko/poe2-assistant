@@ -99,7 +99,10 @@ impl Services {
 
     /// Start Path of Building. The first time it's downloaded; also when that failed and you try again.
     pub fn start_engine(&self) {
-        let new = !paths::pob_installed();
+        // (one at a time: "Try again" can be pressed twice)
+        static ONE: Mutex<()> = Mutex::new(());
+        let Ok(_one) = ONE.try_lock() else { return };
+        let new = !paths::pob_installed() || crate::update::unfinished();
         if new {
             match crate::update::install(&|| self.emit(Event::Engine { ready: false })) {
                 Ok(()) => crate::logfile::log("Path of Building downloaded"),
@@ -108,11 +111,18 @@ impl Services {
         }
         if let Err(e) = self.pob.start() {
             crate::logfile::log(format!("PoB engine failed to start: {e:#}"));
+            // a file may be missing or damaged: get those again, and start once more
+            if !new {
+                match self.replace_engine() {
+                    Ok(v) => crate::logfile::log(format!("Path of Building checked and started ({v})")),
+                    Err(e) => crate::logfile::log(format!("Path of Building couldn't be repaired: {e:#}")),
+                }
+            }
         }
         if self.assistant.gd.read().unwrap().is_none() {
             self.load_game_data(true);
         }
-        if new {
+        if crate::update::arrived() {
             self.emit(Event::Engine { ready: true });
         }
     }
@@ -263,19 +273,24 @@ impl Services {
 
     /// Update Path of Building to its latest version, restart it and rebuild item data.
     pub fn update_pob(&self) -> Result<String> {
+        let v = self.replace_engine()?;
+        self.load_game_data(true);
+        Ok(v)
+    }
+    fn replace_engine(&self) -> Result<String> {
+        // (checks go on while it downloads)
+        let new = crate::update::fetch()?;
         // nothing may start the engine from a half-updated folder
         let (r, started) = self.assistant.alone(|| {
             self.pob.kill();
-            let r = crate::update::apply();
+            let r = new.apply();
             self.assistant.reset();
             (r, self.pob.start())
         });
         if let Err(e) = started {
             bail!("Path of Building didn't restart after the update: {e:#}");
         }
-        let v = r?;
-        self.load_game_data(true);
-        Ok(v)
+        r
     }
 
     pub fn begin_login(self: &Arc<Self>) -> Result<String> {

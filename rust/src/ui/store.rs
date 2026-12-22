@@ -468,8 +468,13 @@ impl Store {
             Event::Advice(c) => self.on_advice(c, cx),
             Event::Engine { ready } => {
                 // (asked for before it was here)
-                if ready && self.st.configured() {
-                    self.analyze(cx);
+                if ready {
+                    if self.st.configured() {
+                        self.analyze(cx);
+                    }
+                    if self.tab == Tab::Passives {
+                        self.load_tree(cx);
+                    }
                 }
                 cx.notify();
             }
@@ -586,6 +591,12 @@ impl Store {
         }
         if self.busy {
             self.pending = true;
+            return;
+        }
+        // asked for again when it's here (`Event::Engine`)
+        if crate::update::missing() {
+            self.error = None;
+            cx.notify();
             return;
         }
         self.busy = true;
@@ -989,7 +1000,7 @@ impl Store {
     }
 
     pub fn load_tree(&mut self, cx: &mut Context<Self>) {
-        if self.tree.is_some() || self.tree_loading {
+        if self.tree.is_some() || self.tree_loading || crate::update::missing() {
             return;
         }
         self.tree_loading = true;
