@@ -1,5 +1,4 @@
 //! Saying no to advice and taking it back, and how earlier advice turned out: the store's side and the pieces the pages show.
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::Arc;
 
@@ -90,35 +89,46 @@ pub fn other_headline(s: &Store, p: &BrainPlan) -> Option<(Vec<(String, u32)>, S
 }
 
 impl MainView {
-    /// Quiet ways to say no to a step of the plan.
-    pub(super) fn say_no(&self, s: &Store, id: &str, me: &Entity<Self>) -> Option<Div> {
+    /// A quiet way to say no to a step of the plan: the link, and what it opens.
+    pub(super) fn say_no(&self, s: &Store, id: &str, me: &Entity<Self>) -> Option<(Div, Option<AnyElement>)> {
         let plan = s.brain.as_ref()?;
         let step = plan.steps.iter().find(|x| x.id == id)?;
         let parts = plan.about(step);
-        let word = |key: String, text: &'static str, tip: &'static str| link(SharedString::from(key), text).h(px(22.)).text_color(c(SOFT)).tooltip(tip);
-        let ways = |key: &str, what: &[Part], title: &str, get: bool| {
-            let no = |why: DeclineWhy| {
-                let (what, title) = (what.to_vec(), title.to_string());
-                on(&self.store, move |s: &mut Store, cx| s.turn_down(&what, title.clone(), why, cx))
-            };
-            row()
-                .flex_wrap()
-                .gap_x(px(S16))
-                .child(word(format!("later-{key}"), "Not now", "Suggest it again in three levels").on_click(no(DeclineWhy::Later)))
-                .when(get, |d| d.child(word(format!("cant-{key}"), "Can't get it", "Look for something else, and suggest it again in three levels").on_click(no(DeclineWhy::CantGet))))
-                .child(word(format!("never-{key}"), "Never", "Leave it out until you bring it back").on_click(no(DeclineWhy::Never)))
-        };
         let get = matches!(step.kind, StepKind::Gear | StepKind::Jewel);
-        let fold = format!("no-{id}");
-        let several = parts.len() > 1;
-        let some = (several && self.is_open(&fold)).then(|| {
-            self.reveal(&fold, rows(parts.iter().map(|p| slim_row().flex_wrap().child(small(p.title.clone()).flex_1().min_w(px(200.))).child(ways(&p.id, std::slice::from_ref(p), &p.title, get)))))
+        let level = s.analysis.as_ref().map_or(0.0, |a| a.level()) + crate::decline::BACK_AFTER;
+        let no = |what: &[Part], title: &str, why: DeclineWhy| {
+            let (what, title) = (what.to_vec(), title.to_string());
+            on(&self.store, move |s: &mut Store, cx| s.turn_down(&what, title.clone(), why, cx))
+        };
+        let whys = || [(DeclineWhy::Later, "later", "Not now"), (DeclineWhy::CantGet, "cant", "Can't get it"), (DeclineWhy::Never, "never", "Never")].into_iter().filter(|w| get || w.0 != DeclineWhy::CantGet);
+        let (fold, some) = (format!("no-{id}"), format!("some-{id}"));
+        let line = |key: String, text: String| press_row(SharedString::from(key)).py(px(S8)).min_h(px(38.)).child(body(text).flex_1());
+        let choices = self.is_open(&fold).then(|| {
+            let mut l: Vec<AnyElement> = whys()
+                .map(|(why, key, _)| {
+                    let text = match why {
+                        DeclineWhy::Later => format!("Not now, ask again at level {level:.0}"),
+                        DeclineWhy::CantGet => "I can't get it, look for another way".into(),
+                        DeclineWhy::Never => "Never suggest this".into(),
+                    };
+                    line(format!("{key}-{id}"), text).on_click(no(&parts, &step.title, why)).into_any_element()
+                })
+                .collect();
+            if parts.len() > 1 {
+                let open = self.is_open(&some);
+                l.push(line(format!("part-{id}"), "Only part of it".into()).child(chevron(open)).on_click(Self::toggler(me, &some)).into_any_element());
+                if open {
+                    let part = |p: &Part| {
+                        let links = whys().map(|(why, key, text)| link(SharedString::from(format!("{key}-{}", p.id)), text).h(px(22.)).text_color(c(SOFT)).on_click(no(std::slice::from_ref(p), &p.title, why)));
+                        slim_row().flex_wrap().child(small(p.title.clone()).flex_1().min_w(px(200.))).child(row().flex_wrap().gap_x(px(S16)).children(links))
+                    };
+                    l.push(self.reveal(&some, rows(parts.iter().map(part))));
+                }
+            }
+            self.reveal(&fold, rows(l))
         });
-        Some(
-            col()
-                .child(ways(id, &parts, &step.title, get).when(several, |d| d.child(word(format!("some-{id}"), "Only part of it", "Choose what to leave out").on_click(Self::toggler(me, &fold)))))
-                .children(some),
-        )
+        let link_ = link(SharedString::from(format!("not-{id}")), "Not for me").text_color(c(SOFT)).on_click(Self::toggler(me, &fold));
+        Some((div().flex_none().child(link_), choices))
     }
 
     /// At the end of Home: what you turned down, and the way back.

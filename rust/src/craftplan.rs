@@ -622,7 +622,7 @@ fn number(n: usize) -> String {
     ["no", "one", "two", "three", "four"].get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string())
 }
 /// "roughly 1 in 4 times"
-fn chance_words(p: f64) -> String {
+pub fn chance_words(p: f64) -> String {
     match p {
         p if p >= 0.88 => "almost always".into(),
         p if p >= 0.71 => "roughly 3 in 4 times".into(),

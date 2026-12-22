@@ -1,9 +1,9 @@
 //! Developer tool (`--features shots`): draws every page into PNG files from windows that are never shown, so the UI can
 //! be reviewed without touching the desktop.
 //!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
-//!   --state noplan|loading|error|new|many|ready|full|offer|looking|advice   other situations (advice = things turned down and how steps
+//!   --state noplan|loading|error|new|many|ready|full|offer|nothing|looking|advice   other situations (advice = things turned down and how steps
 //!       turned out; full = made-up search results, alerts, a chat and
-//!       saved setups; offer = the trade site answered for two steps of the plan, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
+//!       saved setups; offer = the trade site answered for two steps of the plan, nothing = with nothing better, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
 //!   --item file.txt   the item to check (else the last one copied)
 //!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
@@ -97,15 +97,16 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             s.error = Some("Path of Building couldn't read this character: the code is incomplete. Copy it again from Path of Building and paste it in Setup.".into());
         }
         "full" => {
-            let buy = |slot: &str, name: &str, price: f64, impact: &str| Buy {
+            let (owner, key) = (s.request().owner(), s.analysis.as_ref().and_then(|a| a.key.clone()).unwrap_or_default());
+            let buy = |slot: &str, name: &str, price: f64, (dps_pct, ehp_pct): (f64, f64)| Buy {
                 slot: slot.into(),
                 name: name.into(),
                 raw: String::new(),
                 price,
                 asked: None,
-                delta: Default::default(),
+                delta: crate::assess::Delta { value: (1.0 + (dps_pct + ehp_pct) / 100.0).ln(), dps_pct, ehp_pct, ..Default::default() },
                 value: 0.1,
-                impact: impact.into(),
+                impact: crate::assess::impact_text(&crate::assess::Delta { dps_pct, ehp_pct, ..Default::default() }),
                 kind: crate::assess::VerdictKind::Upgrade,
                 whisper: "@seller hi".into(),
                 seller: "Seller".into(),
@@ -121,19 +122,20 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             s.session_present = true;
             let token = || Some("made.up.token".to_string());
             let best = vec![
-                buy("Weapon 1", "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, "damage +64%, tankiness -2%"),
-                buy("Ring 1", "Doom Loop, Two-Stone Ring", 3.0, "damage +12%, tankiness +8%"),
-                buy("Belt", "Corpse Lash, Wide Belt", 9.5, "tankiness +11%"),
+                buy("Weapon 1", "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, (64.0, -2.0)),
+                buy("Ring 1", "Doom Loop, Two-Stone Ring", 3.0, (12.0, 8.0)),
+                buy("Belt", "Corpse Lash, Wide Belt", 9.5, (0.0, 11.0)),
             ];
             let best: Vec<Buy> = best
                 .into_iter()
                 .enumerate()
                 .map(|(i, b)| Buy { hideout_token: token().filter(|_| i < 2), whisper_token: token().filter(|_| i == 2), fee: Some(1200.0).filter(|_| i < 2), again: i == 1, ..b })
                 .collect();
-            s.slot_finds.insert("Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), ..Default::default() }));
-            s.shop = Some(Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }));
+            s.got_offers(&owner, "Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), key: key.clone(), ..Default::default() }), cx);
+            s.got_shop(&owner, key, Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }), cx);
             let uniq = |name: &str, base: &str, slot: &str, impact: &str, price: Option<(f64, String)>| UniquePick { name: name.into(), base: base.into(), slot: slot.into(), req: 28.0, value: 0.1, impact: impact.into(), kind: crate::assess::VerdictKind::Upgrade, price, listed: 12, url: Some("https://example.invalid".into()) };
-            s.uniques = Some(Ok(vec![uniq("Thief's Torment", "Prismatic Ring", "Ring 2", "damage +4%, tankiness +31%", Some((3.0, "exalted".into()))), uniq("Wanderlust", "Wrapped Sandals", "Boots", "tankiness +6%, movement +5%", None)]));
+            // (the uniques were looked for with other gear on)
+            s.got_uniques(&owner, String::new(), Ok(vec![uniq("Thief's Torment", "Prismatic Ring", "Ring 2", "damage +4%, tankiness +31%", Some((3.0, "exalted".into()))), uniq("Wanderlust", "Wrapped Sandals", "Boots", "tankiness +6%, movement +5%", None)]), cx);
             s.update.status = Some(Ok(crate::update::Status { current: "fe64d19".into(), latest: "4ca8cb2".into(), available: true }));
             s.area_level = Some(42);
             s.st.journal.deaths.insert(0, crate::journey::DeathEntry { at: crate::account::now_ms() - 180_000, area: "The Dreadnought".into(), area_level: Some(42), level: 37.0, cause: vec!["Your fire resistance is 16%: fire hits did three times the damage they should.".into()] });
@@ -192,7 +194,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             s.st.active_profile = "Witchhunter, FragRound".into();
         }
         // the trade site has answered for the plan's first two slots to buy for: made-up listings, and none
-        "offer" | "looking" => {
+        "offer" | "looking" | "nothing" => {
             let key = s.analysis.as_ref().and_then(|a| a.key.clone()).unwrap_or_default();
             let slots: Vec<String> = s.brain.iter().flat_map(|p| &p.steps).filter(|x| x.ways.iter().any(|w| w.kind == crate::brain::WayKind::Buy)).filter_map(|x| x.slot.clone()).collect();
             if state == "looking" {
@@ -204,7 +206,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 Buy { slot: slot.into(), name: name.into(), raw: String::new(), price, asked, value: delta.value, impact: crate::assess::impact_text(&delta), delta, kind: crate::assess::VerdictKind::Upgrade, whisper: "@seller hi".into(), seller: "Seller".into(), url: "https://example.invalid".into(), seller_url: "https://example.invalid".into(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false }
             };
             for (i, slot) in slots.into_iter().take(2).enumerate() {
-                let buys = if i == 0 { vec![buy(&slot, "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, None, 64.0), buy(&slot, "Doom Loop, Bombard Crossbow", 9.0, Some((1.0, "chaos".into())), 41.0), buy(&slot, "Rift Bane, Bombard Crossbow", 2.0, None, 22.0)] } else { vec![] };
+                let buys = if i == 0 && state == "offer" { vec![buy(&slot, "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, None, 64.0), buy(&slot, "Doom Loop, Bombard Crossbow", 9.0, Some((1.0, "chaos".into())), 41.0), buy(&slot, "Rift Bane, Bombard Crossbow", 2.0, None, 22.0)] } else { vec![] };
                 s.slot_finds.insert(slot.clone(), Ok(SlotFind { slot, budget: 10.0, total: 143, tried: 19, unpriced: 1 - i, buys, url: "https://example.invalid".into(), key: key.clone(), at: Some(Instant::now()) }));
             }
             s.offers_into_plan();
@@ -386,6 +388,13 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
 
     // ── another character ──
     let other = "Someone else";
+    // the first one is through with the campaign, and the trade site is still looking for it
+    let before = store.read_with(cx, |s, _| s.request().owner());
+    store.update(cx, |s, cx| {
+        s.st.act = "endgame".into();
+        s.st.campaign_done.insert("a3-silverfist".into());
+        s.save(cx);
+    });
     store.update(cx, |s, cx| {
         s.svc.account.set_poe(serde_json::json!({ "character": other }));
         s.st.use_account = true;
@@ -394,7 +403,17 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     });
     check(store.read_with(cx, |s, _| s.waiting() && s.analysis.is_none() && s.brain.is_none() && s.check.is_none()), "another character is picked: nothing of the first one stays");
     save(other, level - 5.0);
-    store.update(cx, |s, cx| s.on_event(event(other), cx));
+    let late = |s: &mut Store, owner: &(String, String), key: &str, cx: &mut Context<Store>| {
+        s.got_shop(owner, key.into(), Ok(Default::default()), cx);
+        s.got_uniques(owner, key.into(), Ok(vec![]), cx);
+        s.got_offers(owner, "Weapon 1".into(), Ok(crate::shop::SlotFind { key: key.into(), ..Default::default() }), cx);
+        s.got_offers(owner, "Belt".into(), Err("The trade site said no.".into()), cx);
+    };
+    store.update(cx, |s, cx| {
+        s.on_event(event(other), cx);
+        late(s, &before, "", cx);
+    });
+    check(store.read_with(cx, |s, _| s.shop.is_none() && s.uniques.is_none() && s.slot_finds.is_empty()), "what the trade site had for the first character isn't shown for the other one");
     let mut mixed = false;
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(60) && store.read_with(cx, |s, _| s.busy || s.brain_busy) {
@@ -403,6 +422,23 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     }
     check(store.read_with(cx, |s, _| s.declined().is_empty() && s.st.learn.get(s.track.as_deref()).map_or(false, |t| t.results.is_empty())), "the other character starts without results of the first one");
     check(!mixed && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level - 5.0)), "the other character gets its own plan");
+    check(store.read_with(cx, |s, _| s.st.act == "3" && !s.st.campaign_done.contains("a3-silverfist") && s.boss_shown().is_some()), "the other character has its own act and its own next boss");
+    store.update(cx, |s, cx| {
+        let (owner, key) = (s.request().owner(), s.analysis.as_ref().and_then(|a| a.key.clone()).unwrap_or_default());
+        late(s, &owner, &key, cx);
+    });
+    check(store.read_with(cx, |s, _| s.shop.is_some() && s.shop_is_current() && s.uniques_are_current() && matches!(s.found("Weapon 1"), Some(Ok(_))) && matches!(s.found("Belt"), Some(Err(_)))), "its own trade results do show");
+    store.update(cx, |s, _| s.slot_finds.values_mut().flatten().for_each(|f| f.key = "before".into()));
+    check(store.read_with(cx, |s, _| s.found("Weapon 1").is_none()), "and not any more once its gear has changed");
+    store.update(cx, |s, cx| {
+        s.svc.account.set_poe(serde_json::json!({ "character": was.name }));
+        s.follow_act();
+        let back = s.st.act == "endgame" && s.st.campaign_done.contains("a3-silverfist") && s.st.acts.get(other).map_or(false, |r| r.act == "3");
+        check(back, "back to the first one: its act comes back");
+        s.svc.account.set_poe(serde_json::json!({ "character": other }));
+        s.follow_act();
+        cx.notify();
+    });
     store.update(cx, |s, cx| s.set_plan_text(if s.st.plan_text.is_empty() { was.json.clone() } else { String::new() }, String::new(), cx));
     check(store.read_with(cx, |s, _| s.brain.is_none()), "another target build: the old plan goes away");
     let _ = settle(store, 60, cx).await;

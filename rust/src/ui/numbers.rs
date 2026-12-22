@@ -182,8 +182,16 @@ fn plain_label(t: &str) -> String {
     if let Some(r) = t.strip_prefix("Have you ") {
         return format!("You have {}", low(r));
     }
-    if let Some(r) = t.strip_prefix("Do you have ") {
-        return format!("You have {}", low(r));
+    // "Do your minions have Onslaught" → "Your minions have onslaught"
+    if let Some(r) = t.strip_prefix("Do you") {
+        return format!("You{}", low(r));
+    }
+    // "Are your Minions always on Full Life" → "Your minions are always on full life"
+    if let Some((who, how)) = t.strip_prefix("Are your ").and_then(|r| r.split_once(' ')) {
+        return format!("Your {} are {}", low(who), low(how));
+    }
+    if let Some(r) = t.strip_prefix("Does the enemy have ") {
+        return format!("The enemy has {}", low(r));
     }
     cap(&low(t))
 }
@@ -197,4 +205,24 @@ fn situation_row(x: &Situation, d: Option<Delta>, store: &Entity<Store>) -> Stat
         _ => None,
     };
     super::tabs::switch_row_with(format!("sit-{}", x.var), plain_label(&x.label), about.map(Into::into), d.map(|d| gain_end(&d, false)), x.on, store, move |s, cx| s.toggle_situation(&var, !on, auto, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_label;
+    #[test]
+    fn questions_become_statements() {
+        for (q, s) in [
+            ("Do your minions have Unholy Might?", "Your minions have unholy might"),
+            ("Do your Minions use Power Charges?", "Your minions use power charges"),
+            ("Do you have Onslaught?", "You have onslaught"),
+            ("Do you use Power Charges?", "You use power charges"),
+            ("Are your Minions always on Full Life?", "Your minions are always on full life"),
+            ("Have your Totems Hit Recently?", "Your totems have hit recently"),
+            ("Are you Leeching?", "You are leeching"),
+            ("Is the enemy Frozen?", "The enemy is frozen"),
+        ] {
+            assert_eq!(plain_label(q), s);
+        }
+    }
 }

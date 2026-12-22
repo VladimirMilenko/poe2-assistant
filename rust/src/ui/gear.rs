@@ -8,6 +8,7 @@ use super::store::Store;
 use super::home::better;
 use super::tabs::{best_gain, on, step_head, trim_num};
 use super::view::MainView;
+use super::ways::Promise;
 use super::*;
 use crate::assess::*;
 use crate::assess::list;
@@ -48,9 +49,12 @@ pub fn loss_block(l: &crate::uniqueloss::Loss, worn: &[(String, String)]) -> Div
 
 /// Buttons to reach a seller. With your website session: travel to their hideout / have the game send the whisper
 /// (the trade site's own buttons). Without: copy the whisper. Always: open the listing on the trade site.
-fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool) -> Div {
+fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud: bool) -> Div {
     let who = if b.seller.is_empty() { "the seller".to_string() } else { b.seller.clone() };
-    let act = |k: &str, t: &'static str| quiet(SharedString::from(format!("{id}-{k}")), t).h(px(32.)).px(px(S12));
+    let act = |k: &str, t: &'static str| {
+        let key = SharedString::from(format!("{id}-{k}"));
+        if loud { primary(key, t) } else { quiet(key, t).h(px(32.)).px(px(S12)) }
+    };
     let url = b.seller_url.clone();
     let main = if let Some(p) = crate::travel::Press::of(b).filter(|_| session) {
         let (name, tip) = match p.act {
@@ -79,8 +83,9 @@ fn site_button(id: String, tip: &'static str, url: String) -> Button {
     Button::new(SharedString::from(id)).ghost().icon(icon(Ico::ExternalLink, 16., c(SOFT))).cursor_pointer().mr(px(-S8)).tooltip(tip).on_click(move |_, _, cx| cx.open_url(&url))
 }
 
+const EARLIER: &str = "Tried on your character as it was then. Search again for the gains now.";
 /// Said once above results: what the button next to each one does.
-fn how_to_buy(buys: &[Buy], session: bool) -> &'static str {
+pub(super) fn how_to_buy(buys: &[Buy], session: bool) -> &'static str {
     if session && buys.iter().any(|b| b.fee.is_some()) && buys.iter().all(|b| b.hideout_token.is_none()) {
         // the site shows its buttons to everyone who's signed in
         "Your trade site sign-in has probably ended, so Travel isn't offered. Paste a new one in Setup, Trade in one click."
@@ -95,17 +100,23 @@ fn how_to_buy(buys: &[Buy], session: bool) -> &'static str {
     }
 }
 
-/// Something for sale: name, what it does for you, price, how to get it.
+/// Something for sale: name, what it does for you, price, how to get it. `loud`: getting it is the page's main action.
+pub(super) fn offer_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud: bool) -> Div {
+    offer(store, b, id, session, false, loud)
+}
 fn buy_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: bool) -> Div {
+    offer(store, b, id, session, with_slot, false)
+}
+fn offer(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: bool, loud: bool) -> Div {
     plain_row()
         .flex_wrap()
         .gap_y(px(S8))
         .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)))
-        .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session)))
+        .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session, loud)))
 }
 
-/// Upgrades found on trade for one slot: the `n` biggest gains.
-pub(super) fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool, n: usize) -> Div {
+/// Upgrades found on trade for one slot, the biggest gains first.
+fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool) -> Div {
     let url = f.url.clone();
     let head = if f.buys.is_empty() {
         format!("Nothing better for sale under {} exalted. The app tried the {} best of {}.", trim_num(f.budget), f.tried, f.total)
@@ -116,7 +127,7 @@ pub(super) fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Enti
         .gap(px(S4))
         .child(row().gap(px(S16)).child(small(head).flex_1()).child(link(SharedString::from(format!("fu-open-{slot}")), "See them all").flex_none().on_click(move |_, _, cx| cx.open_url(&url))))
         .when(f.unpriced > 0, |d| d.child(label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item")))))
-        .child(rows(f.buys.iter().take(n).enumerate().map(|(i, b)| buy_row(store, b, &format!("fu-{slot}-{i}"), session, false))))
+        .child(rows(f.buys.iter().take(6).enumerate().map(|(i, b)| buy_row(store, b, &format!("fu-{slot}-{i}"), session, false))))
 }
 
 impl MainView {
@@ -136,27 +147,38 @@ impl MainView {
         // has a number (and a reason) that holds here
         let first = s.brain.as_ref().and_then(|p| p.steps.first()).filter(|x| x.slot.is_some() && matches!(x.kind, StepKind::Wear | StepKind::Gear));
         let step = |slot: &str| first.filter(|x| x.slot.as_deref() == Some(slot));
-        let up = |slot: &str| step(slot).filter(|x| !on_worn(x)).map(|x| x.gain.clone()).or_else(|| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone()));
-        let mut slots: Vec<(&str, Option<Delta>)> = SLOTS
+        // (what an ideal one gives is only how good the slot is now. What to expect: see `Promise`)
+        let ideal = |slot: &str| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone());
+        let up = |slot: &str| match (step(slot).filter(|x| !on_worn(x)), s.found(slot)) {
+            (_, Some(Ok(f))) if !f.buys.is_empty() => Promise::sure(&f.buys[0].delta),
+            (Some(x), _) => Promise::of(x),
+            (None, Some(Ok(_))) => Promise { nothing: true, ..Default::default() },
+            _ => ideal(slot).map_or_else(Promise::default, |d| Promise::up_to(&d)),
+        };
+        let mut slots: Vec<(&str, Promise)> = SLOTS
             .iter()
             .copied()
             .filter(|sl| you.details.items.contains_key(*sl) || a.items.as_ref().and_then(|i| i.slots.get(*sl)).and_then(|e| e.ideal.as_ref()).is_some())
             .map(|sl| (sl, up(sl)))
             .collect();
-        slots.sort_by(|x, y| y.1.as_ref().map_or(0.0, |d| d.value).total_cmp(&x.1.as_ref().map_or(0.0, |d| d.value)));
+        slots.sort_by(|x, y| y.1.value().total_cmp(&x.1.value()));
 
         // a slot the plan starts with comes first, in the page's sentence and in the list
-        if let Some(i) = first.and_then(|f| slots.iter().position(|x| Some(x.0) == f.slot.as_deref())) {
+        if let Some(i) = first.and_then(|f| slots.iter().position(|x| Some(x.0) == f.slot.as_deref() && !x.1.nothing)) {
             let x = slots.remove(i);
             slots.insert(0, x);
         }
         let head = match (first, slots.first()) {
             (Some(st), _) if st.kind == StepKind::Wear || on_worn(st) => step_head(&st.title, &st.gain, &sentences(&st.why)),
-            (st, Some((slot, Some(d)))) if d.value > 0.03 => {
+            (_, Some((slot, p))) if p.value() > 0.03 => {
                 let worn = you.details.items.contains_key(*slot);
                 let most = if worn { "Of everything you wear, this is where the most is to gain." } else { "You wear nothing there yet, so this is where the most is to gain." };
-                let why = st.map(|x| sentences(&x.why)).filter(|w| !w.is_empty()).unwrap_or_else(|| most.into());
-                page_head(says(&[(format!("{} would give ", better(slot, worn)), INK), (best_gain(d), GOOD)]), why)
+                let mut why = step(slot).map(|x| sentences(&x.why)).filter(|w| !w.is_empty()).unwrap_or_else(|| most.into());
+                if let Some(o) = &p.odds {
+                    why += &format!(" A good one you craft gives that, {o}.");
+                }
+                let d = p.gain.as_ref().map(best_gain).unwrap_or_default();
+                page_head(says(&[(format!("{} would give {}", better(slot, worn), if p.up_to { "up to " } else { "" }), INK), (d, GOOD)]), why)
             }
             _ => page_head(lead("Your gear is in good shape"), "Nothing you could easily find would be much better."),
         };
@@ -168,7 +190,7 @@ impl MainView {
                     .child(head)
                     .when(!s.ssf_mode(), |d| d.child(self.shop(s, &store, &me))),
             )
-            .child(section("What you wear", Some(about.into())).child(rows(slots.iter().map(|(slot, d)| self.slot_row(s, &a, slot, d.as_ref(), step(slot), &store, &me)))))
+            .child(section("What you wear", Some(about.into())).child(rows(slots.iter().map(|(slot, p)| self.slot_row(s, &a, slot, p, ideal(slot).map(|d| d.value), step(slot), &store, &me)))))
             .child(self.uniques(s, &store));
 
         // the rest, closed until asked for
@@ -191,11 +213,11 @@ impl MainView {
         out.into_any_element()
     }
 
-    /// One slot: what you wear, how good it is, what a better one gives. Opens to the details.
-    fn slot_row(&self, s: &Store, a: &Analysis, slot: &str, upgrade: Option<&Delta>, step: Option<&Step>, store: &Entity<Store>, me: &Entity<Self>) -> Div {
+    /// One slot: what you wear, how good it is (`room`: what an ideal one would add), what a better one gives. Opens to the details.
+    fn slot_row(&self, s: &Store, a: &Analysis, slot: &str, gives: &Promise, room: Option<f64>, step: Option<&Step>, store: &Entity<Store>, me: &Entity<Self>) -> Div {
         let cur = a.you().details.items.get(slot);
         let open = self.is_open(slot);
-        let (rating, _) = gear_rating(upgrade.map(|u| u.value), cur.is_some());
+        let (rating, _) = gear_rating(room, cur.is_some());
         let art = cur.and_then(|it| s.art_for(&[it.summary.display_name().as_str(), it.summary.base_name.as_str()]));
         let name = match cur {
             Some(it) => body(it.summary.display_name()),
@@ -206,6 +228,7 @@ impl MainView {
             _ if cur.is_some() => format!("{}, {}", cap(&slot_name(slot)), rating.to_lowercase()),
             _ => cap(&slot_name(slot)),
         };
+        let sub = if gives.nothing { format!("{sub}. {}", super::ways::NOTHING) } else { sub };
         col()
             .gap(px(0.))
             .relative()
@@ -215,7 +238,7 @@ impl MainView {
                     .py(px(10.))
                     .child(art_tile(art, slot_icon(slot), 44.))
                     .child(col().gap(px(0.)).flex_1().child(name).child(label(sub)))
-                    .children(upgrade.filter(|u| u.value > 0.01).map(|u| gain_end(u, false)))
+                    .children(Some(gives).filter(|p| p.value() > 0.01).and_then(Promise::end))
                     .child(chevron(open))
                     .on_click(Self::toggler(me, slot)),
             )
@@ -244,12 +267,12 @@ impl MainView {
             // a later step: what to wear, without the numbers (they count after the steps before it)
             d = d.child(col().gap(px(S4)).child(body(sentences(&st.title))).children((!st.how.is_empty()).then(|| how_lines(&st.how, false))));
         }
-        match s.slot_finds.get(slot) {
+        match s.found(slot) {
             Some(Err(e)) => d = d.child(note(Tone::Orange, sentences(e))),
             Some(Ok(f)) => {
                 // buying replaces a unique: the gains leave out its skills and unmeasured effects
                 let lost = crate::uniqueloss::for_slot(a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l));
-                d = d.child(slot_find_list(f, slot, store, s.session_present, 6)).children(lost.map(|t| note(Tone::Orange, t)));
+                d = d.child(slot_find_list(f, slot, store, s.session_present)).children(lost.map(|t| note(Tone::Orange, t)));
             }
             None => {}
         }
@@ -376,6 +399,7 @@ impl MainView {
             Some(Err(e)) => d.child(note(Tone::Orange, sentences(e))),
             Some(Ok(p)) if p.best.is_empty() => d.child(small(format!("Nothing better under {:.0} exalted in the {} slots searched. A bigger budget may help.", p.budget, p.searched.len()))),
             Some(Ok(p)) => {
+                let earlier = (!s.shop_is_current()).then(|| label(EARLIER));
                 // one line that says what to buy; the listings open under it
                 let spent: f64 = p.pick.iter().map(|b| b.price).sum();
                 let sum = if p.pick.is_empty() { "Better items found, but none within your budget".to_string() } else { format!("Worth buying: {}, for {} exalted", list(&p.pick.iter().map(|b| slot_name(&b.slot)).collect::<Vec<_>>()), trim_num(spent)) };
@@ -394,7 +418,7 @@ impl MainView {
                     }
                     results = results.child(self.reveal("shop", l));
                 }
-                d.child(results)
+                d.child(col().gap(px(S4)).child(results).children(earlier))
             }
         }
     }
@@ -418,6 +442,7 @@ impl MainView {
             Some(Err(e)) => d = d.child(note(Tone::Orange, sentences(e))),
             Some(Ok(list)) if list.is_empty() => d = d.child(small("None that you can wear yet beats your gear.")),
             Some(Ok(list)) => {
+                d = d.children((!s.uniques_are_current()).then(|| label(EARLIER)));
                 d = d.child(rows(list.iter().enumerate().map(|(i, u)| {
                     let price = match &u.price {
                         Some((a, cur)) => crate::trade::price_words(*a, cur),

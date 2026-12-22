@@ -6,8 +6,9 @@ use gpui_kit::*;
 
 use super::tabs::on;
 use super::view::{ago, MainView};
+use super::ways::{can_start, how_to_get, looks_for_rare, shorter, For, Promise};
 use super::*;
-use crate::assess::{build_advice, fmt_num, health_checks, Advice, Delta, Tab};
+use crate::assess::{build_advice, fmt_num, health_checks, Advice, Tab};
 use crate::brain::{BrainPlan, Cost, Step, StepKind};
 use crate::combat::{dps_of, ehp_of};
 use crate::model::Analysis;
@@ -22,7 +23,8 @@ struct Todo {
     in_order: bool,
     /// something to know that isn't an instruction
     note: Option<String>,
-    gain: Option<Delta>,
+    /// what it gives
+    gives: Option<Promise>,
     /// at the end of the row when there's no gain to show: "16%, aim for 75%"
     now: Option<String>,
     /// what it takes, when it isn't free
@@ -33,18 +35,33 @@ struct Todo {
     /// ways to get the item, and whether there's one in the slot now
     ways: Vec<crate::brain::Way>,
     worn: bool,
+    /// it asks for a rare that isn't there yet
+    rare: bool,
 }
 impl Todo {
     fn from_step(s: &Step, a: &Analysis, ssf: bool) -> Self {
         let on_worn = crate::craftplan::on_worn(s);
+        let rare = looks_for_rare(s);
+        let mut note = s.note.clone().unwrap_or_default();
+        // something else instead of a unique: the numbers don't show all of what goes with it
+        if let Some(l) = s.slot.as_deref().filter(|_| s.kind == StepKind::Gear && !on_worn).and_then(|sl| crate::uniqueloss::for_slot(a, sl)) {
+            let n = l.mods.iter().filter(|m| !m.measured && m.skills.is_empty()).count();
+            let of = if note.contains(&l.name) { "of its effects".to_string() } else { format!("of the effects of {}", l.name) };
+            if n > 0 {
+                note += &format!(" {} {of} {} in the numbers.", crate::assess::cap(&count(n)), if n == 1 { "isn't" } else { "aren't" });
+            }
+        }
+        if rare && !can_start(&s.ways) && !note.contains("watch for it") {
+            note += " Watch for one in drops and at vendors.";
+        }
         Todo {
             id: s.id.clone(),
             title: sentences(&s.title),
             why: Some(sentences(&s.why)).filter(|w| !w.is_empty()),
             how: s.how.clone(),
             in_order: matches!(s.kind, StepKind::Points | StepKind::Respec | StepKind::Supports | StepKind::Ascend),
-            note: s.note.clone(),
-            gain: Some(s.gain.clone()),
+            note: Some(note.trim().to_string()).filter(|n| !n.is_empty()),
+            gives: Some(Promise::of(s)),
             now: None,
             takes: match s.cost {
                 Cost::Free => None,
@@ -52,12 +69,15 @@ impl Todo {
                 Cost::Later => Some(if s.kind == StepKind::Ascend { "With your next trial" } else { "With your next level-ups" }.into()),
                 Cost::Find if on_worn => Some(s.ways.first().and_then(|w| w.price).map_or("Takes currency".into(), |p| format!("Costs {}", crate::prices::about(p)))),
                 Cost::Find => Some(match s.kind {
-                    StepKind::Gems => "Takes uncut gems, from drops or the vendor",
-                    StepKind::Supports => "Takes an uncut support gem",
-                    StepKind::Utility => if ssf { "Find one" } else { "Find or buy one" },
-                    _ if ssf => "Find or craft one",
-                    _ => "Find, craft or buy one",
-                }.into()),
+                    StepKind::Gems => "Takes uncut gems, from drops or the vendor".into(),
+                    StepKind::Supports => match s.how.iter().filter(|h| h.contains("You don't have it yet") || h.contains("you need a second one")).count() {
+                        n if n > 1 => format!("Takes {} uncut support gems", count(n)),
+                        _ => "Takes an uncut support gem".into(),
+                    },
+                    _ if rare => how_to_get(s),
+                    _ if ssf => "Find one".into(),
+                    _ => "Find or buy one".into(),
+                }),
             },
             tab: s.tab,
             slot: s.slot.clone(),
@@ -65,6 +85,7 @@ impl Todo {
             // (a craft on what you wear is described by the step itself)
             ways: s.ways.iter().skip(usize::from(on_worn)).cloned().collect(),
             worn: crate::craftplan::has_item(s),
+            rare,
         }
     }
     fn from_advice(a: &Advice, an: &Analysis) -> Self {
@@ -75,7 +96,8 @@ impl Todo {
             (why, how) = (Some("You already meet the requirements.".into()), all_gems(an));
         }
         let now = (a.id == "res").then(|| format!("{}%, aim for 75%", lowest_res(an).round()));
-        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gain: a.impact.clone(), now, takes: None, tab: a.tab, slot, nodes: vec![], ways: vec![], worn: false }
+        let gives = a.impact.as_ref().map(|d| tip_promise(&a.id, d));
+        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gives, now, takes: None, tab: a.tab, slot, nodes: vec![], ways: vec![], worn: false, rare: false }
     }
     /// "Show me on the tree"
     fn go_label(&self) -> &'static str {
@@ -102,11 +124,10 @@ impl Todo {
             })
         }
     }
-    /// What to do, line by line.
-    fn steps(&self) -> Option<Div> {
-        (!self.how.is_empty() || self.note.is_some())
-            .then(|| col().gap(px(S12)).when(!self.how.is_empty(), |d| d.child(how_lines(&self.how, self.in_order))).children(self.note.clone().map(|n| small(n).max_w(px(620.)))))
-    }
+}
+/// A tip about a slot is about an ideal rare for it.
+pub(super) fn tip_promise(id: &str, d: &crate::assess::Delta) -> Promise {
+    if id.starts_with("gear-") { Promise::up_to(d) } else { Promise::sure(d) }
 }
 /// Every gem that can be higher, for the tips shown before there's a plan: "Herald of Ice 5 → 10".
 fn all_gems(a: &Analysis) -> Vec<String> {
@@ -128,7 +149,8 @@ fn tip_headline(t: &Advice, a: &Analysis) -> Option<Div> {
             better(slot, a.you().details.items.contains_key(slot))
         }
     };
-    Some(says(&[(format!("{what} would give "), INK), (super::tabs::best_gain(d), GOOD)]))
+    let up_to = if tip_promise(&t.id, d).up_to { "up to " } else { "" };
+    Some(says(&[(format!("{what} would give {up_to}"), INK), (super::tabs::best_gain(d), GOOD)]))
 }
 /// "A better weapon", "Better boots"; with nothing worn there: "A body armour", "Boots", "A ring"
 pub fn better(slot: &str, worn: bool) -> String {
@@ -167,14 +189,16 @@ fn plain_headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
     let mut note = match free {
         0 => {
             let (g, other) = if damage { (ehp_of as fn(&crate::model::Stats) -> f64, "tankiness") } else { (dps_of as fn(&crate::model::Stats) -> f64, "damage") };
-            let too = if g(&p.full) > g(&p.now) * 1.03 { format!(", and {}", line(g, &p.full, other)) } else { String::new() };
-            format!("That's with every step below{too}. What helps most for the least trouble comes first.")
+            let too = if g(&p.full) > g(&p.now) * 1.03 { format!(" {}.", crate::assess::cap(&line(g, &p.full, other))) } else { String::new() };
+            // (a rare to look for counts as a very good one)
+            let all = if p.steps.iter().any(looks_for_rare) { "at most, if every step works out" } else { "with every step below" };
+            format!("That's {all}.{too} What helps most for the least trouble comes first.")
         }
         1 => "One change you can make right now.".to_string(),
         k => format!("{} changes you can make right now, in this order.", crate::assess::cap(&count(k))),
     };
     if free > 0 && f(&p.full) > f(goal) * 1.03 {
-        note += &format!(" After that, the steps below take you to {}.", n(f(&p.full)));
+        note += &format!(" After that, the steps below can take you to {}.", n(f(&p.full)));
     }
     if p.steps.len() > 1 {
         note += " Each gain counts on top of the steps before it.";
@@ -249,13 +273,10 @@ impl MainView {
                         col()
                             .gap(px(S4))
                             .child(title(t.title.clone()))
-                            .children(t.gain.as_ref().filter(|_| !said).map(|d| gain(d, false)))
+                            .children(t.gives.as_ref().filter(|_| !said).map(Promise::main))
                             .children(t.why.clone().map(|w| body(w).max_w(px(620.)).text_color(c(SOFT)))),
                     )
-                    .children(t.steps())
-                    .children(self.ways(s, t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, &me))
-                    .child(row().pt(px(S4)).gap(px(S16)).child(primary("go-first", t.go_label()).on_click(t.go(&me))).children(t.takes.clone().map(label)))
-                    .children(self.say_no(s, &t.id, &me)),
+                    .child(self.todo_body(s, t, true, &me)),
             );
         }
         let rest: Vec<&Todo> = now_list.iter().skip(1).collect();
@@ -295,6 +316,38 @@ impl MainView {
         out.children(self.turned_down(s, &me)).into_any_element()
     }
 
+    /// A step without its name: what to do, the button for the best way to do it, how to say no, and other ways behind a line.
+    /// `loud`: it's the page's main card.
+    fn todo_body(&self, s: &Store, t: &Todo, loud: bool, me: &Entity<Self>) -> Div {
+        let (how, exact) = shorter(&t.how);
+        let ways = self.ways(s, For { id: &t.id, slot: t.slot.as_deref().unwrap_or(""), worn: t.worn, loud }, &t.ways, me);
+        let mut acts = ways.acts;
+        // nothing to start on from here: the page where it's done
+        if !t.rare || !can_start(&t.ways) {
+            let key = SharedString::from(format!("go-{}", t.id));
+            let go = if loud { primary(key, t.go_label()) } else { quiet(key, t.go_label()) };
+            acts.insert(0, go.on_click(t.go(me)).into_any_element());
+        }
+        if loud && !t.rare {
+            acts.extend(t.takes.clone().map(|x| label(x).into_any_element()));
+        }
+        let (no, choices) = self.say_no(s, &t.id, me).unzip();
+        let mut lines: Vec<Div> = vec![];
+        if !exact.is_empty() {
+            lines.push(self.fold(&format!("stats-{}", t.id), "The exact stats", Some("The most useful first.".into()), None, || how_lines(&exact, false).into_any_element(), me));
+        }
+        lines.extend(ways.rest);
+        let what = (!how.is_empty() || t.note.is_some()).then(|| col().when(!how.is_empty(), |d| d.child(how_lines(&how, t.in_order))).children(t.note.clone().map(|n| small(n).max_w(px(620.)))));
+        col()
+            .gap(px(S16))
+            .children(what)
+            .children(ways.about)
+            .child(row().flex_wrap().justify_between().gap_x(px(S24)).child(row().flex_wrap().gap_x(px(S16)).gap_y(px(S4)).children(acts)).children(no))
+            .children(ways.opened)
+            .children(choices.flatten())
+            .when(!lines.is_empty(), |d| d.child(rows(lines).mb(px(-S12)))) // (the last row brings its own space)
+    }
+
     /// A later step: its name and what it adds; opens to the why and how.
     fn todo_row(&self, t: &Todo, me: &Entity<Self>, cx: &App) -> Div {
         let key = format!("step-{}", t.id);
@@ -307,10 +360,7 @@ impl MainView {
                     .pt(px(S8))
                     .pb(px(S24))
                     .children(t.why.clone().map(|w| body(w).text_color(c(SOFT))))
-                    .children(t.steps())
-                    .children(self.ways(self.store.read(cx), t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, me))
-                    .child(row().pt(px(S4)).child(quiet(SharedString::from(format!("go-{}", t.id)), t.go_label()).on_click(t.go(me))))
-                    .children(self.say_no(self.store.read(cx), &t.id, me)),
+                    .child(self.todo_body(self.store.read(cx), t, false, me)),
             )
         });
         col()
@@ -318,8 +368,8 @@ impl MainView {
             .child(
                 press_row(SharedString::from(key.clone()))
                     .child(col().gap(px(0.)).flex_1().child(body(t.title.clone())).children(t.takes.clone().map(label)))
-                    .children(t.gain.as_ref().map(|d| gain_end(d, false)))
-                    .children(t.now.clone().filter(|_| t.gain.is_none()).map(|n| body(n).flex_none().text_color(c(WARN)).font_features(tabular())))
+                    .children(t.gives.as_ref().and_then(Promise::end))
+                    .children(t.now.clone().filter(|_| t.gives.is_none()).map(|n| body(n).flex_none().text_color(c(WARN)).font_features(tabular())))
                     .child(chevron(open))
                     .on_click(Self::toggler(me, &key)),
             )
