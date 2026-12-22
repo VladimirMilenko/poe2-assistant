@@ -828,6 +828,206 @@ function Bridge.whatIf(a)
 	return { base = base, results = out }
 end
 
+-- ───────── the brain: joint hypotheticals, reachable passives, legal supports ─────────
+
+-- A copy of socket group `old` holding the gems written in `text` (PoB paste format). Gems the group already has keep their
+-- own settings (chosen stat set, minion, corruption…), only level and quality change.
+local function regroup(old, text)
+	local g = copyTable(old, true)
+	g.gemList = {}
+	local used = {}
+	for line in text:gmatch("[^\r\n]+") do
+		local name, level, quality = line:match("^%s*(.-)%s+(%d+)/(%d+)")
+		if name and name ~= "" then
+			local gi
+			for _, x in ipairs(old.gemList) do
+				if x.nameSpec == name and not used[x] then used[x] = true; gi = copyTable(x, true); break end
+			end
+			gi = gi or { nameSpec = name, enabled = true, count = 1, enableGlobal1 = true, enableGlobal2 = true, corrupted = false, corruptLevel = 0 }
+			gi.level, gi.quality = tonumber(level), tonumber(quality)
+			g.gemList[#g.gemList + 1] = gi
+		end
+	end
+	build.skillsTab:ProcessSocketGroup(g)
+	local active = false
+	for _, gi in ipairs(g.gemList) do
+		local ge = gi.gemData and gi.gemData.grantedEffect or gi.grantedEffect
+		if not ge then error("no gem called " .. tostring(gi.nameSpec)) end
+		-- PoB counts support gems for the attribute requirement (+5 each) from this field, which only its main pass sets
+		if ge.support then gi.supportEffect = { grantedEffect = ge } else active = true end
+	end
+	if not active then error("no skill gem in the group") end
+	return g
+end
+
+-- An attribute passive with the attribute already chosen (unallocated ones have no stats yet). which = "Strength" | "Dexterity" | "Intelligence"
+local function withAttribute(node, which)
+	local tn = build.spec.tree.nodes[node.id]
+	for _, option in ipairs(tn and tn.options or {}) do
+		if option.dn == which then
+			local n = copyTableSafe(tn, true, true) -- as PassiveSpec:SwitchAttributeNode does
+			build.spec:ReplaceNode(n, option)
+			build.spec.tree:ProcessStats(n)
+			n.allocMode = node.allocMode or 0
+			return n
+		end
+	end
+	return node
+end
+
+-- Hypotheticals, each measured on its own on top of `common`; the loaded character is left unchanged.
+-- a = { common = case | nil, cases = { case, ... } }
+-- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" }, items = { [slot] = rawText | "" },
+--          group = text (replaces the main skill's gems), groups = { [group index] = text } }
+-- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text } }.
+function Bridge.evalPlan(a)
+	local itemsTab, st, spec = build.itemsTab, build.skillsTab, build.spec
+	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local base = pick(baseOut)
+	local flag = build.buildFlag
+	local made, attrs = {}, {} -- items and attribute passives are built once per call
+	local function item(slotName, raw)
+		local key = slotName .. "\n" .. raw
+		if not made[key] then
+			local it, err = newItem(raw)
+			if not it then error(err) end
+			itemsTab:AddItem(it, true)
+			made[key] = it
+		end
+		return made[key].id
+	end
+	local function apply(case, undo)
+		for slotName, raw in pairs(case.items or {}) do
+			local slot = itemsTab.slots[slotName]
+			if not slot then error("no slot " .. tostring(slotName)) end
+			local prev = slot.selItemId
+			local id = raw ~= "" and item(slotName, raw) or 0
+			undo[#undo + 1] = function() slot:SetSelItemId(prev) end
+			slot:SetSelItemId(id)
+		end
+		local groups = {}
+		for i, text in pairs(case.groups or {}) do groups[tonumber(i)] = text end
+		if case.group then groups[build.mainSocketGroup] = case.group end
+		for i, text in pairs(groups) do
+			local old = st.socketGroupList[i]
+			if not old then error("no skill group " .. i) end
+			local new = regroup(old, text)
+			undo[#undo + 1] = function() st.socketGroupList[i] = old end
+			st.socketGroupList[i] = new
+		end
+	end
+	local function nodes(case, add, remove)
+		local attr = case.attr or {}
+		for _, id in ipairs(case.add or {}) do
+			local n = spec.nodes[id]
+			if n and not spec.allocNodes[id] then
+				local which = attr[tostring(id)]
+				if n.isAttribute and which then
+					local key = id .. which
+					attrs[key] = attrs[key] or withAttribute(n, which)
+					n = attrs[key]
+				end
+				add[n] = true
+			end
+		end
+		for _, id in ipairs(case.remove or {}) do
+			local n = spec.allocNodes[id]
+			if n then remove[n] = true end
+		end
+	end
+	local function rollback(undo) for j = #undo, 1, -1 do undo[j]() end end
+
+	local out, errors, common = {}, {}, a.common or {}
+	local cundo = {}
+	local ok, err = pcall(apply, common, cundo)
+	if ok then
+		for i, case in ipairs(a.cases or {}) do
+			local undo = {}
+			local ok2, res = pcall(function()
+				apply(case, undo)
+				local add, remove = {}, {}
+				nodes(common, add, remove)
+				nodes(case, add, remove)
+				return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
+			end)
+			rollback(undo)
+			out[i] = ok2 and res or false
+			if not ok2 then errors[tostring(i)] = tostring(res) end
+		end
+	end
+	rollback(cundo)
+	for _, it in pairs(made) do itemsTab:DeleteItem(it, true) end
+	build.buildFlag = flag
+	if not ok then error(err) end
+	return { base = base, results = out, errors = next(errors) and errors or nil }
+end
+
+-- The part of the passive tree the character can reach within `maxDist` points, plus what is allocated (for connectivity).
+-- Left out: ascendancy passives, campaign reward passives, passives whose unlock condition isn't met.
+function Bridge.treeReach(a)
+	local spec, maxDist = build.spec, a.maxDist or 8
+	local function usable(n)
+		if n.ascendancyName or n.type == "OnlyImage" or n.type == "Mastery" or n.type == "AscendClassStart" then return false end
+		if n.alloc then return true end
+		return not n.isQuestReward and n.type ~= "ClassStart" and n.path and n.pathDist and n.pathDist > 0 and n.pathDist <= maxDist
+			and not n.isOnlyWeaponSet and not n.isMultipleChoiceOption
+	end
+	local out = {}
+	for id, n in pairs(spec.nodes) do
+		if usable(n) then
+			local links, sd = {}, {}
+			for _, o in ipairs(n.linked or {}) do if usable(o) then links[#links + 1] = o.id end end
+			for _, l in ipairs(n.sd or {}) do sd[#sd + 1] = l end
+			out[#out + 1] = {
+				id = id, name = n.dn, type = n.type, links = links, sd = sd, attr = n.isAttribute and true or false, alloc = n.alloc and true or false,
+				free = (n.isQuestReward or n.isFreeAllocate) and true or false, set = n.allocMode or 0,
+				dist = n.pathDist or 0, partial = (n.unknown or n.extra) and true or false,
+			}
+		end
+	end
+	return { nodes = out }
+end
+
+-- Supports the main skill (or group a.group) can use, with what they say and what PoB can't calculate about them.
+-- `tier` is the uncut support gem level they are cut from (0 = not cut from uncut gems: old or drop-only).
+function Bridge.supportCandidates(a)
+	local group = build.skillsTab.socketGroupList[a.group or build.mainSocketGroup]
+	local active
+	for _, s in ipairs(build.calcsTab.mainEnv.player.activeSkillList) do
+		if s.socketGroup == group and not (s.activeEffect.srcInstance and s.activeEffect.srcInstance.fromItem) then active = s; break end
+	end
+	active = active or build.calcsTab.mainEnv.player.mainSkill
+	local ATTR = { "Str", "Dex", "Int" }
+	local out = {}
+	for _, g in pairs(data.gems) do
+		local ge = g.grantedEffect
+		if ge.support and not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hidden and calcLib.canGrantedEffectSupportActiveSkill(ge, active) then
+			local lv = ge.levels[1] or {}
+			local lines, unknown = {}, {}
+			for _, set in ipairs(ge.statSets or {}) do
+				pcall(function()
+					local stats = calcLib.buildSkillInstanceStats({ level = 1, quality = 0 }, ge, set)
+					local text, map = data.describeStats(stats, set.statDescriptionScope)
+					for _, l in ipairs(text) do
+						local stat = map[l]
+						lines[#lines + 1] = stripColor(l)
+						if stat and not ((set.statMap and set.statMap[stat]) or data.skillStatMap[stat]) then unknown[#unknown + 1] = stripColor(l) end
+					end
+				end)
+			end
+			local fam = {}
+			for _, f in ipairs(ge.gemFamily or {}) do fam[#fam + 1] = f end
+			out[#out + 1] = {
+				name = g.name, tier = g.Tier or 0, lineage = ge.isLineage and true or false, attr = ATTR[ge.color or 0], family = fam,
+				reqLevel = lv.levelRequirement or 0, cost = lv.manaMultiplier or 0, spirit = lv.spiritReservationFlat or 0,
+				text = stripColor(ge.description), lines = lines, unknown = unknown,
+			}
+		end
+	end
+	table.sort(out, function(x, y) return x.name < y.name end)
+	return { skill = active.activeEffect.grantedEffect.name, supports = out }
+end
+
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
 function Bridge.call(name, json)
 	local args = dkjson.decode(json) or {}

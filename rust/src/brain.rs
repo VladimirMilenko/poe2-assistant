@@ -2,8 +2,15 @@
 //! it*, so the numbers add up (three separate "+30%" tips rarely make +90%). Free things you can do now come first.
 //!
 //! The UI only reads `BrainPlan`; `think` does the searching (see `think` for how).
-use crate::assess::Delta;
-use crate::model::{Analysis, Stats};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use crate::assess::{article, list, tidy, Delta, Tab};
+use crate::assistant::group_text;
+use crate::combat::value_of;
+use crate::model::{Analysis, Capabilities, Details, Gem, IdealItem, Stats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StepKind {
@@ -27,6 +34,8 @@ pub enum Cost {
     Free,
     /// gold (respec)
     Gold(f64),
+    /// costs nothing, but comes with your next level-ups (passive points you don't have yet)
+    Later,
     /// has to be found, crafted or bought first
     Find,
 }
@@ -91,15 +100,1593 @@ pub struct Context {
     pub gold_per_point: f64,
 }
 
+// ───────── how it works ─────────
+// 1. `Lab` measures hypothetical characters with PoB (`Bridge.evalPlan`), in short batches so item checks aren't held up.
+// 2. Each search proposes a `Change` on top of what earlier searches settled: gem levels, items you own, unspent points,
+//    supports, respec, next points, gear.
+// 3. `think` puts the changes in order (free → gold → next levels → to find; within a group the most useful first) and
+//    measures the whole sequence once more, from scratch: every step's gain is on top of the steps before it.
+
+/// A hypothetical difference from the character as it is.
+#[derive(Clone, Debug, Default)]
+struct Change {
+    add: Vec<i64>,
+    remove: Vec<i64>,
+    /// attribute to choose on "+5 to any attribute" passives
+    attr: BTreeMap<i64, &'static str>,
+    items: BTreeMap<String, String>,
+    /// (skill group, gem) positions in the character's details → level
+    levels: BTreeMap<(usize, usize), f64>,
+    /// the main skill's supports, all of them
+    supports: Option<Vec<Gem>>,
+}
+impl Change {
+    fn nodes(add: &[i64], remove: &[i64], g: &Graph, pick: &HashMap<i64, &'static str>) -> Change {
+        let attr = add.iter().filter(|i| g.get(**i).map_or(false, |n| n.attr)).map(|i| (*i, pick.get(i).copied().unwrap_or("Strength"))).collect();
+        Change { add: add.to_vec(), remove: remove.to_vec(), attr, ..Default::default() }
+    }
+    fn item(slot: &str, raw: &str) -> Change {
+        Change { items: [(slot.to_string(), raw.to_string())].into(), ..Default::default() }
+    }
+    /// this, then `o` on top
+    fn and(&self, o: &Change) -> Change {
+        let mut c = self.clone();
+        c.add.extend(o.add.iter().filter(|i| !self.add.contains(i)));
+        c.remove.extend(o.remove.iter().filter(|i| !self.remove.contains(i)));
+        c.attr.extend(o.attr.iter().map(|(k, v)| (*k, *v)));
+        c.items.extend(o.items.clone());
+        c.levels.extend(o.levels.clone());
+        if o.supports.is_some() {
+            c.supports = o.supports.clone();
+        }
+        c
+    }
+    /// Skill groups that differ from the character's, as PoB text by group index.
+    fn groups(&self, you: &Details) -> BTreeMap<String, String> {
+        let main = main_group(you);
+        let mut out = BTreeMap::new();
+        for (gi, g) in you.groups.iter().enumerate() {
+            let swap = self.supports.as_ref().filter(|_| Some(gi) == main);
+            if swap.is_none() && !self.levels.keys().any(|k| k.0 == gi) {
+                continue;
+            }
+            let mut gems: Vec<Gem> = g.gems.iter().enumerate().map(|(i, x)| Gem { level: self.levels.get(&(gi, i)).copied().unwrap_or(x.level), ..x.clone() }).collect();
+            if let Some(s) = swap {
+                gems.retain(|x| !x.support);
+                gems.extend(s.iter().cloned());
+            }
+            out.insert((g.index as i64).to_string(), group_text(&gems, None));
+        }
+        out
+    }
+    fn json(&self, you: &Details, over: Option<&Change>) -> Value {
+        let mut groups = self.groups(you);
+        if let Some(o) = over {
+            let base = o.groups(you);
+            groups.retain(|k, v| base.get(k) != Some(v));
+        }
+        let attr: BTreeMap<String, &str> = self.attr.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        json!({ "add": self.add, "remove": self.remove, "attr": attr, "items": self.items, "groups": groups })
+    }
+}
+
+fn main_group(you: &Details) -> Option<usize> {
+    you.groups.iter().position(|g| g.main && g.active().is_some()).or_else(|| you.groups.iter().position(|g| g.active().is_some() && !g.from_item))
+}
+
+/// Runs PoB calculations for one character. The engine also serves item checks while you play: calls stay short
+/// (~`BATCH_MS`) and the lock is given up between them.
+struct Lab<'a> {
+    svc: &'a crate::service::Services,
+    key: String,
+    you: &'a Details,
+    evals: usize,
+    longest_ms: f64,
+    per_ms: f64,
+    t0: std::time::Instant,
+}
+const BATCH_MS: f64 = 80.0;
+impl<'a> Lab<'a> {
+    fn new(svc: &'a crate::service::Services, a: &'a Analysis) -> anyhow::Result<Self> {
+        let key = a.key.clone().ok_or_else(|| anyhow::anyhow!("no character"))?;
+        Ok(Lab { svc, key, you: &a.you().details, evals: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now() })
+    }
+    fn call(&self, f: &str, args: Value) -> anyhow::Result<Value> {
+        self.svc.assistant.call_on(&self.key, f, args)
+    }
+    fn secs(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+    /// Every change measured on its own on top of `on`. `None` = PoB couldn't do it.
+    fn measure(&mut self, on: &Change, changes: &[Change]) -> anyhow::Result<Vec<Option<Stats>>> {
+        let mut out = Vec::with_capacity(changes.len());
+        let common = on.json(self.you, None);
+        let mut i = 0;
+        while i < changes.len() {
+            let n = ((BATCH_MS / self.per_ms) as usize).clamp(4, 80).min(changes.len() - i);
+            let cases: Vec<Value> = changes[i..i + n].iter().map(|c| on.and(c).json_delta(self.you, on, c)).collect();
+            let t = std::time::Instant::now();
+            let r = self.call("evalPlan", json!({ "common": common, "cases": cases }))?;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            self.longest_ms = self.longest_ms.max(ms);
+            // react at once to slow cases, slowly to fast ones
+            let per = ms / n as f64;
+            self.per_ms = if per > self.per_ms { per } else { self.per_ms * 0.5 + per * 0.5 };
+            let got = r["results"].as_array().cloned().unwrap_or_default();
+            for k in 0..n {
+                out.push(got.get(k).filter(|v| v.is_object()).and_then(|v| serde_json::from_value(v.clone()).ok()));
+            }
+            self.evals += n;
+            i += n;
+            if i < changes.len() {
+                std::thread::sleep(std::time::Duration::from_millis(1)); // let a waiting item check in
+            }
+        }
+        Ok(out)
+    }
+    fn one(&mut self, on: &Change, c: &Change) -> anyhow::Result<Option<Stats>> {
+        Ok(self.measure(on, std::slice::from_ref(c))?.pop().flatten())
+    }
+}
+impl Change {
+    /// The JSON of `extra` alone, for a case that runs on top of `on` (self = both together).
+    fn json_delta(&self, you: &Details, on: &Change, extra: &Change) -> Value {
+        let mut v = extra.json(you, None);
+        v["groups"] = json!(self.json(you, Some(on))["groups"]);
+        v
+    }
+}
+
+// ───────── what a character is worth ─────────
+
+const ATTRS: [(&str, &str, &str); 3] = [("Str", "ReqStr", "Strength"), ("Dex", "ReqDex", "Dexterity"), ("Int", "ReqInt", "Intelligence")];
+
+/// How many points of each attribute are missing for what you use.
+fn short_of(s: &Stats) -> [f64; 3] {
+    ATTRS.map(|(a, r, _)| (s.g(r) - s.g(a)).max(0.0))
+}
+fn spirit_short(s: &Stats) -> f64 {
+    s.get("SpiritUnreserved").map_or(0.0, |v| (-v).max(0.0))
+}
+/// Would `after` stop something from working that works now (attribute requirements, spirit)?
+fn breaks(after: &Stats, before: &Stats) -> bool {
+    let (a, b) = (short_of(after), short_of(before));
+    (0..3).any(|i| a[i] > b[i] + 0.01) || spirit_short(after) > spirit_short(before) + 0.01
+}
+/// How long a full pool of mana lasts while attacking, in seconds, up to 20 (enough: fights pause, flasks refill it).
+fn mana_lasts(s: &Stats) -> f64 {
+    let net = s.g("ManaCost") * s.g("Speed") - s.g("ManaRegenRecovery");
+    let pool = s.get("ManaUnreserved").unwrap_or(s.g("Mana")).max(0.0);
+    if net <= 0.1 { 20.0 } else { (pool / net).min(20.0) }
+}
+/// value_of, plus two things it doesn't see: what meeting a missed requirement is worth (PoB ignores that the item or gem
+/// is switched off), and having the mana to keep attacking.
+fn worth(after: &Stats, before: &Stats) -> f64 {
+    let mut v = value_of(after, before) + 0.01 * (mana_lasts(after) - mana_lasts(before));
+    let (a, b) = (short_of(after), short_of(before));
+    for i in 0..3 {
+        if b[i] > 0.0 {
+            v += 0.3 * (1.0 - a[i] / b[i]).clamp(-1.0, 1.0);
+        }
+    }
+    let (sa, sb) = (spirit_short(after), spirit_short(before));
+    if sb > 0.0 {
+        v += 0.1 * (1.0 - sa / sb).clamp(-1.0, 1.0);
+    }
+    v
+}
+fn fixes(after: &Stats, before: &Stats) -> bool {
+    let (a, b) = (short_of(after), short_of(before));
+    (0..3).any(|i| b[i] > 0.0 && a[i] <= 0.0) || (spirit_short(before) > 0.0 && spirit_short(after) <= 0.0)
+}
+
+// ───────── passive tree ─────────
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GNode {
+    #[serde(deserialize_with = "crate::model::de_id")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "crate::model::de_str")]
+    pub name: String,
+    #[serde(default, rename = "type", deserialize_with = "crate::model::de_str")]
+    pub ty: String,
+    #[serde(default, deserialize_with = "crate::model::de_ids")]
+    pub links: Vec<i64>,
+    #[serde(default, deserialize_with = "crate::model::de_vec")]
+    pub sd: Vec<String>,
+    #[serde(default)]
+    pub attr: bool,
+    #[serde(default)]
+    pub alloc: bool,
+    /// doesn't cost a point (campaign rewards, granted)
+    #[serde(default)]
+    pub free: bool,
+    /// weapon set (0 = both)
+    #[serde(default, deserialize_with = "crate::model::de_num")]
+    pub set: f64,
+    /// PoB couldn't read every line
+    #[serde(default)]
+    pub partial: bool,
+}
+/// The part of the tree within reach, plus what is allocated.
+pub struct Graph {
+    nodes: Vec<GNode>,
+    at: HashMap<i64, usize>,
+    links: Vec<Vec<usize>>,
+}
+impl Graph {
+    pub fn new(nodes: Vec<GNode>) -> Graph {
+        let at: HashMap<i64, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        let mut links: Vec<Vec<usize>> = nodes.iter().map(|n| n.links.iter().filter_map(|l| at.get(l).copied()).collect()).collect();
+        for i in 0..links.len() {
+            for j in links[i].clone() {
+                if !links[j].contains(&i) {
+                    links[j].push(i);
+                }
+            }
+        }
+        links.iter_mut().for_each(|l| l.sort_by_key(|i| nodes[*i].id)); // PoB lists them in no fixed order
+        Graph { nodes, at, links }
+    }
+    pub fn get(&self, id: i64) -> Option<&GNode> {
+        self.at.get(&id).map(|i| &self.nodes[*i])
+    }
+    fn allocated(&self) -> HashSet<i64> {
+        self.nodes.iter().filter(|n| n.alloc).map(|n| n.id).collect()
+    }
+    /// Allocated passives that lose their connection to the class start without `gone` (`gone` included).
+    pub fn dependents(&self, alloc: &HashSet<i64>, gone: &HashSet<i64>) -> HashSet<i64> {
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut q: Vec<usize> = (0..self.nodes.len()).filter(|i| self.nodes[*i].ty == "ClassStart" && self.nodes[*i].alloc).collect();
+        while let Some(i) = q.pop() {
+            if !seen.insert(self.nodes[i].id) {
+                continue;
+            }
+            q.extend(self.links[i].iter().copied().filter(|j| {
+                let id = self.nodes[*j].id;
+                alloc.contains(&id) && !gone.contains(&id) && !seen.contains(&id)
+            }));
+        }
+        alloc.iter().copied().filter(|id| gone.contains(id) || (!seen.contains(id) && self.get(*id).map_or(false, |n| !n.free))).collect()
+    }
+    /// The best ways to spend up to `n` points when every passive is worth `score` (absent = can't be taken), by the
+    /// number of points: `out[k]` = sets of k passives, best first, each in an order they can be taken.
+    ///
+    /// Beam search: a move is a whole path to some passive worth having, so a strong notable behind weak ones is found.
+    pub fn best_sets(&self, from: &HashSet<i64>, score: &HashMap<i64, f64>, n: usize, width: usize) -> Vec<Vec<(f64, Vec<i64>)>> {
+        let sc: Vec<Option<f64>> = self.nodes.iter().map(|x| score.get(&x.id).copied().filter(|_| !from.contains(&x.id))).collect();
+        let roots: Vec<usize> = (0..self.nodes.len()).filter(|i| from.contains(&self.nodes[*i].id) && self.nodes[*i].set == 0.0).collect();
+        let mut beams: Vec<Vec<(f64, Vec<usize>)>> = vec![vec![]; n + 1];
+        beams[0].push((0.0, vec![]));
+        let mut seen: HashSet<Vec<usize>> = HashSet::new();
+        for k in 0..=n {
+            let mut cur = std::mem::take(&mut beams[k]);
+            cur.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            cur.truncate(width);
+            if k < n {
+                for (v, picks) in &cur {
+                    for (gain, path) in self.moves(&roots, picks, &sc, n - k) {
+                        let mut all = picks.clone();
+                        all.extend(&path);
+                        let mut id = all.clone();
+                        id.sort_unstable();
+                        if seen.insert(id) {
+                            beams[all.len()].push((v + gain, all));
+                        }
+                    }
+                }
+            }
+            beams[k] = cur;
+        }
+        beams.into_iter().map(|b| b.into_iter().map(|(v, p)| (v, p.into_iter().map(|i| self.nodes[i].id).collect())).collect()).collect()
+    }
+    /// Shortest paths (≤ `max` points) from the tree plus `picks` to every passive worth something; among equally short
+    /// ones the most valuable. At most 30, best value per point first.
+    fn moves(&self, roots: &[usize], picks: &[usize], sc: &[Option<f64>], max: usize) -> Vec<(f64, Vec<usize>)> {
+        const NONE: usize = usize::MAX;
+        let mut dist = vec![NONE; self.nodes.len()];
+        let mut acc = vec![0.0; self.nodes.len()];
+        let mut prev = vec![NONE; self.nodes.len()];
+        let mut layer: Vec<usize> = roots.iter().chain(picks).copied().collect();
+        layer.iter().for_each(|i| dist[*i] = 0);
+        let mut found = vec![];
+        for d in 1..=max {
+            let mut next = vec![];
+            for &u in &layer {
+                for &v in &self.links[u] {
+                    let Some(s) = sc[v] else { continue };
+                    if dist[v] < d {
+                        continue;
+                    }
+                    let a = acc[u] + s;
+                    if dist[v] == NONE {
+                        dist[v] = d;
+                        next.push(v);
+                    } else if a <= acc[v] {
+                        continue;
+                    }
+                    acc[v] = a;
+                    prev[v] = u;
+                }
+            }
+            found.extend(next.iter().copied().filter(|v| sc[*v].map_or(false, |s| s > 0.0) && acc[*v] > 0.0));
+            layer = next;
+        }
+        found.sort_by(|a, b| (acc[*b] / dist[*b] as f64).total_cmp(&(acc[*a] / dist[*a] as f64)).then(self.nodes[*a].id.cmp(&self.nodes[*b].id)));
+        found
+            .into_iter()
+            .take(30)
+            .map(|v| {
+                let mut path = vec![v];
+                let mut u = v;
+                while dist[prev[u]] > 0 {
+                    u = prev[u];
+                    path.push(u);
+                }
+                path.reverse();
+                (acc[v], path)
+            })
+            .collect()
+    }
+    /// Passives that can be reached with `max` points through the ones in `any`.
+    fn within(&self, from: &HashSet<i64>, any: &HashMap<i64, f64>, max: usize) -> HashSet<i64> {
+        let mut seen: HashSet<i64> = from.clone();
+        let mut layer: Vec<usize> = (0..self.nodes.len()).filter(|i| from.contains(&self.nodes[*i].id) && self.nodes[*i].set == 0.0).collect();
+        let mut out = HashSet::new();
+        for _ in 0..max {
+            let mut next = vec![];
+            for j in layer.iter().flat_map(|i| &self.links[*i]) {
+                let id = self.nodes[*j].id;
+                if any.contains_key(&id) && seen.insert(id) {
+                    out.insert(id);
+                    next.push(*j);
+                }
+            }
+            layer = next;
+        }
+        out
+    }
+    /// The same passives in the order to take them: always connected, the most useful per point first.
+    pub fn order(&self, from: &HashSet<i64>, set: &[i64], score: &HashMap<i64, f64>) -> Vec<i64> {
+        let only: HashMap<i64, f64> = set.iter().map(|i| (*i, score.get(i).copied().unwrap_or(0.0))).collect();
+        let sc: Vec<Option<f64>> = self.nodes.iter().map(|n| only.get(&n.id).copied()).collect();
+        let roots: Vec<usize> = (0..self.nodes.len()).filter(|i| from.contains(&self.nodes[*i].id) && self.nodes[*i].set == 0.0).collect();
+        let mut picks: Vec<usize> = vec![];
+        while picks.len() < set.len() {
+            let left: Vec<Option<f64>> = sc.iter().enumerate().map(|(i, s)| s.filter(|_| !picks.contains(&i))).collect();
+            let path = self.moves(&roots, &picks, &left, set.len()).into_iter().next().map(|m| m.1).or_else(|| {
+                // nothing left with value of its own: any connected one
+                (0..self.nodes.len()).find(|i| left[*i].is_some() && self.links[*i].iter().any(|j| roots.contains(j) || picks.contains(j))).map(|i| vec![i])
+            });
+            match path {
+                Some(p) => picks.extend(p),
+                None => break,
+            }
+        }
+        picks.into_iter().map(|i| self.nodes[i].id).collect()
+    }
+    /// Shortest path to `to` from the tree (`to` included), for "what if I took X".
+    pub fn path_to(&self, from: &HashSet<i64>, to: i64) -> Option<Vec<i64>> {
+        let free: HashMap<i64, f64> = self.nodes.iter().filter(|n| !from.contains(&n.id) && !n.free && (n.ty != "Keystone" || n.id == to)).map(|n| (n.id, if n.id == to { 1.0 } else { 0.0 })).collect();
+        if from.contains(&to) {
+            return Some(vec![]);
+        }
+        let sc: Vec<Option<f64>> = self.nodes.iter().map(|x| free.get(&x.id).copied()).collect();
+        let roots: Vec<usize> = (0..self.nodes.len()).filter(|i| from.contains(&self.nodes[*i].id) && self.nodes[*i].set == 0.0).collect();
+        let t = *self.at.get(&to)?;
+        self.moves(&roots, &[], &sc, 40).into_iter().find(|m| m.1.last() == Some(&t)).map(|m| m.1.into_iter().map(|i| self.nodes[i].id).collect())
+    }
+}
+
+/// A line that takes something away or limits when the rest works.
+fn drawback(line: &str) -> bool {
+    let l = line.to_lowercase();
+    ["cannot", "can't", "reduced", " less ", "lose ", "sacrifice", "usable", "require", "reflected", "instead", "no longer", "only ", "trigger", "consume"].iter().any(|w| l.contains(w))
+}
+
+struct Tree {
+    g: Graph,
+    alloc: HashSet<i64>,
+    /// the target build's passives (empty without one, or when it's for another class)
+    plan: HashSet<i64>,
+}
+/// What single passives are worth on top of some state.
+#[derive(Clone, Default)]
+struct Scores {
+    solo: HashMap<i64, f64>,
+    /// the attribute to choose on attribute passives
+    attr: HashMap<i64, &'static str>,
+}
+impl Scores {
+    /// Stick to the target build: its passives count in full, others only connect (and will have to be refunded later).
+    fn on_build(&self, t: &Tree) -> HashMap<i64, f64> {
+        self.solo.iter().map(|(i, v)| (*i, if t.plan.contains(i) { v + ON_BUILD } else { v.min(0.0) - OFF_BUILD })).collect()
+    }
+}
+const ON_BUILD: f64 = 0.002;
+const OFF_BUILD: f64 = 0.004;
+
+/// Passives in reach, each measured alone on top of `on`. Passives with the same text are measured once.
+fn score_passives(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, reach: &HashSet<i64>) -> anyhow::Result<Scores> {
+    let mut kinds: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut out = Scores::default();
+    for n in t.g.nodes.iter().filter(|n| reach.contains(&n.id)) {
+        let planned = t.plan.contains(&n.id);
+        // Keystones change how the whole character works, often in ways the numbers don't show: only the build's own.
+        // Same for passives with a drawback PoB can't read.
+        if !planned && (n.ty == "Keystone" || (n.partial && n.sd.iter().any(|l| drawback(l)))) {
+            continue;
+        }
+        if n.ty == "Socket" || n.sd.is_empty() && !n.attr {
+            out.solo.insert(n.id, 0.0);
+            continue;
+        }
+        kinds.entry(if n.attr { "attribute".into() } else { format!("{}|{}", n.ty, n.sd.join("|")) }).or_default().push(n.id);
+    }
+    let mut cases = vec![];
+    let mut what: Vec<(&Vec<i64>, Option<&'static str>)> = vec![];
+    for (k, ids) in &kinds {
+        let first = ids[0];
+        if k == "attribute" {
+            for (_, _, a) in ATTRS {
+                cases.push(Change { add: vec![first], attr: [(first, a)].into(), ..Default::default() });
+                what.push((ids, Some(a)));
+            }
+        } else {
+            cases.push(Change { add: vec![first], ..Default::default() });
+            what.push((ids, None));
+        }
+    }
+    let res = lab.measure(on, &cases)?;
+    let mut attr: Vec<(f64, &'static str)> = vec![];
+    for ((ids, a), s) in what.iter().zip(res) {
+        let v = s.map_or(0.0, |s| worth(&s, now));
+        let v = if v.abs() < 1e-5 { 0.0 } else { v };
+        match a {
+            Some(a) => attr.push((v, a)),
+            None => out.solo.extend(ids.iter().map(|i| (*i, v))),
+        }
+    }
+    if let Some(ids) = kinds.get("attribute") {
+        // no attribute helps by itself: the one you have least to spare of
+        attr.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let spare = |a: &str| ATTRS.iter().find(|x| x.2 == a).map_or(0.0, |x| if now.g(x.1) > 0.0 { now.g(x.0) - now.g(x.1) } else { 1e9 });
+        let best = if attr.first().map_or(false, |a| a.0 > 1e-4) { attr[0] } else { ATTRS.iter().map(|x| (0.0, x.2)).min_by(|a, b| spare(a.1).total_cmp(&spare(b.1))).unwrap() };
+        for i in ids {
+            out.solo.insert(*i, best.0);
+            out.attr.insert(*i, best.1);
+        }
+    }
+    Ok(out)
+}
+
+struct Spent {
+    order: Vec<i64>,
+    change: Change,
+    after: Stats,
+    value: f64,
+}
+/// Which size wins: all points used, or the best return per point.
+#[derive(Clone, Copy, PartialEq)]
+enum Aim {
+    Most,
+    PerPoint,
+}
+
+/// The best use of up to `n` points on top of `on` (whose character is `now`; `gone` = passives being refunded with it).
+/// Candidates come from the beam search with single-passive scores; the best of them are measured whole, then the rest of
+/// the winner is searched again with its first part taken, because passives change each other's worth.
+fn spend(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, gone: &[i64], s: &Scores, on_build: bool, n: usize, aim: Aim, tries: usize) -> anyhow::Result<Option<Spent>> {
+    let mut from: HashSet<i64> = t.alloc.iter().copied().filter(|i| !gone.contains(i)).collect();
+    from.extend(on.add.iter().copied());
+    from.retain(|i| !on.remove.contains(i));
+    let banned: HashSet<i64> = gone.iter().chain(&on.remove).copied().collect();
+    let scores = |s: &Scores| -> HashMap<i64, f64> {
+        let mut m = if on_build { s.on_build(t) } else { s.solo.clone() };
+        m.retain(|i, _| !banned.contains(i));
+        m
+    };
+    let sc = scores(s);
+    let extra = |ids: &[i64]| -> f64 { if on_build { ids.iter().map(|i| if t.plan.contains(i) { ON_BUILD } else { -OFF_BUILD }).sum() } else { 0.0 } };
+    let rank = |v: f64, k: usize| if aim == Aim::PerPoint { v / (k as f64 + 1.0) } else { v };
+    let mut best: Option<(f64, f64, Vec<i64>, Stats)> = None;
+    let mut consider = |lab: &mut Lab, sets: Vec<Vec<i64>>, best: &mut Option<(f64, f64, Vec<i64>, Stats)>| -> anyhow::Result<()> {
+        let cases: Vec<Change> = sets.iter().map(|x| Change::nodes(x, gone, &t.g, &s.attr)).collect();
+        for (ids, r) in sets.into_iter().zip(lab.measure(on, &cases)?) {
+            let Some(r) = r.filter(|r| !breaks(r, now)) else { continue };
+            let v = worth(&r, now) + extra(&ids);
+            let k = rank(v, ids.len());
+            if best.as_ref().map_or(true, |b| k > b.0 + 1e-6) {
+                *best = Some((k, v, ids, r));
+            }
+        }
+        Ok(())
+    };
+    let sets = t.g.best_sets(&from, &sc, n, 60);
+    let pick: Vec<Vec<i64>> = match aim {
+        Aim::Most => sets.iter().enumerate().rev().filter(|x| x.0 > 0 && !x.1.is_empty()).take(2).enumerate().flat_map(|(i, x)| x.1.iter().take(if i == 0 { tries } else { tries / 3 + 1 }).map(|p| p.1.clone()).collect::<Vec<_>>()).collect(),
+        Aim::PerPoint => sets.iter().enumerate().filter(|x| x.0 >= 1).flat_map(|x| x.1.iter().take(tries / 3 + 2).map(|p| p.1.clone()).collect::<Vec<_>>()).collect(),
+    };
+    consider(lab, pick, &mut best)?;
+    let Some(b) = best.clone() else { return Ok(None) };
+    // take the winner's first branch, look again at what's best after it
+    let order = t.g.order(&from, &b.2, &sc);
+    let first = order.iter().position(|i| sc.get(i).copied().unwrap_or(0.0) > 0.005).map_or(order.len(), |p| p + 1);
+    if first < order.len() && lab.secs() < SOFT_SECS {
+        let head: Vec<i64> = order[..first].to_vec();
+        let on2 = on.and(&Change::nodes(&head, gone, &t.g, &s.attr));
+        if let Some(mid) = lab.one(&on2, &Change::default())? {
+            let mut top: Vec<(f64, i64)> = sc.iter().filter(|x| *x.1 > 0.0 && !head.contains(x.0)).map(|x| (*x.1, *x.0)).collect();
+            top.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let reach: HashSet<i64> = top.iter().take(90).map(|x| x.1).collect();
+            let again = score_passives(lab, &on2, &mid, t, &reach)?;
+            let mut s2 = s.clone();
+            s2.solo.extend(again.solo);
+            let mut from2 = from.clone();
+            from2.extend(head.iter().copied());
+            let sets = t.g.best_sets(&from2, &scores(&s2), n - first, 40);
+            let pick = sets.iter().enumerate().skip(1).rev().filter(|x| !x.1.is_empty()).take(if aim == Aim::Most { 1 } else { 9 }).flat_map(|x| x.1.iter().take(8).map(|p| head.iter().chain(&p.1).copied().collect::<Vec<i64>>()).collect::<Vec<_>>()).collect();
+            consider(lab, pick, &mut best)?;
+        }
+    }
+    let (_, _, ids, after) = best.unwrap();
+    let order = t.g.order(&from, &ids, &sc);
+    let value = worth(&after, now);
+    Ok(Some(Spent { change: Change::nodes(&order, gone, &t.g, &s.attr), order, after, value }))
+}
+/// Give up refinements after this long; the plan is good, not perfect.
+const SOFT_SECS: f64 = 4.0;
+
+/// Refund branches that do little and spend the points better, if it's clearly worth the gold.
+struct Respec {
+    gone: Vec<i64>,
+    spent: Spent,
+}
+fn respec(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, s: &Scores, on_build: bool) -> anyhow::Result<(Option<Respec>, HashMap<i64, f64>)> {
+    // what each passive you have does by itself (branches first need this, and it shows what is wasted)
+    let have: Vec<i64> = {
+        let mut v: Vec<i64> = t.g.nodes.iter().filter(|n| n.alloc && !n.free && n.set == 0.0 && n.ty != "ClassStart").map(|n| n.id).collect();
+        v.sort_unstable();
+        v
+    };
+    let cases: Vec<Change> = have.iter().map(|i| Change { remove: vec![*i], ..Default::default() }).collect();
+    let alone: HashMap<i64, f64> = have.iter().copied().zip(lab.measure(on, &cases)?).filter_map(|(i, r)| r.map(|r| (i, worth(now, &r)))).collect();
+
+    // a branch = a passive and everything hanging on it; never the build's passives or jewel sockets
+    let mut branches: Vec<(HashSet<i64>, f64)> = vec![];
+    for i in &have {
+        let b = t.g.dependents(&t.alloc, &HashSet::from([*i]));
+        let fixed = |x: &i64| t.plan.contains(x) || on.remove.contains(x) || t.g.get(*x).map_or(true, |n| n.ty == "Socket" || n.set != 0.0);
+        if b.len() <= 5 && !b.iter().any(fixed) {
+            let loss = b.iter().map(|x| alone.get(x).copied().unwrap_or(0.0)).sum();
+            branches.push((b, loss));
+        }
+    }
+    branches.retain(|b| b.1 / b.0.len() as f64 <= 0.012);
+    branches.sort_by(|a, b| (a.1 / a.0.len() as f64).total_cmp(&(b.1 / b.0.len() as f64)).then_with(|| b.0.len().cmp(&a.0.len())).then_with(|| a.0.iter().min().cmp(&b.0.iter().min())));
+    if std::env::var_os("POE2_TRACE").is_some() {
+        for i in have.iter().filter(|i| !t.plan.contains(i)) {
+            eprintln!("[brain] not in build: {} alone {:.4} dependents {}", counted(t, &[*i]), alone.get(i).copied().unwrap_or(0.0), t.g.dependents(&t.alloc, &HashSet::from([*i])).len());
+        }
+        for b in &branches {
+            eprintln!("[brain] refundable: {} (loses {:.4})", counted(t, &b.0.iter().copied().collect::<Vec<_>>()), b.1);
+        }
+    }
+    let mut best: Option<(f64, Respec)> = None;
+    let mut gone: HashSet<i64> = HashSet::new();
+    let mut tried = 0;
+    for (b, _) in branches {
+        if b.is_subset(&gone) {
+            continue;
+        }
+        let mut next: HashSet<i64> = gone.union(&b).copied().collect();
+        if next.len() > 6 || tried >= 6 || lab.secs() > SOFT_SECS {
+            break;
+        }
+        // points taken earlier in the plan may hang on these passives
+        let with: HashSet<i64> = t.alloc.iter().chain(&on.add).copied().collect();
+        next = t.g.dependents(&with, &next);
+        if next.iter().any(|x| on.add.contains(x) || t.plan.contains(x)) || next.len() > 6 {
+            continue;
+        }
+        gone = next;
+        tried += 1;
+        let mut ids: Vec<i64> = gone.iter().copied().collect();
+        ids.sort_unstable();
+        if let Some(sp) = spend(lab, on, now, t, &ids, s, on_build, ids.len(), Aim::Most, 10)? {
+            if std::env::var_os("POE2_TRACE").is_some() {
+                eprintln!("[brain] respec {} -> {}: {:.3}", counted(t, &ids), counted(t, &sp.order), sp.value);
+            }
+            // gold is worth something, and so is not having to fiddle with it
+            let net = sp.value - 0.004 * ids.len() as f64;
+            if sp.value >= 0.03 && sp.value / ids.len() as f64 >= 0.01 && best.as_ref().map_or(true, |x| net > x.0 + 0.003) {
+                best = Some((net, Respec { gone: ids, spent: sp }));
+            }
+        }
+    }
+    Ok((best.map(|b| b.1), alone))
+}
+
+// ───────── supports ─────────
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Support {
+    #[serde(deserialize_with = "crate::model::de_str")]
+    name: String,
+    #[serde(deserialize_with = "crate::model::de_num")]
+    tier: f64,
+    lineage: bool,
+    #[serde(deserialize_with = "crate::model::de_vec")]
+    family: Vec<String>,
+    #[serde(deserialize_with = "crate::model::de_num")]
+    cost: f64,
+    #[serde(deserialize_with = "crate::model::de_vec")]
+    lines: Vec<String>,
+    /// lines PoB can't calculate
+    #[serde(deserialize_with = "crate::model::de_vec")]
+    unknown: Vec<String>,
+}
+impl Support {
+    fn same_family(&self, o: &Support) -> bool {
+        self.name == o.name || self.family.iter().any(|f| o.family.contains(f))
+    }
+}
+/// The highest support tier you can expect to have at a level. PoB's data has no level requirement for supports, so this
+/// is a rule of thumb; owning a higher tier overrules it.
+fn tier_at(level: f64) -> f64 {
+    match level as i64 {
+        i64::MIN..=13 => 1.0,
+        14..=27 => 2.0,
+        28..=44 => 3.0,
+        45..=59 => 4.0,
+        _ => 5.0,
+    }
+}
+/// Why a support's calculated bonus can't be trusted for this character, if it can't.
+fn trap(s: &Support, caps: &Capabilities) -> Option<&'static str> {
+    let all = s.lines.join(" ").replace('\n', " ").to_lowercase();
+    let says = |w: &str| all.contains(w);
+    if s.unknown.iter().any(|l| drawback(&l.replace('\n', " "))) {
+        return Some("has a condition or drawback that isn't in the numbers");
+    }
+    if (caps.freeze || caps.chill) && says("cannot cause freeze") {
+        return Some("stops you from freezing, which your damage counts on");
+    }
+    if (caps.freeze || caps.chill || caps.shock || caps.ignite) && says("cannot inflict elemental ailments") {
+        return Some("stops the freeze, chill, shock or ignite your damage counts on");
+    }
+    if caps.ignite && says("cannot ignite") {
+        return Some("stops the ignite your damage counts on");
+    }
+    if (caps.shock && says("cannot shock")) || (caps.chill && says("cannot chill")) {
+        return Some("stops an effect your damage counts on");
+    }
+    if says("consume") || says("glory") || says("combo") || says("flask charge") || says("infusion") {
+        return Some("needs something you won't always have");
+    }
+    None
+}
+/// Only strong when you stand next to the enemy: fine if the build says so.
+fn close_range(s: &Support) -> bool {
+    s.lines.iter().any(|l| l.replace('\n', " ").contains("metre"))
+}
+/// Things a support does that a damage number doesn't show.
+fn utility(s: &Support) -> Option<&str> {
+    s.lines.iter().map(|l| l.as_str()).find(|l| {
+        let l = l.to_lowercase();
+        ["additional projectile", "chain", "fork", "pierce", "area of effect", "leech", "duration", "knock", "stun", "pin"].iter().any(|w| l.contains(w)) && !drawback(&l)
+    })
+}
+
+struct SupportSwap {
+    gems: Vec<Gem>,
+    add: Vec<Support>,
+    /// (name, what else it did)
+    remove: Vec<(String, Option<String>)>,
+    slots: usize,
+    skill: String,
+    left_out: Vec<(String, &'static str)>,
+}
+fn supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, on: &Change, now: &Stats) -> anyhow::Result<Option<SupportSwap>> {
+    let you = lab.you;
+    let Some(gi) = main_group(you) else { return Ok(None) };
+    let g = &you.groups[gi];
+    let Some(active) = g.active().filter(|_| !g.from_item) else { return Ok(None) };
+    let current: Vec<Gem> = g.gems.iter().filter(|x| x.support && !x.name.is_empty()).cloned().collect();
+    let slots = crate::assistant::sockets_from_account(req.character_json.as_deref()).get(&active.name).copied().unwrap_or(current.len().max(2)).max(current.len()).min(5);
+    let r = lab.call("supportCandidates", json!({}))?;
+    let all: Vec<Support> = serde_json::from_value(r["supports"].clone())?;
+    let info = |n: &str| all.iter().find(|s| s.name == n);
+    // supports the target build uses on this skill
+    let planned: HashSet<&str> = a.plan.iter().flat_map(|p| &p.details.groups).filter(|x| x.active().map_or(false, |k| k.name == active.name)).flat_map(|x| &x.gems).filter(|x| x.support).map(|x| x.name.as_str()).collect();
+    let owned: HashSet<&str> = you.groups.iter().flat_map(|x| &x.gems).filter(|x| x.support).map(|x| x.name.as_str()).collect();
+    let tier = owned.iter().filter_map(|n| info(n)).map(|s| s.tier).fold(tier_at(a.level()), f64::max);
+    let none = Capabilities::default();
+    let caps = a.combat.as_ref().map(|c| &c.capabilities).unwrap_or(&none);
+    let mut left_out = vec![];
+    let cands: Vec<&Support> = all
+        .iter()
+        .filter(|s| {
+            if current.iter().any(|c| c.name == s.name) {
+                return true;
+            }
+            let usable = owned.contains(s.name.as_str()) || (s.tier >= 1.0 && s.tier <= tier && !s.lineage);
+            if !usable {
+                return false;
+            }
+            if let Some(why) = trap(s, caps) {
+                left_out.push((s.name.clone(), why));
+                return false;
+            }
+            !close_range(s) || planned.contains(s.name.as_str())
+        })
+        .collect();
+    // near ties: what you already use, then what the build uses, then the cheaper one
+    let nudge = |s: &Support| -> f64 {
+        let has = |w: &str| s.lines.iter().any(|l| l.replace('\n', " ").contains(w));
+        f64::from(current.iter().any(|c| c.name == s.name) as u8) * 0.015 + f64::from(planned.contains(s.name.as_str()) as u8) * 0.015 - s.cost.max(0.0) / 20.0 * 0.005 - if has("Movement Speed penalty") { 0.04 } else { 0.0 }
+    };
+    let gem = |s: &Support| current.iter().find(|c| c.name == s.name).cloned().unwrap_or(Gem { name: s.name.clone(), level: 1.0, support: true, enabled: true, ..Default::default() });
+    let set = |x: &[&Support]| Change { supports: Some(x.iter().map(|s| gem(s)).collect()), ..Default::default() };
+    let value = |r: &Option<Stats>, x: &[&Support]| r.as_ref().filter(|r| !breaks(r, now)).map(|r| worth(r, now) + x.iter().map(|s| nudge(s)).sum::<f64>());
+
+    // greedy: add the support that helps most, then try to swap each one out
+    let mut chosen: Vec<&Support> = vec![];
+    let mut best_v = f64::MIN;
+    let mut pool = cands.clone();
+    while chosen.len() < slots {
+        let tries: Vec<Vec<&Support>> = pool.iter().filter(|s| !chosen.iter().any(|c| c.same_family(s))).map(|s| chosen.iter().copied().chain([*s]).collect()).collect();
+        let res = lab.measure(on, &tries.iter().map(|t| set(t)).collect::<Vec<_>>())?;
+        let mut ranked: Vec<(f64, &Vec<&Support>)> = tries.iter().zip(&res).filter_map(|(t, r)| value(r, t).map(|v| (v, t))).collect();
+        ranked.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let Some(top) = ranked.first() else { break };
+        if !chosen.is_empty() && top.0 <= best_v + 0.002 {
+            break;
+        }
+        best_v = top.0;
+        let next = top.1.clone();
+        if chosen.is_empty() {
+            pool = ranked.iter().take(45).map(|x| *x.1.last().unwrap()).collect();
+        }
+        chosen = next;
+    }
+    for pass in 0..2 {
+        let mut better = false;
+        for i in 0..chosen.len() {
+            if lab.secs() > SOFT_SECS {
+                break;
+            }
+            let rest: Vec<&Support> = chosen.iter().enumerate().filter(|x| x.0 != i).map(|x| *x.1).collect();
+            let tries: Vec<Vec<&Support>> = pool.iter().take(30).filter(|s| !rest.iter().any(|c| c.same_family(s)) && s.name != chosen[i].name).map(|s| rest.iter().copied().chain([*s]).collect()).collect();
+            let res = lab.measure(on, &tries.iter().map(|t| set(t)).collect::<Vec<_>>())?;
+            for (t, r) in tries.iter().zip(&res) {
+                if let Some(v) = value(r, t).filter(|v| *v > best_v + 0.002) {
+                    best_v = v;
+                    chosen = t.clone();
+                    better = true;
+                }
+            }
+        }
+        if !better || pass == 1 {
+            break;
+        }
+    }
+    // undo swaps that hardly matter: every change is work, and what you have may do things a damage number doesn't show
+    loop {
+        let out: Vec<&Support> = current.iter().filter(|c| !chosen.iter().any(|s| s.name == c.name)).filter_map(|c| info(&c.name)).collect();
+        let new: Vec<usize> = (0..chosen.len()).filter(|i| !current.iter().any(|c| c.name == chosen[*i].name)).collect();
+        let mut tries: Vec<(Vec<&Support>, f64)> = vec![];
+        for o in &out {
+            for i in &new {
+                let mut t = chosen.clone();
+                t[*i] = o;
+                if (0..t.len()).all(|x| (0..x).all(|y| !t[x].same_family(t[y]))) {
+                    tries.push((t, if utility(o).is_some() { 0.05 } else { 0.015 }));
+                }
+            }
+        }
+        if tries.is_empty() {
+            break;
+        }
+        let here = lab.one(on, &set(&chosen))?;
+        let Some(hv) = here.as_ref().map(|r| worth(r, now)) else { break };
+        let res = lab.measure(on, &tries.iter().map(|t| set(&t.0)).collect::<Vec<_>>())?;
+        let back = tries.iter().zip(&res).filter_map(|(t, r)| r.as_ref().filter(|r| !breaks(r, now)).map(|r| (hv - worth(r, now), t))).filter(|(loss, t)| *loss < t.1).min_by(|x, y| x.0.total_cmp(&y.0));
+        match back {
+            Some((_, t)) => chosen = t.0.clone(),
+            None => break,
+        }
+    }
+    let add: Vec<Support> = chosen.iter().filter(|s| !current.iter().any(|c| c.name == s.name)).map(|s| (*s).clone()).collect();
+    if add.is_empty() {
+        return Ok(None);
+    }
+    let remove = current.iter().filter(|c| !chosen.iter().any(|s| s.name == c.name)).map(|c| (c.name.clone(), info(&c.name).and_then(|s| utility(s)).map(String::from))).collect();
+    Ok(Some(SupportSwap { gems: chosen.iter().map(|s| gem(s)).collect(), add, remove, slots, skill: active.name.clone(), left_out }))
+}
+
+// ───────── gems, items ─────────
+
+/// Every gem as high as you can use it, without outgrowing your attributes. Returns the levels and what had to wait.
+fn gem_levels(lab: &mut Lab, on: &Change, now: &Stats) -> anyhow::Result<(Change, Vec<String>)> {
+    let you = lab.you;
+    let main = main_group(you);
+    let mut ups: Vec<((usize, usize), f64, f64)> = vec![];
+    for (gi, g) in you.groups.iter().enumerate().filter(|x| !x.1.from_item) {
+        for (i, x) in g.gems.iter().enumerate().filter(|x| x.1.can_level() && !x.1.name.is_empty()) {
+            ups.push(((gi, i), x.level, x.max_level.unwrap_or(x.level)));
+        }
+    }
+    ups.sort_by_key(|u| (Some(u.0 .0) != main, u.0));
+    let lift = |list: &[((usize, usize), f64)]| Change { levels: list.iter().copied().collect(), ..Default::default() };
+    let all: Vec<((usize, usize), f64)> = ups.iter().map(|u| (u.0, u.2)).collect();
+    if all.is_empty() {
+        return Ok((Change::default(), vec![]));
+    }
+    if lab.one(on, &lift(&all))?.map_or(false, |r| !breaks(&r, now)) {
+        return Ok((lift(&all), vec![]));
+    }
+    let mut ok: Vec<((usize, usize), f64)> = vec![];
+    let mut waits = vec![];
+    for (at, from, to) in ups {
+        let steps: Vec<f64> = (1..=6).map(|k| to - (k - 1) as f64).filter(|l| *l > from).collect();
+        let cases: Vec<Change> = steps.iter().map(|l| lift(&[ok.clone(), vec![(at, *l)]].concat())).collect();
+        let res = lab.measure(on, &cases)?;
+        let fit = steps.iter().zip(&res).find(|(_, r)| r.as_ref().map_or(false, |r| !breaks(r, now))).map(|x| *x.0);
+        if let Some(l) = fit {
+            ok.push((at, l));
+        }
+        if fit != Some(to) {
+            let need = res.first().and_then(|r| r.as_ref()).and_then(|r| {
+                let s = short_of(r);
+                (0..3).filter(|i| s[*i] > 0.0).max_by(|x, y| s[*x].total_cmp(&s[*y])).map(|i| format!("{:.0} {}", r.g(ATTRS[i].1), ATTRS[i].2))
+            });
+            let name = &you.groups[at.0].gems[at.1].name;
+            waits.push(match need {
+                Some(n) => format!("{name} can go to level {to:.0} once you have {n}."),
+                None => format!("{name} has to wait: you don't have the spirit for a higher level."),
+            });
+        }
+    }
+    Ok((lift(&ok), waits))
+}
+
+struct Owned {
+    raw: String,
+    item: crate::model::ItemSummary,
+    slots: Vec<String>,
+}
+/// Items you own that are worth wearing now, one slot at a time, each on top of the ones before.
+fn wear(lab: &mut Lab, on: &Change, now: &Stats, level: f64, texts: &[String]) -> anyhow::Result<Vec<(String, Owned, Change)>> {
+    let mut own: Vec<Owned> = vec![];
+    for raw in texts.iter().take(60) {
+        let raw = raw.replace('\r', "");
+        if own.iter().any(|o| o.raw == raw) {
+            continue;
+        }
+        let c = lab.svc.assistant.compare(&lab.key, &raw)?;
+        lab.evals += c.results.len();
+        if c.error.is_some() || c.item.req.level > level {
+            continue;
+        }
+        let slots: Vec<String> = c.results.iter().filter(|r| r.valid && r.current.as_ref().map_or(true, |x| x.name != c.item.name)).map(|r| r.slot.clone()).collect();
+        if !slots.is_empty() {
+            own.push(Owned { raw, item: c.item, slots });
+        }
+    }
+    let mut out = vec![];
+    let (mut on, mut now) = (on.clone(), now.clone());
+    let mut used: HashSet<String> = HashSet::new();
+    while !own.is_empty() && out.len() < 4 {
+        let tries: Vec<(usize, String)> = own.iter().enumerate().flat_map(|(i, o)| o.slots.iter().filter(|s| !used.contains(*s)).map(move |s| (i, s.clone()))).collect();
+        let res = lab.measure(&on, &tries.iter().map(|(i, s)| Change::item(s, &own[*i].raw)).collect::<Vec<_>>())?;
+        let top = tries.into_iter().zip(res).filter_map(|(t, r)| r.filter(|r| !breaks(r, &now)).map(|r| (worth(&r, &now), t, r))).max_by(|x, y| x.0.total_cmp(&y.0));
+        let Some((v, (i, slot), r)) = top.filter(|t| t.0 >= 0.01) else { break };
+        let _ = v;
+        let o = own.remove(i);
+        let ch = Change::item(&slot, &o.raw);
+        on = on.and(&ch);
+        now = r;
+        used.insert(slot.clone());
+        out.push((slot, o, ch));
+    }
+    Ok(out)
+}
+
+/// PoB text of the realistic rare the item engine suggests (as in engine::analyze: rolls at 70% of their range).
+fn ideal_text(i: &IdealItem, level: f64, skip: Option<usize>) -> String {
+    let mut l = vec!["Rarity: RARE".to_string(), "Realistic Rare".into(), i.base.n.clone(), format!("Item Level: {}", level as i64)];
+    if !i.base.imp.is_empty() {
+        l.push("Implicits: 1".into());
+        l.push(format!("{{range:0.5}}{}", i.base.imp));
+    }
+    for (_, a) in i.affixes.iter().enumerate().filter(|x| Some(x.0) != skip) {
+        l.extend(a.text.split(" / ").map(|t| format!("{{range:0.7}}{t}")));
+    }
+    l.join("\n")
+}
+enum Target {
+    /// a rare: what to look for, most useful first
+    Rare(IdealItem, Vec<String>),
+    /// a unique from the target build
+    Unique(crate::model::ItemSummary),
+}
+/// What to look for next: the slot that adds most on top of everything so far, then the next…
+fn gear(lab: &mut Lab, on: &Change, now: &Stats, a: &Analysis, max: usize) -> anyhow::Result<Vec<(String, Target, Change)>> {
+    let level = a.level();
+    let mut opts: Vec<(String, Option<crate::model::ItemSummary>, String)> = vec![];
+    if let Some(l) = &a.items {
+        for (slot, e) in &l.slots {
+            if let Some(i) = e.ideal.as_ref().filter(|i| i.base.req_level <= level) {
+                opts.push((slot.clone(), None, ideal_text(i, level, None)));
+            }
+        }
+    }
+    if let (Some(p), Some(d)) = (&a.plan, &a.divergence) {
+        for (slot, it) in &p.details.items {
+            // rares in a build are endgame wishes; uniques are the same item at any level
+            if it.summary.rarity == "UNIQUE" && it.summary.req.level <= level && d.plan_items.contains_key(slot) && a.you().details.items.get(slot).map_or(true, |c| c.summary.name != it.summary.name) {
+                opts.push((slot.clone(), Some(it.summary.clone()), it.raw.clone()));
+            }
+        }
+    }
+    let mut out = vec![];
+    let (mut on, mut now) = (on.clone(), now.clone());
+    while out.len() < max && !opts.is_empty() {
+        let res = lab.measure(&on, &opts.iter().map(|o| Change::item(&o.0, &o.2)).collect::<Vec<_>>())?;
+        // a unique of the build is one search away, a perfect rare is not
+        let top = opts.iter().zip(res).enumerate().filter_map(|(i, (o, r))| r.filter(|r| !breaks(r, &now)).map(|r| (worth(&r, &now) + if o.1.is_some() { 0.05 } else { 0.0 }, i, r))).max_by(|x, y| x.0.total_cmp(&y.0));
+        let Some((_, i, r)) = top.filter(|t| t.0 >= 0.03) else { break };
+        let (slot, unique, raw) = opts[i].clone();
+        opts.retain(|o| o.0 != slot && unique.as_ref().map_or(true, |u| o.1.as_ref().map_or(true, |x| x.name != u.name)));
+        let ch = Change::item(&slot, &raw);
+        let target = match unique {
+            Some(u) => Target::Unique(u),
+            None => {
+                let i = a.items.as_ref().unwrap().slots[&slot].ideal.clone().unwrap();
+                // which of its stats matter most here: how much worse it is without each
+                let res = lab.measure(&on, &(0..i.affixes.len()).map(|k| Change::item(&slot, &ideal_text(&i, level, Some(k)))).collect::<Vec<_>>())?;
+                let mut by: Vec<(f64, usize)> = res.into_iter().enumerate().map(|(k, s)| (s.map_or(0.0, |s| worth(&r, &s)), k)).collect();
+                by.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+                let want = by.iter().filter(|x| x.0 > 0.004).take(4).map(|x| tidy(&i.affixes[x.1].text).replace(" / ", " and ")).collect();
+                Target::Rare(i, want)
+            }
+        };
+        on = on.and(&ch);
+        now = r;
+        out.push((slot, target, ch));
+    }
+    Ok(out)
+}
+
+// ───────── putting it together ─────────
+
+struct Draft {
+    step: Step,
+    change: Change,
+    /// keep even if the gain is tiny (points lying around, a requirement fixed)
+    keep: bool,
+}
+fn draft(id: impl Into<String>, kind: StepKind, cost: Cost, tab: Tab, title: String, why: String, how: Vec<String>, change: Change) -> Draft {
+    Draft { step: Step { id: id.into(), kind, cost, title, why, how, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab }, change, keep: false }
+}
+
+static LATEST: Mutex<Option<(String, Arc<BrainPlan>)>> = Mutex::new(None);
+/// The last finished plan, if it is for this analysis (for the coach).
+pub fn latest(key: Option<&str>) -> Option<Arc<BrainPlan>> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| Some(l.0.as_str()) == key).map(|l| l.1.clone())
+}
+
+/// The passive tree around the character, as PoB sees it.
+fn load_tree(lab: &Lab, a: &Analysis, max_dist: usize) -> anyhow::Result<Tree> {
+    let r = lab.call("treeReach", json!({ "maxDist": max_dist }))?;
+    let nodes: Vec<GNode> = crate::model::de_vec(r["nodes"].clone())?;
+    let g = Graph::new(nodes);
+    let same_class = a.divergence.as_ref().map_or(false, |d| d.class_match);
+    let plan = a.plan.as_ref().filter(|_| same_class).map(|p| p.details.node_ids.iter().copied().collect()).unwrap_or_default();
+    Ok(Tree { alloc: g.allocated(), g, plan })
+}
+
+/// Everything settled so far, and the character with it.
+struct State {
+    on: Change,
+    now: Stats,
+}
+impl State {
+    fn settle(&mut self, lab: &mut Lab, c: &Change) -> anyhow::Result<()> {
+        self.on = self.on.and(c);
+        if let Some(s) = lab.one(&self.on, &Change::default())? {
+            self.now = s;
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Drafts {
+    free: Vec<Draft>,
+    gold: Vec<Draft>,
+    later: Vec<Draft>,
+    find: Vec<Draft>,
+}
+
 /// Search for the best plan. `req` is the request `a` was made from.
-pub fn think(_svc: &crate::service::Services, _req: &crate::assistant::Request, _a: &Analysis, _ctx: &Context) -> anyhow::Result<BrainPlan> {
-    anyhow::bail!("not implemented")
+pub fn think(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<BrainPlan> {
+    Ok(think_cases(svc, req, a, ctx)?.0)
+}
+/// Also returns what the engine was asked for the final numbers (`Bridge.evalPlan` cases: now, then after each step).
+pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+    let mut lab = Lab::new(svc, a)?;
+    let lab = &mut lab;
+    let none = Change::default();
+    let base = lab.one(&none, &none)?.ok_or_else(|| anyhow::anyhow!("PoB gave no numbers"))?;
+    let has_plan = a.plan.is_some() && a.divergence.as_ref().map_or(false, |d| d.class_match);
+    let skill = main_group(lab.you).and_then(|g| lab.you.groups[g].active()).map(|g| g.name.clone()).unwrap_or_else(|| "your main skill".into());
+    let mut st = State { on: none.clone(), now: base.clone() };
+    let mut out = Drafts::default();
+    let trace = std::env::var_os("POE2_TRACE").is_some();
+    let mark = |lab: &Lab, what: &str| {
+        if trace {
+            eprintln!("[brain] {what:<12} {:>7.0} ms {:>5} evals", lab.secs() * 1000.0, lab.evals);
+        }
+    };
+
+    plan_gems(lab, &mut st, &mut out, &skill)?;
+    mark(lab, "gems");
+    plan_wear(lab, a, ctx, &mut st, &mut out)?;
+    mark(lab, "owned items");
+    let mut tree = load_tree(lab, a, 9)?;
+    let unspent = ctx.unspent.clamp(0, 24) as usize;
+    plan_points(lab, &tree, &mut st, &mut out, unspent, has_plan, &skill)?;
+    mark(lab, "points");
+    plan_supports(lab, req, a, &mut st, &mut out)?;
+    mark(lab, "supports");
+    let alone = plan_respec_and_next(lab, &mut tree, ctx, &mut st, &mut out, unspent == 0, has_plan, &skill)?;
+    mark(lab, "respec, next");
+    plan_gear(lab, a, ctx, &st, &mut out)?;
+    mark(lab, "gear");
+
+    let (mut plan, cases) = assemble(lab, &base, out)?;
+    plan.insights = insights(a, &plan.now, &tree, &alone, &skill);
+    plan.evals = lab.evals;
+    plan.ms = lab.t0.elapsed().as_millis() as u64;
+    mark(lab, "done");
+    if trace {
+        eprintln!("[brain] longest engine call {:.0} ms", lab.longest_ms);
+    }
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), Arc::new(plan.clone())));
+    Ok((plan, cases))
+}
+
+/// Free: gem levels.
+fn plan_gems(lab: &mut Lab, st: &mut State, out: &mut Drafts, skill: &str) -> anyhow::Result<()> {
+    let (c, waits) = gem_levels(lab, &st.on, &st.now)?;
+    if c.levels.is_empty() {
+        return Ok(());
+    }
+    let you = lab.you;
+    let name = |k: &(usize, usize)| &you.groups[k.0].gems[k.1];
+    let main = main_group(you);
+    let mut ks: Vec<&(usize, usize)> = c.levels.keys().collect();
+    ks.sort_by_key(|k| (Some(k.0) != main, **k));
+    let mut how: Vec<String> = ks.iter().map(|k| format!("{}: level {:.0} → {:.0}", name(k).name, name(k).level, c.levels[*k])).collect();
+    how.extend(waits);
+    let n = ks.len();
+    let has_main = ks.iter().any(|k| Some(k.0) == main);
+    let why = if has_main && n > 1 { format!("You already meet the requirements, and {skill} is one of them.") } else { "You already meet the requirements.".to_string() };
+    let title = if n == 1 { format!("Level up {}", name(ks[0]).name) } else { format!("Level up {n} gems") };
+    let mut d = draft("gems", StepKind::Gems, Cost::Free, Tab::Skills, title, why, how, c.clone());
+    d.keep = has_main;
+    st.settle(lab, &c)?;
+    out.free.push(d);
+    Ok(())
+}
+
+/// Free: items you own.
+fn plan_wear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &mut State, out: &mut Drafts) -> anyhow::Result<()> {
+    for (slot, o, c) in wear(lab, &st.on, &st.now, a.level(), &ctx.owned)? {
+        let n = o.item.display_name();
+        let mut how = vec![match a.you().details.items.get(&slot) {
+            Some(x) => format!("Put on {n} ({}) instead of {}", o.item.base_name, x.summary.display_name()),
+            None => format!("Put on {n} ({}): that slot is empty", o.item.base_name),
+        }];
+        how.extend(gives_up(a, &slot));
+        let mut d = draft(format!("wear-{slot}"), StepKind::Wear, Cost::Free, Tab::Gear, format!("Wear the {} you already have", slot_word(&slot, Some(&o.item.ty))), String::new(), how, c.clone());
+        d.step.slot = Some(slot);
+        st.settle(lab, &c)?;
+        out.free.push(d);
+    }
+    Ok(())
+}
+
+/// Passives that can be taken with the next `n` points (the build's keystones included, other keystones not).
+fn near(t: &Tree, from: &HashSet<i64>, n: usize) -> HashSet<i64> {
+    let any: HashMap<i64, f64> = t.g.nodes.iter().filter(|x| !x.alloc && !x.free && (x.ty != "Keystone" || t.plan.contains(&x.id))).map(|x| (x.id, 0.0)).collect();
+    t.g.within(from, &any, n)
+}
+
+/// Free: points you can spend now.
+fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, unspent: usize, has_plan: bool, skill: &str) -> anyhow::Result<()> {
+    let mut left = unspent;
+    let mut off_build: Option<String> = None;
+    let mut order: Vec<i64> = vec![];
+    let mut change = Change::default();
+    let mut scores = Scores::default();
+    let start = st.now.clone();
+    let mut toward: Option<(String, usize)> = None;
+    // a few at a time: what's worth taking changes with what you took
+    while left > 0 && order.len() < 14 {
+        let n = left.min(7);
+        let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).copied().collect();
+        let look = if left <= 3 { left + 3 } else { n };
+        let s = score_passives(lab, &st.on, &st.now, tree, &near(tree, &from, look))?;
+        let mut sp = spend(lab, &st.on, &st.now, tree, &[], &s, has_plan, n, Aim::Most, 24)?;
+        if has_plan {
+            let any = spend(lab, &st.on, &st.now, tree, &[], &s, false, n, Aim::Most, 16)?;
+            sp = prefer_build(tree, sp, any, &st.now, &mut off_build);
+        }
+        scores.solo.extend(s.solo.clone());
+        scores.attr.extend(s.attr.clone());
+        // with few points, starting towards something good can beat using them up on small things
+        if look > n {
+            if let Some(big) = spend(lab, &st.on, &st.now, tree, &[], &s, has_plan, look, Aim::PerPoint, 18)?.filter(|b| b.order.len() > n) {
+                let v = sp.as_ref().map_or(0.0, |s| s.value);
+                if big.value / big.order.len() as f64 > 1.5 * v / n as f64 {
+                    let head = &big.order[..n];
+                    let c = Change::nodes(head, &[], &tree.g, &s.attr);
+                    if let Some(r) = lab.one(&st.on, &c)?.filter(|r| !breaks(r, &st.now)) {
+                        toward = goals(tree, &big.order, &s).into_iter().next().map(|g| (g, big.order.len() - n));
+                        order.extend(head);
+                        change = change.and(&c);
+                        st.on = st.on.and(&c);
+                        st.now = r;
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(sp) = sp else { break };
+        left -= sp.order.len().min(left);
+        order.extend(&sp.order);
+        change = change.and(&sp.change);
+        st.on = st.on.and(&sp.change);
+        st.now = sp.after;
+        if lab.secs() > SOFT_SECS {
+            break;
+        }
+    }
+    if order.is_empty() {
+        return Ok(());
+    }
+    let n = order.len();
+    let goal = goals(tree, &order, &scores);
+    let title = match &toward {
+        Some((g, _)) => format!("Spend {} toward {g}", points(n)),
+        None => format!("Spend {} on {}", points(n), names(&goal, 2)),
+    };
+    let mut d = points_draft(tree, &order, &scores, &change, &title, Cost::Free);
+    d.step.why = match &toward {
+        Some((g, more)) => format!("{g} is the best passive within reach for {skill}. It takes {} more.", points(*more)),
+        None => why_passives(tree, &order, &st.now, &start, has_plan, skill),
+    };
+    if toward.is_none() && unspent > n + 2 {
+        d.step.why += &format!(" The {} after that depend on these, so they come next.", points(unspent - n));
+    }
+    d.step.how.extend(off_build);
+    d.keep = true;
+    out.free.push(d);
+    Ok(())
+}
+
+/// Supports: free if it's only taking one out, otherwise something to get.
+fn plan_supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, st: &mut State, out: &mut Drafts) -> anyhow::Result<()> {
+    let Some(s) = supports(lab, req, a, &st.on, &st.now)? else { return Ok(()) };
+    let have: Vec<(&str, &str)> = lab.you.groups.iter().filter_map(|g| Some((g.active()?.name.as_str(), &g.gems))).flat_map(|(k, gs)| gs.iter().filter(|x| x.support).map(move |x| (x.name.as_str(), k))).collect();
+    let mut how: Vec<String> = vec![];
+    let mut rm = s.remove.iter();
+    for x in &s.add {
+        let get = match have.iter().find(|h| h.0 == x.name) {
+            Some((_, k)) => format!("yours is on {k}, so you need a second one"),
+            None if x.tier >= 1.0 => format!("you don't have it yet: cut it from a level {:.0} Uncut Support Gem", x.tier),
+            None => "you don't have it yet".into(),
+        };
+        how.push(match rm.next() {
+            Some((r, _)) => format!("Replace {r} with {} ({get})", x.name),
+            None => format!("Add {} to the empty socket ({get})", x.name),
+        });
+    }
+    how.extend(rm.map(|(r, _)| format!("Take out {r}")));
+    how.extend(s.add.iter().map(|x| format!("{}: {}", x.name, one_line(&x.lines))));
+    how.extend(s.remove.iter().filter_map(|(r, u)| u.as_ref().map(|u| format!("Without {r} you lose: {}", one_line(std::slice::from_ref(u))))));
+    let new: Vec<String> = s.add.iter().map(|x| x.name.clone()).collect();
+    let title = match (new.len(), s.remove.len()) {
+        (1, 1) => format!("Swap {} for {}", s.remove[0].0, new[0]),
+        (1, 0) => format!("Add {} to {}", new[0], s.skill),
+        _ => format!("Put {} on {}", list(&new), s.skill),
+    };
+    let why = format!("Of everything that fits the {} support socket{} on {} at your level, this measured best.", s.slots, if s.slots == 1 { "" } else { "s" }, s.skill);
+    if std::env::var_os("POE2_TRACE").is_some() {
+        eprintln!("[brain] supports not trusted: {}", s.left_out.iter().map(|x| format!("{} ({})", x.0, x.1)).collect::<Vec<_>>().join(", "));
+    }
+    let c = Change { supports: Some(s.gems), ..Default::default() };
+    st.settle(lab, &c)?;
+    out.find.push(draft("supports", StepKind::Supports, Cost::Find, Tab::Skills, title, why, how, c));
+    Ok(())
+}
+
+/// Gold: a respec that pays off. Then the points your next levels bring. Returns what each passive you have does alone.
+fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut State, out: &mut Drafts, next: bool, has_plan: bool, skill: &str) -> anyhow::Result<HashMap<i64, f64>> {
+    const AHEAD: usize = 5;
+    const FAR: usize = 8;
+    let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).copied().collect();
+    let mut s = score_passives(lab, &st.on, &st.now, tree, &near(tree, &from, if next { FAR } else { 6 }))?;
+    let (rs, alone) = respec(lab, &st.on, &st.now, tree, &s, has_plan)?;
+    if let Some(r) = rs {
+        let n = r.gone.len();
+        let g = goals(tree, &r.spent.order, &s);
+        let mut how = vec![format!("Refund {}", counted(tree, &r.gone))];
+        how.extend(take_lines(tree, &r.spent.order, &s));
+        let why = format!("The {} you'd refund do{} almost nothing for {skill} or for staying alive.", points(n), if n == 1 { "es" } else { "" });
+        let c = Change { remove: r.gone.clone(), ..r.spent.change.clone() };
+        let mut d = draft("respec", StepKind::Respec, Cost::Gold(ctx.gold_per_point * n as f64), Tab::Passives, format!("Move {} into {}", points(n), names(&g, 2)), why, how, c.clone());
+        d.step.nodes = r.spent.order.clone();
+        st.settle(lab, &c)?;
+        out.gold.push(d);
+        // some of what was in reach is taken, the rest is worth something else now
+        let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).filter(|i| !st.on.remove.contains(i)).copied().collect();
+        if next {
+            s = score_passives(lab, &st.on, &st.now, tree, &near(tree, &from, FAR))?;
+        }
+    }
+    if next {
+        let mut off_build = None;
+        let mut sp = spend(lab, &st.on, &st.now, tree, &[], &s, has_plan, FAR, Aim::PerPoint, 18)?;
+        if has_plan {
+            let any = spend(lab, &st.on, &st.now, tree, &[], &s, false, AHEAD, Aim::PerPoint, 12)?;
+            sp = prefer_build(tree, sp, any, &st.now, &mut off_build);
+        }
+        if let Some(sp) = sp {
+            let g = goals(tree, &sp.order, &s);
+            // something good a little further away: start towards it, and count only the points of this step
+            let far = sp.order.len().saturating_sub(AHEAD);
+            let (order, change, after) = if far > 0 {
+                let c = Change::nodes(&sp.order[..AHEAD], &[], &tree.g, &s.attr);
+                let r = lab.one(&st.on, &c)?.unwrap_or_else(|| st.now.clone());
+                (sp.order[..AHEAD].to_vec(), c, r)
+            } else {
+                (sp.order.clone(), sp.change.clone(), sp.after.clone())
+            };
+            let n = order.len();
+            let title = match (n, far) {
+                (1, 0) => format!("Put your next point into {}", g[0]),
+                (_, 0) => format!("Put your next {n} points into {}", names(&g, 2)),
+                _ => format!("Put your next {n} points toward {}", g[0]),
+            };
+            let mut d = points_draft(tree, &order, &s, &change, &title, Cost::Later);
+            d.step.why = why_passives(tree, &order, &after, &st.now, has_plan, skill);
+            if far > 0 {
+                d.step.why += &format!(" {} takes {} more after these; with it you'd have {}.", g[0], points(far), gain_words(&crate::assess::delta(&sp.after, &st.now)));
+            }
+            d.step.how.extend(off_build);
+            st.settle(lab, &change)?;
+            out.later.push(d);
+        }
+    }
+    Ok(alone)
+}
+
+/// To find: gear.
+fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut Drafts) -> anyhow::Result<()> {
+    for (slot, t, c) in gear(lab, &st.on, &st.now, a, 4)? {
+        let mut how = vec![];
+        let ty = match &t {
+            Target::Rare(i, want) => {
+                how.push(format!("Look for {} with these, most useful first:", if i.base.n.ends_with('s') { i.base.n.clone() } else { article(&i.base.n) }));
+                how.extend(want.iter().cloned());
+                i.base.ty.clone()
+            }
+            Target::Unique(u) => {
+                how.push(if ctx.ssf { format!("Keep an eye out for {} ({})", u.display_name(), u.base_name) } else { format!("Buy {} ({})", u.display_name(), u.base_name) });
+                u.ty.clone()
+            }
+        };
+        how.extend(gives_up(a, &slot));
+        let word = slot_word(&slot, Some(&ty));
+        let title = match &t {
+            Target::Unique(u) => format!("Get {}, your build's {word}", u.display_name()),
+            _ if a.you().details.items.contains_key(&slot) => format!("Find {} {word}", if plural(&word) { "better" } else { "a better" }),
+            _ => format!("Find {}", if plural(&word) { word.clone() } else { article(&word) }),
+        };
+        let mut d = draft(format!("gear-{slot}"), StepKind::Gear, Cost::Find, Tab::Gear, title, String::new(), how, c);
+        d.step.slot = Some(slot);
+        out.find.push(d);
+    }
+    Ok(())
+}
+
+/// Free and to-find steps don't depend on each other: the most useful first. Then the whole sequence is measured once
+/// more from scratch, so every gain is on top of the steps before it.
+fn assemble(lab: &mut Lab, base: &Stats, d: Drafts) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+    let none = Change::default();
+    let mut on = none.clone();
+    let mut now = base.clone();
+    let mut drafts: Vec<Draft> = vec![];
+    for (mut group, sort, max) in [(d.free, true, 5), (d.gold, false, 1), (d.later, false, 1), (d.find, true, 4)] {
+        let mut took = 0;
+        while !group.is_empty() && took < max {
+            let res = lab.measure(&on, &group.iter().map(|d| d.change.clone()).collect::<Vec<_>>())?;
+            let v = res.into_iter().enumerate().filter_map(|(i, r)| r.filter(|r| !breaks(r, &now)).map(|r| (i, worth(&r, &now), r)));
+            // (without sorting the group has one step)
+            let top = if sort { v.max_by(|x, y| x.1.total_cmp(&y.1).then(y.0.cmp(&x.0))) } else { v.into_iter().next() };
+            let Some((i, gain, r)) = top else { break };
+            let d = group.remove(i);
+            if gain >= 0.01 || (gain > -0.005 && (d.keep || fixes(&r, &now))) {
+                on = on.and(&d.change);
+                now = r;
+                drafts.push(d);
+                took += 1;
+            }
+        }
+    }
+    let mut cum = vec![none.clone()];
+    for d in &drafts {
+        cum.push(cum.last().unwrap().and(&d.change));
+    }
+    let mut res = lab.measure(&none, &cum)?.into_iter();
+    let now = res.next().flatten().unwrap_or_else(|| base.clone());
+    let mut plan = BrainPlan { free: now.clone(), now: now.clone(), ..Default::default() };
+    let mut before = now;
+    for (d, r) in drafts.into_iter().zip(res) {
+        let mut s = d.step;
+        let r = r.ok_or_else(|| anyhow::anyhow!("step {} can't be measured", s.id))?;
+        s.gain = crate::assess::delta(&r, &before);
+        if s.why.is_empty() {
+            s.why = why_gear(&r, &before);
+        }
+        if s.cost == Cost::Free {
+            plan.free = r.clone();
+        }
+        s.after = r.clone();
+        before = r;
+        plan.steps.push(s);
+    }
+    plan.full = before;
+    Ok((plan, cum.iter().map(|c| c.json(lab.you, None)).collect()))
+}
+
+/// The build's best against the best of the whole tree: stay with the build unless it has nothing; say when something
+/// else is clearly stronger right now.
+fn prefer_build(t: &Tree, build: Option<Spent>, any: Option<Spent>, now: &Stats, note: &mut Option<String>) -> Option<Spent> {
+    let Some(any) = any else { return build };
+    let Some(build) = build.filter(|b| b.value >= 0.01 && b.order.iter().any(|i| t.plan.contains(i))) else {
+        return Some(any);
+    };
+    let rate = |s: &Spent| s.value / s.order.len() as f64;
+    if rate(&any) > 1.4 * rate(&build) && any.value > build.value + 0.03 {
+        let off = any.order.iter().filter(|i| !t.plan.contains(i)).filter_map(|i| t.g.get(*i)).filter(|n| n.ty == "Notable").last();
+        if let Some(n) = off {
+            *note = Some(format!("Stronger right now, but not in your build: {} ({} for {}). You'd refund it later.", n.name, points(any.order.len()), gain_words(&crate::assess::delta(&any.after, now))));
+        }
+    }
+    Some(build)
+}
+
+// ───────── words ─────────
+
+fn points(n: usize) -> String {
+    format!("{n} point{}", if n == 1 { "" } else { "s" })
+}
+fn names(x: &[String], max: usize) -> String {
+    list(&x.iter().take(max).cloned().collect::<Vec<_>>())
+}
+/// "+12% damage and +5% tankiness"
+fn gain_words(d: &Delta) -> String {
+    let (good, _) = crate::assess::phrases(d, false);
+    if good.is_empty() { "a little".into() } else { list(&good) }
+}
+fn one_line(l: &[String]) -> String {
+    l.iter().map(|x| x.replace('\n', " ")).collect::<Vec<_>>().join("; ")
+}
+fn plural(w: &str) -> bool {
+    w == "boots" || w == "gloves"
+}
+/// What to call the item in a slot: "crossbow", "ring", "boots"
+fn slot_word(slot: &str, ty: Option<&str>) -> String {
+    match slot {
+        "Ring 1" | "Ring 2" => "ring".into(),
+        "Weapon 1" | "Weapon 2" => ty.filter(|t| !t.is_empty()).map(|t| t.to_lowercase()).unwrap_or_else(|| "weapon".into()),
+        s => s.to_lowercase(),
+    }
+}
+/// The passives a set is about: the notables worth most, or the best small one.
+fn goals(t: &Tree, order: &[i64], s: &Scores) -> Vec<String> {
+    let v = |i: &i64| s.solo.get(i).copied().unwrap_or(0.0);
+    let mut big: Vec<&i64> = order.iter().filter(|i| t.g.get(**i).map_or(false, |n| n.ty == "Notable" || n.ty == "Keystone")).collect();
+    big.sort_by(|a, b| v(b).total_cmp(&v(a)));
+    if big.len() > 1 {
+        let top = v(big[0]);
+        big.retain(|i| v(i) > top * 0.15);
+    }
+    if big.is_empty() {
+        big = order.iter().max_by(|a, b| v(a).total_cmp(&v(b))).into_iter().collect();
+    }
+    let mut out: Vec<String> = vec![];
+    for n in big.iter().filter_map(|i| t.g.get(**i)) {
+        if !out.contains(&n.name) {
+            out.push(n.name.clone());
+        }
+    }
+    out
+}
+/// A passive's lines in one; a line that starts in lower case continues the one before.
+fn stats_text(sd: &[String]) -> String {
+    let mut out = String::new();
+    for l in sd {
+        if !out.is_empty() {
+            out += if l.starts_with(|c: char| c.is_lowercase()) { " " } else { "; " };
+        }
+        out += l;
+    }
+    out
+}
+/// "Stun Threshold ×3 and Armour"
+fn counted(t: &Tree, ids: &[i64]) -> String {
+    let mut c: Vec<(String, usize)> = vec![];
+    for n in ids.iter().filter_map(|i| t.g.get(*i)) {
+        match c.iter_mut().find(|x| x.0 == n.name) {
+            Some(x) => x.1 += 1,
+            None => c.push((n.name.clone(), 1)),
+        }
+    }
+    list(&c.into_iter().map(|(n, k)| if k > 1 { format!("{n} ×{k}") } else { n }).collect::<Vec<_>>())
+}
+/// One instruction per passive, in order; neighbours with the same name together.
+fn take_lines(t: &Tree, order: &[i64], s: &Scores) -> Vec<String> {
+    let mut out: Vec<(String, usize)> = vec![];
+    for n in order.iter().filter_map(|i| t.g.get(*i)) {
+        let text = if n.attr {
+            format!("Take the attribute passive and choose {}", s.attr.get(&n.id).copied().unwrap_or("Strength"))
+        } else if n.ty == "Notable" || n.ty == "Keystone" {
+            format!("Take {} ({})", n.name, stats_text(&n.sd))
+        } else {
+            format!("Take {}", n.name)
+        };
+        match out.last_mut().filter(|l| l.0 == text) {
+            Some(l) => l.1 += 1,
+            None => out.push((text, 1)),
+        }
+    }
+    out.into_iter().map(|(x, k)| if k > 1 { format!("{x} ×{k}") } else { x }).collect()
+}
+fn points_draft(t: &Tree, order: &[i64], s: &Scores, c: &Change, title: &str, cost: Cost) -> Draft {
+    let mut d = draft("points", StepKind::Points, cost, Tab::Passives, title.into(), String::new(), take_lines(t, order, s), c.clone());
+    d.step.nodes = order.to_vec();
+    d
+}
+fn why_passives(t: &Tree, order: &[i64], after: &Stats, before: &Stats, has_plan: bool, skill: &str) -> String {
+    let d = crate::assess::delta(after, before);
+    let what = if d.dps_pct >= d.ehp_pct { format!("the biggest gain for {skill}") } else { "the biggest gain in staying alive".to_string() };
+    let on = order.iter().filter(|i| t.plan.contains(i)).count();
+    if has_plan && on == order.len() {
+        format!("All of it is in your build, and it's {what} within reach.")
+    } else if has_plan && on == 0 {
+        format!("Your build has nothing useful this close. This is {what} within reach for now.")
+    } else if has_plan {
+        format!("It leads to your build's passives and is {what} within reach.")
+    } else {
+        format!("It's {what} within reach.")
+    }
+}
+fn why_gear(after: &Stats, before: &Stats) -> String {
+    let d = crate::assess::delta(after, before);
+    let res: Vec<String> = ["Fire", "Cold", "Lightning"].iter().map(|e| (e.to_lowercase(), before.g(&format!("{e}Resist")), after.g(&format!("{e}Resist")))).filter(|x| x.2 >= x.1 + 5.0).map(|x| format!("{} from {:.0}% to {:.0}%", x.0, x.1, x.2)).collect();
+    if d.dps_pct >= 10.0 && d.dps_pct > d.ehp_pct {
+        format!("Your damage goes up by {:.0}%.", d.dps_pct)
+    } else if !res.is_empty() {
+        format!("It raises resistances you're short of: {}.", list(&res))
+    } else if d.life >= 10.0 {
+        format!("It gives you {:.0} more life.", d.life)
+    } else if d.ehp_pct > 1.0 {
+        format!("You'd survive about {:.0}% more damage.", d.ehp_pct)
+    } else if d.ms_pct >= 1.0 {
+        format!("You'd move {:.0}% faster.", d.ms_pct)
+    } else {
+        "It's a small step up in several ways.".into()
+    }
+}
+/// Skills that go with the item in a slot when it's replaced.
+fn gives_up(a: &Analysis, slot: &str) -> Option<String> {
+    let u = a.unique_mods.as_ref()?.slots.get(slot)?;
+    (!u.skills.is_empty()).then(|| format!("You give up {}, which comes from {}", list(&u.skills), u.name))
+}
+
+// ───────── what holds you back ─────────
+
+/// Up to three measured observations, the most important first.
+fn insights(a: &Analysis, s: &Stats, t: &Tree, alone: &HashMap<i64, f64>, skill: &str) -> Vec<Insight> {
+    let mut out: Vec<(f64, Insight)> = vec![];
+    let mut say = |w: f64, title: String, text: String| out.push((w, Insight { title, text }));
+    let n0 = |x: f64| crate::assess::fmt_num(Some(x), 0);
+
+    // resistances: how much of an elemental hit gets through
+    let res = ["Fire", "Cold", "Lightning"].map(|e| (e.to_lowercase(), s.g(&format!("{e}Resist"))));
+    let low = res.iter().min_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+    if low.1 < 60.0 {
+        let all = res.iter().all(|r| r.1 < low.1 + 15.0);
+        say(
+            (75.0 - low.1) / 75.0,
+            if all { "Your elemental resistances are your weak spot".into() } else { format!("Your {} resistance is your weak spot", low.0) },
+            if low.1 >= 0.5 {
+                format!("At {:.0}% {} resistance, {:.0} of every 100 {} damage gets through. At the 75% cap it would be 25.", low.1, low.0, 100.0 - low.1, low.0)
+            } else {
+                format!("At {:.0}% {} resistance nothing is held back. At the 75% cap only a quarter of the {} damage would get through.", low.1, low.0, low.0)
+            },
+        );
+    } else {
+        let hits = ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|e| (e.to_lowercase(), s.g(&format!("{e}MaximumHitTaken"))));
+        let min = hits.iter().filter(|h| h.1 > 0.0).min_by(|x, y| x.1.total_cmp(&y.1));
+        let next = hits.iter().filter(|h| h.1 > 0.0 && Some(*h) != min).min_by(|x, y| x.1.total_cmp(&y.1));
+        if let (Some(m), Some(x)) = (min, next) {
+            if m.1 < x.1 * 0.8 {
+                say(0.45 * (1.0 - m.1 / x.1) + 0.2, format!("{} hits are your weak spot", crate::assess::cap(&m.0)), format!("The biggest {} hit you survive is {}. For every other kind it's at least {}.", m.0, n0(m.1), n0(x.1)));
+            }
+        }
+    }
+
+    // passives that do nothing measurable (attribute passives and links to something useful are fine)
+    let leads = |i: &i64| {
+        let b = t.g.dependents(&t.alloc, &HashSet::from([*i]));
+        b.iter().any(|x| alone.get(x).copied().unwrap_or(0.0) > 5e-4 || t.g.get(*x).map_or(true, |n| n.ty == "Socket"))
+    };
+    let mut dead: Vec<i64> = alone.iter().filter(|x| x.1.abs() < 5e-4).map(|x| *x.0).filter(|i| t.g.get(*i).map_or(false, |n| !n.attr && n.ty != "Socket") && !leads(i)).collect();
+    dead.sort_unstable();
+    let spent = alone.len();
+    if dead.len() >= 3 {
+        let k = dead.len();
+        say(0.3 + 0.8 * k as f64 / spent as f64, format!("{k} of your {spent} passive points do nothing for {skill}"), format!("Without {} your damage and tankiness would be exactly the same.", counted(t, &dead)));
+    }
+
+    if let Some(c) = &a.combat {
+        let d0 = crate::combat::dps_of(&c.base);
+        // misses
+        let hit = s.g("HitChance");
+        if c.profile.flag("attack") && hit > 0.0 && hit < 90.0 {
+            say(0.35 + (90.0 - hit) / 60.0, format!("You miss {:.0} of every 100 attacks", 100.0 - hit), format!("Hitting every time would mean {:.0}% more damage. Look for accuracy on gloves, rings and your weapon.", (100.0 / hit - 1.0) * 100.0));
+        }
+        // crit against the best stat, both as a good roll at this level
+        let sv = crate::assess::stat_values(a);
+        let best = sv.iter().filter(|x| !x.0.line.contains("Critical")).max_by(|x, y| x.1.dps_pct.total_cmp(&y.1.dps_pct));
+        let crit = sv.iter().find(|x| x.0.line.contains("Critical Damage"));
+        if let (Some(b), Some(k)) = (best, crit) {
+            if b.1.dps_pct >= 3.0 && k.1.dps_pct < b.1.dps_pct * 0.4 && s.g("CritChance") < 25.0 {
+                say(0.3, "Critical hits aren't worth chasing yet".into(), format!("You crit {:.0}% of the time, so {} gives you {:.1}% more damage. {} gives {:.0}%.", s.g("CritChance"), k.0.roll_text, k.1.dps_pct, b.0.roll_text, b.1.dps_pct));
+            }
+        }
+        // damage that depends on a situation
+        let dep = c.situations.iter().filter(|x| x.on && x.your_build && !x.var.contains("Recently")).filter_map(|x| Some((x, crate::combat::dps_of(x.flipped.as_ref()?)))).min_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((x, d)) = dep.filter(|x| d0 > 0.0 && x.1 < d0 * 0.85) {
+            let what = x.var.trim_start_matches("conditionEnemy").to_lowercase();
+            say(0.25 + 0.5 * (1.0 - d / d0), format!("You hit {what} enemies much harder"), format!("You do {} damage per second to {what} enemies and {} to others.", n0(d0), n0(d)));
+        }
+        // bosses
+        let (cl, bo) = (crate::combat::dps_of(&c.clear), crate::combat::dps_of(&c.boss));
+        if cl > 0.0 && bo > 0.0 && bo < cl * 0.65 {
+            say(0.25 + 0.4 * (1.0 - bo / cl), "Bosses will feel much tougher".into(), format!("Your damage drops from {} to {} on a boss.", n0(cl), n0(bo)));
+        }
+        // mana
+        let secs = mana_lasts(s);
+        if secs < 12.0 {
+            say(0.3 + (12.0 - secs) / 20.0, "You run out of mana quickly".into(), format!("{skill} uses {} mana a second and you get {} back, so a full pool lasts {secs:.0} seconds.", n0(s.g("ManaCost") * s.g("Speed")), n0(s.g("ManaRegenRecovery"))));
+        }
+    }
+    out.sort_by(|x, y| y.0.total_cmp(&x.0));
+    out.into_iter().take(3).map(|x| x.1).collect()
 }
 
 /// A made-up plan for looking at the UI (POE2_DEMO_PLAN=1, `shots` builds only).
 #[cfg(feature = "shots")]
 pub fn demo(a: &Analysis) -> BrainPlan {
-    use crate::assess::{delta, Tab};
+    use crate::assess::delta;
     let now = a.you().state.stats.clone();
     let scaled = |s: &Stats, d: f64, e: f64| {
         let mut t = s.clone();
