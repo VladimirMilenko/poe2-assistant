@@ -227,6 +227,9 @@ impl MainView {
                     .when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why))))
                     .when(st.kind == StepKind::Wear, |d| d.children((!st.how.is_empty()).then(|| how_lines(&st.how, false)))),
             );
+        } else if let Some(st) = s.brain.iter().flat_map(|p| p.steps.iter()).find(|x| x.kind == StepKind::Wear && x.slot.as_deref() == Some(slot)) {
+            // a later step: what to wear, without the numbers (they count after the steps before it)
+            d = d.child(col().gap(px(S4)).child(body(sentences(&st.title))).children((!st.how.is_empty()).then(|| how_lines(&st.how, false))));
         }
         match s.slot_finds.get(slot) {
             Some(Err(e)) => d = d.child(note(Tone::Orange, sentences(e))),

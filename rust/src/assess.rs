@@ -394,8 +394,8 @@ pub fn cap(s: &str) -> String {
 }
 /// "+(40-59) to maximum Life" → "+40–59 to maximum Life"
 pub fn tidy(t: &str) -> String {
-    let re = regex::Regex::new(r"\(([\d.]+)-([\d.]+)\)").unwrap();
-    re.replace_all(t, "$1–$2").into_owned()
+    static RANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\(([\d.]+)-([\d.]+)\)").unwrap());
+    RANGE.replace_all(t, "$1–$2").into_owned()
 }
 
 pub fn build_advice(a: &Analysis) -> Vec<Advice> {
