@@ -40,6 +40,12 @@ pub struct Track {
     at: i64,
     pub declined: Vec<Declined>,
     last: Option<Last>,
+    /// in maps: the plan for the other way (`maps::Choice`), if it was on screen for this same character, too
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other: Option<Last>,
+    /// a pasted character has no name to keep its choice in maps under (`road::Trail::choice`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<crate::maps::Choice>,
     /// newest first
     pub results: Vec<Outcome>,
 }
@@ -52,6 +58,9 @@ pub struct Last {
     /// slot → item text
     worn: BTreeMap<String, String>,
     asks: Vec<Ask>,
+    /// what it was made for, in maps
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maps: Option<crate::maps::Maps>,
 }
 
 /// One step of a plan: what it changes, from what, and what it promised.
@@ -144,7 +153,10 @@ impl Memory {
         let same = self.tracks.iter().position(|t| t.who == who && t.build == build && t.pasted == pasted);
         let grown = || self.tracks.iter().position(|t| pasted && t.pasted && t.build == build && t.class == class && t.last.as_ref().map_or(false, |l| l.grew_into(&you.details)));
         let i = same.or_else(grown).unwrap_or_else(|| {
-            self.tracks.push(Track { id: hash(&format!("{who}\n{build}\n{now}")), build, class, pasted, ..Default::default() });
+            // (the same one with another target build chose already)
+            let known = |t: &&Track| pasted && t.pasted && (t.who == who || t.class == class && t.last.as_ref().map_or(false, |l| l.grew_into(&you.details)));
+            let choice = self.tracks.iter().find(known).and_then(|t| t.choice);
+            self.tracks.push(Track { id: hash(&format!("{who}\n{build}\n{now}")), build, class, pasted, choice, ..Default::default() });
             self.tracks.len() - 1
         });
         let t = &mut self.tracks[i];
@@ -154,6 +166,15 @@ impl Memory {
         self.tracks.sort_by_key(|t| std::cmp::Reverse(t.at));
         self.tracks.truncate(TRACKS);
         id
+    }
+    /// What a pasted character chose in maps. `now`: what is chosen at the moment, which is its own if no other one was pasted yet.
+    pub fn choice_of(&mut self, id: &str, now: Option<crate::maps::Choice>) -> Option<crate::maps::Choice> {
+        let first = self.tracks.iter().filter(|t| t.pasted).count() == 1;
+        let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) else { return now };
+        if first && t.choice.is_none() {
+            t.choice = now;
+        }
+        t.choice
     }
     pub fn get(&self, id: Option<&str>) -> Option<&Track> {
         self.tracks.iter().find(|t| Some(t.id.as_str()) == id)
@@ -167,6 +188,10 @@ impl Last {
     fn grew_into(&self, d: &Details) -> bool {
         let kept = self.nodes.iter().filter(|n| d.node_ids.contains(n)).count();
         d.level >= self.level && !self.nodes.is_empty() && kept * 5 >= self.nodes.len() * 4
+    }
+    /// Nothing changed on the character that a step could be about.
+    fn still(&self, d: &Details) -> bool {
+        self.nodes == d.node_ids && self.worn == worn(d)
     }
 }
 impl Track {
@@ -201,8 +226,18 @@ impl Track {
             }
         }
         self.results.truncate(RESULTS);
-        self.last = Some(Last { level: a.level(), nodes: you.node_ids.clone(), worn: worn(you), asks });
+        self.other = self.other.take().filter(|l| l.still(you));
+        self.last = Some(Last { level: a.level(), nodes: you.node_ids.clone(), worn: worn(you), asks, maps: p.maps });
     }
+    /// The plan for the other way is on screen now. What was done just before counts for the one that was: both are kept until the
+    /// character changes.
+    pub fn switch(&mut self, a: &Analysis, p: &BrainPlan, now: i64) {
+        let was = self.last.take();
+        self.last = self.other.take();
+        self.keep(a, p, vec![], now);
+        self.other = was;
+    }
+    #[cfg(test)]
     pub fn last(&self) -> Option<Last> {
         self.last.clone()
     }
@@ -377,15 +412,37 @@ impl Last {
 /// What came of looking at one promise again.
 pub struct News {
     key: String,
+    /// what it's about: the slot, or else the step
+    of: String,
     done: usize,
+    /// of all of it
+    share: f64,
     outcome: Option<Outcome>,
+}
+/// How the steps done on `a` turned out. In maps you may have followed the plan for either way before the app saw it: a step counts
+/// for the promise it fits best.
+pub fn judge_all(svc: &crate::service::Services, a: &Analysis, t: &Track) -> anyhow::Result<Vec<News>> {
+    let of = |l: &Option<Last>| l.as_ref().map_or(Ok(vec![]), |l| judge(svc, a, l));
+    Ok(fitting(of(&t.last)?, of(&t.other)?))
+}
+fn fitting(mut news: Vec<News>, others: Vec<News>) -> Vec<News> {
+    let fit = |n: &News| n.outcome.as_ref().map_or(-1.0, |o| o.fit.unwrap_or(n.share).min(1.0));
+    for o in others {
+        match news.iter_mut().find(|n| n.of == o.of) {
+            // (the promise of the plan on screen is told as well, so it isn't looked at again)
+            Some(n) if fit(&o) > fit(n) => n.outcome = o.outcome,
+            Some(_) => {}
+            None => news.push(o),
+        }
+    }
+    news
 }
 
 /// Which steps of the last plan were done on `a`, and what they gave. Needs the engine only when something was.
 pub fn judge(svc: &crate::service::Services, a: &Analysis, last: &Last) -> anyhow::Result<Vec<News>> {
     let you = &a.you().details;
     // (in maps a step may have been for a resistance)
-    let _maps = crate::maps::aim(a.maps);
+    let _maps = crate::maps::aim(last.maps.or(a.maps));
     crate::maps::look(&a.you().state.stats);
     let found = last.done(you);
     // half of it is worth a word; a refund without the new points isn't finished, only worse
@@ -420,7 +477,8 @@ pub fn judge(svc: &crate::service::Services, a: &Analysis, last: &Last) -> anyho
             let text = tell(x, &look)?;
             Some(Outcome { key: x.key(), title: short(&x.title), text, fit: fit.map(|f| f.min(1.5)), ..Default::default() })
         });
-        out.push(News { key: x.key(), done: p.done, outcome });
+        let of = x.items.iter().find(|i| !i.1.is_empty()).map_or(&x.id, |i| i.0).clone();
+        out.push(News { key: x.key(), of, done: p.done, share: p.done as f64 / p.of.max(1) as f64, outcome });
     }
     Ok(out)
 }
@@ -554,7 +612,7 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, a: &Analysis, ctx
         Err(e) => check(false, format!("no plan with a correction: {e:#}")),
     }
     let you = &a.you().details;
-    let last = Last { level: a.level(), nodes: you.node_ids.clone(), worn: worn(you), asks: p.asks.clone() };
+    let last = Last { level: a.level(), nodes: you.node_ids.clone(), worn: worn(you), asks: p.asks.clone(), maps: p.maps };
     let key = a.key.as_deref().unwrap_or("");
     for x in p.asks.iter().filter(|x| x.can_be_judged()) {
         let mut groups: BTreeMap<String, Vec<Gem>> = BTreeMap::new();
@@ -763,13 +821,60 @@ mod tests {
         // two more, reported, then the last one
         d.node_ids.extend([12, 13]);
         let key = a.key();
-        let told = News { key: key.clone(), done: 3, outcome: Some(Outcome { key: key.clone(), text: "3 of 4".into(), ..Default::default() }) };
+        let told = News { key: key.clone(), of: String::new(), done: 3, share: 0.75, outcome: Some(Outcome { key: key.clone(), text: "3 of 4".into(), ..Default::default() }) };
         t.keep(&analysis(d.clone()), &plan(ask(&[14])), vec![told], 3);
         assert_eq!((t.last().unwrap().asks[0].told, t.results.len()), (3, 1));
         d.node_ids.push(14);
-        let all = News { key: key.clone(), done: 4, outcome: Some(Outcome { key, text: "all".into(), ..Default::default() }) };
+        let all = News { key: key.clone(), of: String::new(), done: 4, share: 1.0, outcome: Some(Outcome { key, text: "all".into(), ..Default::default() }) };
         t.keep(&analysis(d), &plan(ask(&[20])), vec![all], 4);
         assert_eq!((t.last().unwrap().asks[0].since, t.results.len(), t.results[0].text.as_str()), (4, 1, "all"));
+    }
+    #[test]
+    fn switching_ways_keeps_what_both_promised() {
+        let mut t = Track::default();
+        let plan = |id: &str| BrainPlan { asks: vec![gear("Ring 1", "Rarity: RARE\nLeft\nRing", id)], ..Default::default() };
+        let ids = |t: &Track| [&t.last, &t.other].map(|l| l.as_ref().map(|l| l.asks[0].about[0].id.clone()).unwrap_or_default());
+        t.keep(&analysis(who()), &plan("gear-res"), vec![], 1);
+        t.switch(&analysis(who()), &plan("gear-dmg"), 2);
+        assert_eq!(ids(&t), ["gear-dmg", "gear-res"]);
+        // back again: the first promise is still the first
+        t.switch(&analysis(who()), &plan("gear-res"), 3);
+        assert_eq!((ids(&t), t.last().unwrap().asks[0].since), (["gear-res".to_string(), "gear-dmg".to_string()], 1));
+        // planned again for the same character, then for one that wears something new
+        t.keep(&analysis(who()), &plan("gear-res"), vec![], 4);
+        assert_eq!(ids(&t)[1], "gear-dmg");
+        let mut d = who();
+        d.items.insert("Ring 1".into(), item("Rarity: RARE\nNew\nRing"));
+        t.keep(&analysis(d), &plan("gear-res"), vec![], 5);
+        assert_eq!(ids(&t)[1], "");
+    }
+    #[test]
+    fn a_find_counts_for_the_promise_it_fits() {
+        let news = |key: &str, of: &str, fit: Option<Option<f64>>| News { key: key.into(), of: of.into(), done: 1, share: 1.0, outcome: fit.map(|fit| Outcome { key: key.into(), fit, ..Default::default() }) };
+        let told = |a: Vec<News>, b: Vec<News>| fitting(a, b).into_iter().map(|n| (n.key, n.outcome.map(|o| o.key).unwrap_or_default())).collect::<Vec<_>>();
+        let is = |v: &[(&str, &str)]| v.iter().map(|x| (x.0.to_string(), x.1.to_string())).collect::<Vec<_>>();
+        // the ring is exactly what the other plan asked for
+        assert_eq!(told(vec![news("a", "Ring 1", Some(Some(0.46)))], vec![news("b", "Ring 1", Some(Some(1.0)))]), is(&[("a", "b")]));
+        assert_eq!(told(vec![news("a", "Ring 1", Some(Some(1.2)))], vec![news("b", "Ring 1", Some(Some(1.0)))]), is(&[("a", "a")]));
+        // only one of them had anything to say, or anything about it
+        assert_eq!(told(vec![news("a", "Boots", None)], vec![news("b", "Boots", Some(Some(0.3))), news("c", "Belt", Some(None))]), is(&[("a", "b"), ("c", "c")]));
+    }
+    #[test]
+    fn a_pasted_character_keeps_its_own_choice() {
+        use crate::maps::Choice::*;
+        let mut m = Memory::default();
+        let paste = |t: &str, plan: &str| Request { plan: plan.into(), character: t.into(), ..Default::default() };
+        let one = m.track_for(&paste("code 1", "build"), &analysis(who()), 1);
+        assert_eq!(m.choice_of(&one, Some(Damage)), Some(Damage));
+        m.get_mut(Some(&one)).unwrap().keep(&analysis(who()), &BrainPlan::default(), vec![], 1);
+        // someone else is asked, and the first one isn't again, with another build either
+        let other = Details { level: 40.0, node_ids: (50..=80).collect(), ..who() };
+        let two = m.track_for(&paste("code 2", "build"), &analysis(other), 2);
+        assert_eq!(m.choice_of(&two, Some(Damage)), None);
+        m.get_mut(Some(&two)).unwrap().choice = Some(Resistances);
+        assert_eq!((m.choice_of(&one, Some(Resistances)), m.choice_of(&two, None)), (Some(Damage), Some(Resistances)));
+        let later = m.track_for(&paste("code 1", "build 2"), &analysis(who()), 3);
+        assert_eq!(m.choice_of(&later, None), Some(Damage));
     }
     #[test]
     fn what_a_result_says() {

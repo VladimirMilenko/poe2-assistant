@@ -33,7 +33,7 @@ pub struct MainView {
     /// the row a click elsewhere leads to: brought to the top of its page the next time it's drawn
     target: Option<(Tab, String)>,
     /// Home's choice between resistances and damage as it was drawn last (rows, or one line), and since when
-    pub(super) way_shown: (Option<bool>, std::time::Instant),
+    pub(super) way_shown: (Option<(bool, bool)>, std::time::Instant),
     /// the check the paste field shows (`Store::check_no`)
     pasted_no: u64,
 }

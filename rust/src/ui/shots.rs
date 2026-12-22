@@ -39,7 +39,7 @@ pub fn choice() -> Option<super::boss::MapChoice> {
         "way-damage" => (Some(Choice::Damage), false),
         _ => return None,
     };
-    Some(super::boss::MapChoice { chosen, open, both: (state != "way-soon").then_some(Outcomes { resistances, damage }) })
+    Some(super::boss::MapChoice { chosen, open, shown: Some(damage.clone()), both: (state != "way-soon").then_some(Outcomes { resistances, damage, now: (439.0, 1736.0) }), failed: false })
 }
 
 fn arg(name: &str) -> Option<String> {

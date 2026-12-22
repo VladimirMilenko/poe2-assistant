@@ -287,7 +287,7 @@ struct Held {
     /// `Request::loads`
     who: String,
     /// the analyses made of it: with another way to plan in maps (`Request::maps`) it's still the same character
-    keys: Vec<String>,
+    made: Vec<Arc<Analysis>>,
     /// the run of the engine it was loaded into (`PobEngine::run_id`)
     run: u64,
 }
@@ -323,7 +323,7 @@ impl Assistant {
     /// Does PoB still hold the character analysed under `key`? Not after another analysis, and not after the engine stopped:
     /// the next call starts a new one, and that one knows nobody.
     fn holds(&self, key: &str) -> bool {
-        self.held.lock().unwrap().as_ref().map_or(false, |h| h.keys.iter().any(|k| k == key) && self.pob.run_id() == Some(h.run))
+        self.held.lock().unwrap().as_ref().map_or(false, |h| h.made.iter().any(|a| a.key.as_deref() == Some(key)) && self.pob.run_id() == Some(h.run))
     }
     /// Does PoB hold the character `p` is about, whatever it's planned for?
     fn holds_who(&self, p: &Request) -> bool {
@@ -351,23 +351,30 @@ impl Assistant {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let last = self.last.lock().unwrap().clone().filter(|_| self.holds_who(p));
         if let Some(last) = last {
-            if last.key == Some(p.key()) {
+            let key = Some(p.key());
+            if last.key == key {
                 return Ok(last);
             }
-            let a = Arc::new(self.for_other_maps(&last, p, &|slots| self.pob.call("evaluateSlots", slots))?);
-            self.remember(p.key());
+            let known = self.held.lock().unwrap().as_ref().and_then(|h| h.made.iter().find(|a| a.key == key).cloned());
+            let a = match known {
+                Some(a) => a,
+                None => Arc::new(self.for_other_maps(&last, p, &|slots| self.pob.call("evaluateSlots", slots))?),
+            };
+            self.remember(&a);
             *self.last.lock().unwrap() = Some(a.clone());
             return Ok(a);
         }
-        let a = Arc::new(self.run_analysis(p)?);
-        Ok(a)
+        self.run_analysis(p)
     }
 
-    /// The analysis of the same character for another `Request::maps`, while the last one stays the last one. Nothing is loaded:
-    /// PoB answers for both from then on. An item check never waits for more than one slot. None: PoB holds something else by now.
-    pub fn analyze_aside(&self, shown: &Request, p: &Request) -> Result<Option<Arc<Analysis>>> {
-        let key = shown.key();
-        let Some(last) = self.last.lock().unwrap().clone().filter(|a| a.key.as_ref() == Some(&key) && self.holds_who(p)) else { return Ok(None) };
+    /// The analysis of the character of `shown` for another `Request::maps`, while the last one stays the last one (which may be for
+    /// another way than `shown`: item checks that were asked before a switch). Nothing is loaded: PoB answers for both from then on.
+    /// An item check never waits for more than one slot. None: PoB holds something else by now.
+    pub fn analyze_aside(&self, shown: &Analysis, p: &Request) -> Result<Option<Arc<Analysis>>> {
+        let key = shown.key.clone().unwrap_or_default();
+        if !self.holds(&key) || !self.holds_who(p) {
+            return Ok(None);
+        }
         let one_by_one = |args: Value| -> Result<SlotEvals> {
             let mut out = SlotEvals::default();
             for (slot, what) in args["slots"].as_object().into_iter().flatten() {
@@ -377,7 +384,7 @@ impl Assistant {
             }
             Ok(out)
         };
-        let a = match self.for_other_maps(&last, p, &one_by_one) {
+        let a = match self.for_other_maps(shown, p, &one_by_one) {
             Err(e) if e.to_string() == "stale" => return Ok(None),
             a => Arc::new(a?),
         };
@@ -385,24 +392,33 @@ impl Assistant {
         if !self.holds(&key) {
             return Ok(None);
         }
-        self.remember(p.key());
+        self.remember(&a);
         Ok(Some(a))
     }
     /// `a`, made with `analyze_aside`, is the one everybody asks about from now on.
     pub fn take_over(&self, p: &Request, a: &Arc<Analysis>) -> Result<()> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.holds_who(p) {
-            self.remember(p.key());
+            self.remember(a);
             *self.last.lock().unwrap() = Some(a.clone());
         } else {
             self.run_analysis(p)?;
         }
         Ok(())
     }
-    /// PoB holds the character of this analysis, too.
-    fn remember(&self, key: String) {
-        if let Some(h) = self.held.lock().unwrap().as_mut().filter(|h| !h.keys.contains(&key)) {
-            h.keys.push(key);
+    /// PoB holds the character of this analysis, too. It takes the place of an earlier one for the same request.
+    fn remember(&self, a: &Arc<Analysis>) {
+        if let Some(h) = self.held.lock().unwrap().as_mut() {
+            h.made.retain(|x| x.key != a.key);
+            h.made.push(a.clone());
+        }
+    }
+    /// `a` as a plan for it wants it shown (`brain::shown_with`): whoever asks for this character again gets it like that.
+    pub fn show(&self, a: &Arc<Analysis>) {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.holds(a.key.as_deref().unwrap_or_default()) {
+            self.remember(a);
+            self.last.lock().unwrap().iter_mut().filter(|l| l.key == a.key).for_each(|l| *l = a.clone());
         }
     }
     /// `a` with the rares to look for chosen again for `p`. Everything else about a character is the same whatever maps ask for.
@@ -575,7 +591,7 @@ impl Assistant {
         Ok(entry)
     }
 
-    fn run_analysis(&self, p: &Request) -> Result<Analysis> {
+    fn run_analysis(&self, p: &Request) -> Result<Arc<Analysis>> {
         let pob = &*self.pob;
         // from here on PoB holds something else, also when this fails halfway
         *self.held.lock().unwrap() = None;
@@ -616,7 +632,7 @@ impl Assistant {
             out.mode = "plan+gear".into();
         } else {
             out.mode = "none".into();
-            return Ok(out);
+            return Ok(Arc::new(out));
         }
 
         // ── combat: what your build does to enemies → realistic fight conditions for every calculation ──
@@ -683,11 +699,11 @@ impl Assistant {
         // (some calls above may fail without harm; one that took the engine down leaves the rest measured on nobody)
         let run = run.filter(|r| pob.run_id() == Some(*r)).ok_or_else(|| anyhow!("Path of Building stopped while calculating. Try again."))?;
         let key = p.key();
-        *self.held.lock().unwrap() = Some(Held { who: p.loads(), keys: vec![key.clone()], run });
         out.key = Some(key);
         out.at = chrono::Utc::now().timestamp_millis();
-        let out2 = out.clone();
-        *self.last.lock().unwrap() = Some(Arc::new(out2));
+        let out = Arc::new(out);
+        *self.held.lock().unwrap() = Some(Held { who: p.loads(), made: vec![out.clone()], run });
+        *self.last.lock().unwrap() = Some(out.clone());
         Ok(out)
     }
 

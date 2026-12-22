@@ -78,6 +78,8 @@ pub struct Inside {
     /// time spent in it before that
     pub spent: i64,
     pub died: bool,
+    /// the app wasn't running for a part of it, so whether you died in it isn't known
+    pub missed: bool,
 }
 
 /// What's next in maps.
@@ -123,8 +125,25 @@ pub fn path() -> Vec<&'static Boss> {
     PLACES.iter().filter_map(|x| boss_of(x.area)).collect()
 }
 
-/// You entered an area, any area; before `Progress::enter`. `new`: the character wasn't in maps until now.
-pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool) {
+/// The app just started. What happened since it last ran isn't known, so nobody is inside any more: `here` says so when it matters.
+pub fn restart(p: &mut Progress) {
+    if let Some(i) = p.trail.inside.as_mut().filter(|i| i.since > 0) {
+        (i.since, i.missed) = (0, true);
+    }
+}
+/// The log's last area, for when you entered it before the app started. As long as it runs, `step` knows better.
+pub fn here(p: &mut Progress, code: &str, level: u32, now: i64) {
+    if !is_map(code, level) || p.trail.inside.as_ref().is_some_and(|i| i.since > 0) {
+        return;
+    }
+    match p.trail.inside.as_mut().filter(|i| i.area == code && i.level == level) {
+        Some(i) => (i.since, i.missed) = (now, true),
+        None => p.trail.inside = Some(Inside { area: code.into(), level, since: now, missed: true, ..Default::default() }),
+    }
+}
+/// You entered an area, any area; before `Progress::enter`. `new`: the character wasn't in maps until now. `sure`: it's certain who is
+/// playing. If not, nobody's bosses are taken for beaten.
+pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool, sure: bool) {
     leave(p, now);
     if code.eq_ignore_ascii_case("G_Endgame_Town") {
         p.trail.fresh |= new;
@@ -133,7 +152,7 @@ pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool) {
         return;
     }
     p.trail.fresh = false;
-    if let Some(x) = place(code) {
+    if let Some(x) = place(code).filter(|_| sure) {
         past(p, x.proves);
     }
     // the same map after a hideout or a town is the same stay, with a death in it and all
@@ -142,7 +161,7 @@ pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool) {
         return;
     }
     let before = p.trail.inside.replace(Inside { area: code.into(), level, since: now, ..Default::default() });
-    if let Some(i) = before.filter(|i| !i.died && PLAYED.contains(&i.spent) && !arena(&i.area)) {
+    if let Some(i) = before.filter(|i| !i.died && !i.missed && PLAYED.contains(&i.spent) && !arena(&i.area)) {
         p.trail.through = p.trail.through.max(i.level);
         p.trail.deaths.retain(|d| d.1 > i.level);
     }
@@ -253,7 +272,7 @@ mod tests {
             Walk(Progress::default(), 1_000_000)
         }
         fn to(&mut self, (code, level): (&str, u32), secs: i64) -> &mut Walk {
-            step(&mut self.0, code, level, self.1, false);
+            step(&mut self.0, code, level, self.1, false, true);
             self.0.enter(code, level);
             self.1 += secs * 1000;
             self
@@ -303,7 +322,7 @@ mod tests {
     #[test]
     fn from_the_campaign_to_the_last_boss() {
         let mut w = Walk::new();
-        step(&mut w.0, "G_Endgame_Town", 65, w.1, true);
+        step(&mut w.0, "G_Endgame_Town", 65, w.1, true, true);
         w.0.enter("G_Endgame_Town", 65);
         assert_eq!((w.next().as_str(), aim_level(&w.0)), ("first map", 69));
         w.to(("MapSteppe", 65), 300);
@@ -437,6 +456,50 @@ mod tests {
         // made up for: the lower one is, the higher one isn't
         w.to(("MapBluff", 69), 300).to(HOME, 5).to(("MapSteppe", 70), 5);
         assert_eq!((w.0.trail.through, w.0.trail.deaths.iter().map(|d| d.1).collect::<Vec<_>>()), (69, vec![70]));
+    }
+    #[test]
+    fn what_happened_while_the_app_was_off_isnt_known() {
+        let deaths = |w: &Walk| w.0.trail.deaths.iter().map(|d| d.1).collect::<Vec<_>>();
+        // closed a minute into a map, and 40 minutes later the next line is about another one
+        let mut w = Walk::new();
+        w.to(("MapSteppe", 79), 60);
+        restart(&mut w.0);
+        w.1 += 40 * MINUTE;
+        let closed = w.0.clone();
+        w.to(("MapCrypt", 65), 300).to(("MapBluff", 65), 1);
+        assert_eq!((w.0.trail.through, aim_level(&w.0)), (65, 69));
+        // going back into it doesn't make it known
+        let mut w = Walk(closed.clone(), w.1);
+        w.to(("MapSteppe", 79), 300).to(("MapBluff", 65), 1);
+        assert_eq!(w.0.trail.through, 0);
+        // you die where the log says you are, not where the app last saw you
+        let mut w = Walk(closed.clone(), w.1);
+        here(&mut w.0, "MapBluff", 66, w.1);
+        died(&mut w.0, w.1);
+        assert_eq!(deaths(&w), [66]);
+        let mut w = Walk(closed.clone(), w.1);
+        here(&mut w.0, "Sanctum_1", 79, w.1);
+        died(&mut w.0, w.1);
+        assert!(deaths(&w).is_empty());
+        // still the same map
+        let mut w = Walk(closed, w.1);
+        here(&mut w.0, "MapSteppe", 79, w.1);
+        died(&mut w.0, w.1);
+        assert_eq!(deaths(&w), [79]);
+        // and while the app runs it changes nothing
+        let mut w = Walk::new();
+        w.to(("MapSteppe", 70), 300);
+        let before = w.0.clone();
+        here(&mut w.0, "MapBluff", 71, w.1);
+        assert_eq!(w.0, before);
+    }
+    #[test]
+    fn nobody_beats_a_boss_when_its_not_known_who_plays() {
+        let mut p = Progress::default();
+        step(&mut p, TOWER, 79, 1, false, false);
+        assert!(path().into_iter().all(|b| !is_beaten(&p, b)));
+        step(&mut p, TOWER, 79, 2, false, true);
+        assert_eq!(path().into_iter().filter(|b| is_beaten(&p, b)).count(), 5);
     }
     #[test]
     fn maps_and_the_campaign_dont_mix() {

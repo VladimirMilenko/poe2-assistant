@@ -1354,7 +1354,7 @@ pub fn without_each(i: &IdealItem, level: f64) -> Vec<String> {
     (0..i.affixes.len()).map(|k| rare_text(&i.base, &i.affixes.iter().enumerate().filter(|x| x.0 != k).map(|x| x.1).collect::<Vec<_>>(), level)).collect()
 }
 /// The stats of a rare: the ones worth most, as far as they count and fit on one item, best first. And the best one left over.
-fn best_stats(worth: &[f64], prefix: &[bool]) -> (Vec<usize>, Option<usize>) {
+pub fn best_stats(worth: &[f64], prefix: &[bool]) -> (Vec<usize>, Option<usize>) {
     let mut by: Vec<usize> = (0..worth.len()).collect();
     by.sort_by(|a, b| worth[*b].total_cmp(&worth[*a]));
     let mut keep: Vec<usize> = vec![];
@@ -1385,6 +1385,9 @@ pub fn choose_rares(measure: &dyn Fn(serde_json::Value) -> anyhow::Result<SlotEv
         }
         Ok(r)
     };
+    for e in layer.iter_mut().flat_map(|l| l.slots.values_mut()) {
+        e.choice = e.ideal.as_ref().map(|i| i.affixes.clone()).unwrap_or_default();
+    }
     let mut ideals: Vec<(&str, &mut IdealItem)> = layer.as_mut().map(|l| l.slots.iter_mut().filter_map(|(s, e)| Some((s.as_str(), e.ideal.as_mut()?))).collect()).unwrap_or_default();
     // each stat by itself on the bare base
     let alone = ask(ideals.iter().map(|(s, i)| (s.to_string(), serde_json::json!({ "ideal": rare_text(&i.base, &[], level), "tries": i.affixes.iter().map(|a| rare_text(&i.base, &[a], level)).collect::<Vec<_>>() }))).collect())?;
@@ -1426,11 +1429,32 @@ pub fn choose_rares(measure: &dyn Fn(serde_json::Value) -> anyhow::Result<SlotEv
         for (slot, e) in l.slots.iter_mut() {
             // nothing to look for where PoB says it can't be worn
             e.ideal = e.ideal.take().filter(|_| out.slots.get(slot).map_or(false, |x| x.ideal.is_some()));
-            let keys: Vec<String> = e.ideal.iter().flat_map(|i| &i.affixes).flat_map(|a| a.text.split(" / ").map(|t| templ(t).key)).collect();
-            e.regex = vendor_regex(gd, &keys, 250);
+            e.regex = rare_regex(gd, e.ideal.as_ref());
         }
     }
     Ok(out)
+}
+fn rare_regex(gd: &GameData, i: Option<&IdealItem>) -> String {
+    let keys: Vec<String> = i.iter().flat_map(|i| &i.affixes).flat_map(|a| a.text.split(" / ").map(|t| templ(t).key)).collect();
+    vendor_regex(gd, &keys, 250)
+}
+/// `a` with the rares a plan in maps looks for (`BrainPlan::rares`), so every page names the same ones. In the other slots it's
+/// the rare chosen for each by itself.
+pub fn with_rares(a: &crate::model::Analysis, rares: &BTreeMap<String, (IdealItem, Stats)>, gd: Option<&GameData>) -> crate::model::Analysis {
+    let mut out = a.clone();
+    let (Some(items), Some(evals)) = (&mut out.items, &mut out.slots) else { return out };
+    for (slot, e) in &mut items.slots {
+        let Some(on) = evals.slots.get_mut(slot).map(|x| &mut x.ideal) else { continue };
+        let Some(first) = e.alone.take().or_else(|| e.ideal.clone().zip(on.clone())) else { continue };
+        let other = rares.get(slot);
+        let (i, s) = other.unwrap_or(&first).clone();
+        (e.ideal, *on) = (Some(i), Some(s));
+        e.alone = other.is_some().then_some(first);
+        if let Some(gd) = gd {
+            e.regex = rare_regex(gd, e.ideal.as_ref());
+        }
+    }
+    out
 }
 
 pub struct Options<'a> {
@@ -1576,6 +1600,8 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
                 efficiency,
                 priority,
                 ideal: ideal.as_ref().map(|(b, _)| IdealItem { base: gd.bases[*b].info(), affixes: affixes.clone() }),
+                choice: vec![],
+                alone: None,
                 best_base: best_base.map(|b| gd.bases[b].info()),
                 alt_bases: bases.iter().skip(1).take(2).map(|&b| gd.bases[b].info()).collect(),
                 craft: cur.map(|c| crate::craft::advice(gd, c, level, best_base, false)).unwrap_or_default(),

@@ -261,6 +261,8 @@ pub struct DropVerdict {
     pub vs_plan: Option<f64>,
     pub req_level: f64,
     pub alternatives: Vec<(String, Delta)>,
+    /// better, but in maps it takes away resistance the plan puts first: keep it until another slot makes up for it
+    pub waits: bool,
 }
 pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
     if c.error.is_some() || c.results.is_empty() {
@@ -268,7 +270,20 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
     }
     let level = a.level();
     let mut scored: Vec<(String, bool, Delta)> = c.results.iter().map(|r| (r.slot.clone(), r.valid, delta(&r.stats, &c.base))).collect();
+    // resistances first: they count here as they do in the plan, so what it asks for is worth wearing
+    let in_maps = |after: &Stats, before: &Stats| {
+        let _maps = crate::maps::aim(a.maps);
+        crate::maps::look(&c.base);
+        crate::maps::worth_of_maps(after, before)
+    };
+    scored.iter_mut().zip(&c.results).for_each(|(x, r)| x.2.value += in_maps(&r.stats, &c.base));
     scored.sort_by(|x, y| (y.1 as i32).cmp(&(x.1 as i32)).then(y.2.value.partial_cmp(&x.2.value).unwrap()));
+    // resistances first: a slot where it's better and costs none of them comes before one where it does
+    let first = a.maps.map_or(false, |m| m.caps);
+    let undoes = |slot: &str| first && c.results.iter().any(|r| r.slot == slot && crate::maps::undoes(&r.stats, &c.base));
+    if let Some(i) = scored.iter().position(|x| x.1 && x.2.value > 0.02 && !undoes(&x.0)).filter(|i| *i > 0 && undoes(&scored[0].0)) {
+        scored.swap(0, i);
+    }
     let best = &scored[0];
     let mut reasons = vec![];
     let req_level = c.item.req.level;
@@ -291,13 +306,19 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
             kind = VerdictKind::KeepForLater;
         }
     }
+    // (better for everything but the resistances it takes: it isn't worse, it comes too early)
+    let otherwise = v - c.results.iter().find(|r| r.slot == best.0).map_or(0.0, |r| in_maps(&r.stats, &c.base));
+    let waits = best.1 && req_level <= level && otherwise > 0.02 && undoes(&best.0);
+    if waits {
+        kind = VerdictKind::KeepForLater;
+    }
     reasons.extend(best.2.attr_problems.iter().map(|x| format!("Careful: {x}.")));
     if let Some(s) = &best.2.spirit_problem {
         reasons.push(format!("Careful: {s}."));
     }
     let mut vs_plan = None;
     if let Some(p) = a.divergence.as_ref().and_then(|d| d.plan_items.get(&best.0)) {
-        let gain = delta(&p.stats, &p.base).value;
+        let gain = delta(&p.stats, &p.base).value + in_maps(&p.stats, &p.base);
         if gain > 0.005 {
             vs_plan = Some(v.max(0.0) / gain);
         }
@@ -310,6 +331,7 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
         vs_plan,
         req_level,
         alternatives: scored.iter().skip(1).map(|s| (s.0.clone(), s.2.clone())).collect(),
+        waits,
     })
 }
 
@@ -413,7 +435,9 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
     let level = you.state.level;
 
     // defences
-    let low: Vec<(&str, f64, f64)> = ["Fire", "Cold", "Lightning"].into_iter().zip(res_goal(a)).map(|(e, g)| (e, s.g(&format!("{e}Resist")).round(), g)).filter(|x| x.1 < x.2).collect();
+    // (whoever chose the damage in maps knows)
+    let known = a.maps.map_or(false, |m| !m.caps);
+    let low: Vec<(&str, f64, f64)> = ["Fire", "Cold", "Lightning"].into_iter().filter(|_| !known).zip(res_goal(a)).map(|(e, g)| (e, s.g(&format!("{e}Resist")).round(), g)).filter(|x| x.1 < x.2).collect();
     if !low.is_empty() {
         let gap: f64 = low.iter().map(|x| x.2 - x.1).sum();
         let want = low.iter().map(|x| x.2).fold(0.0, f64::max);
@@ -780,6 +804,34 @@ mod tests {
         let (a, b) = (st(&[("Life", 150.0)]), st(&[("Life", 100.0)]));
         assert_eq!(delta(&a, &b).dps_pct, 0.0);
         assert!((delta(&st(&[("CombinedDPS", 50.0)]), &st(&[("CombinedDPS", 100.0)])).dps_pct + 50.0).abs() < 1e-9);
+    }
+    #[test]
+    fn an_item_is_judged_by_the_way_that_was_chosen() {
+        use crate::maps::{Choice, Maps};
+        let at = |res: [f64; 3], dps: f64, ehp: f64| st(&[("FireResist", res[0]), ("ColdResist", res[1]), ("LightningResist", res[2]), ("CombinedDPS", dps), ("TotalEHP", ehp)]);
+        let row = |slot: &str, stats: Stats| CompareRow { slot: slot.into(), valid: true, stats, current: None };
+        let of = |maps, base: &Stats, rows: Vec<CompareRow>| {
+            let a = Analysis { maps, you: Some(Default::default()), ..Default::default() };
+            drop_verdict(&CompareResult { base: base.clone(), results: rows, ..Default::default() }, &a).map(|v| (v.kind, v.waits, v.slot)).unwrap()
+        };
+        let (first, damage) = (Some(Maps::new(69, None)), Some(Maps::new(69, Some(Choice::Damage))));
+        let (short, full) = (at([75.0, 75.0, -6.0], 100.0, 1000.0), at([75.0; 3], 100.0, 1000.0));
+        // +46% damage, and lightning falls from -6% to -22%; or from 75% to 45%
+        for (base, then) in [(&short, at([75.0, 75.0, -22.0], 146.0, 980.0)), (&full, at([75.0, 75.0, 45.0], 146.0, 980.0))] {
+            let ring = |maps| of(maps, base, vec![row("Ring 1", then.clone())]);
+            assert_eq!(ring(first), (VerdictKind::KeepForLater, true, "Ring 1".into()));
+            assert!([damage, None].into_iter().all(|m| ring(m) == (VerdictKind::BigUpgrade, false, "Ring 1".into())));
+        }
+        // with resistances counted it would even be worse, but once they're elsewhere it's an upgrade
+        assert_eq!(of(first, &full, vec![row("Ring 1", at([75.0, 75.0, 45.0], 128.0, 870.0))]), (VerdictKind::KeepForLater, true, "Ring 1".into()));
+        assert_eq!(of(first, &full, vec![row("Ring 1", at([75.0, 75.0, 45.0], 100.0, 870.0))]).0, VerdictKind::Downgrade);
+        // in the other hand it costs nothing: there it goes
+        let rows = || vec![row("Ring 1", at([75.0, 75.0, 45.0], 146.0, 980.0)), row("Ring 2", at([75.0; 3], 130.0, 1000.0))];
+        assert_eq!(of(first, &full, rows()), (VerdictKind::BigUpgrade, false, "Ring 2".into()));
+        assert_eq!(of(damage, &full, rows()).2, "Ring 1");
+        // what the plan asks for is worth wearing, although it costs damage
+        let boots = |maps| of(maps, &short, vec![row("Boots", at([75.0, 75.0, 30.0], 94.0, 1020.0))]).0;
+        assert_eq!((boots(first), boots(damage)), (VerdictKind::BigUpgrade, VerdictKind::Downgrade));
     }
     #[test]
     fn a_missed_requirement_says_what_happened() {

@@ -373,7 +373,8 @@ fn hud_body(s: &Store) -> Div {
         let place = if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) };
         danger.push(caution(Tone::Red, col().gap(px(0.)).child(fact(format!("You died{place}."))).children(d.cause.iter().take(2).map(|t| small(sentences(t))))));
     }
-    danger.extend(area_danger(s, a).map(|t| caution(Tone::Orange, fact(t))));
+    let area = area_danger(s, a);
+    danger.extend(area.clone().map(|t| caution(Tone::Orange, fact(t))));
     if !danger.is_empty() {
         out = out.child(col().gap(px(S8)).children(danger));
     }
@@ -406,12 +407,16 @@ fn hud_body(s: &Store) -> Div {
     );
 
     let gems_planned = s.brain.as_ref().map_or(false, |p| p.steps.iter().any(|x| x.kind == StepKind::Gems));
+    // (what the warning at the top names isn't said twice)
+    let named = area.as_ref().map_or(false, |t| t.contains("resistance"));
     let wrong: Vec<Div> = health_checks(a)
         .into_iter()
-        .filter(|h| !h.ok && !(h.key == "gems" && gems_planned))
+        .filter(|h| !h.ok && !(h.key == "gems" && gems_planned) && !(h.key == "res" && named))
         .map(|h| {
-            // resistances speak for themselves; the others need their name
-            let t = if h.key == "res" { cap(&sentences(&h.text).to_lowercase()).replace(". aim", ". Aim") } else { format!("{}: {}", h.label, sentences(&h.text)) };
+            // resistances speak for themselves; the others need their name. More damage chosen in maps: only the numbers
+            let t = if h.key == "res" && a.maps.map_or(false, |m| !m.caps) {
+                cap(&h.text.split(". Aim").next().unwrap_or_default().to_lowercase())
+            } else if h.key == "res" { cap(&sentences(&h.text).to_lowercase()).replace(". aim", ". Aim") } else { format!("{}: {}", h.label, sentences(&h.text)) };
             caution(Tone::Orange, small(t))
         })
         .collect();

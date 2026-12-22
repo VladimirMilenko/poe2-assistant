@@ -677,11 +677,24 @@ pub struct EngineSlot {
     pub efficiency: f64,
     pub priority: f64,
     pub ideal: Option<IdealItem>,
+    /// the stats `ideal` was chosen from
+    #[serde(skip)]
+    pub choice: Vec<Affix>,
+    /// `ideal` as it was chosen for this slot by itself, and the character with it, where a plan in maps chose another one
+    /// (`engine::with_rares`)
+    #[serde(skip)]
+    pub alone: Option<(IdealItem, Stats)>,
     pub best_base: Option<BaseInfo>,
     pub alt_bases: Vec<BaseInfo>,
     /// what to do with the item you wear there (currency, quality, sockets)
     #[serde(default)]
     pub craft: Vec<String>,
+}
+impl EngineSlot {
+    /// The rare to look for, chosen for this slot by itself.
+    pub fn by_itself(&self) -> Option<&IdealItem> {
+        self.alone.as_ref().map(|x| &x.0).or(self.ideal.as_ref())
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ItemLayer {

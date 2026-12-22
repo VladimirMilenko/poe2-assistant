@@ -48,6 +48,7 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
     if let Some(p) = crate::extras::asking_price(&ch.raw) {
         return match v.kind {
             VerdictKind::BigUpgrade | VerdictKind::Upgrade => a("An upgrade", GOOD, format!("Better than {than}. It costs {p}."), true),
+            VerdictKind::KeepForLater if v.waits => a("Not yet", INK, format!("Better than {than}, but it takes resistance you need in maps. It costs {p}."), true),
             VerdictKind::KeepForLater => a("Not yet", INK, format!("Better than {than}, but you need level {}. It costs {p}.", v.req_level), true),
             VerdictKind::Sidegrade => a("Don't buy it", SOFT, format!("No real difference from {than}, and it costs {p}."), false),
             VerdictKind::CantUse => a("Don't buy it", SOFT, format!("It can't go in your {slot} slot."), false),
@@ -63,6 +64,7 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
             };
             return a("Wear it", GOOD, line, true);
         }
+        VerdictKind::KeepForLater if v.waits => return a("Not yet", INK, format!("Better than {than}, but it takes resistance you need in maps."), true),
         VerdictKind::KeepForLater => return a("Keep it", INK, format!("Better than {than}, but you need level {}. It's checked again when you get there.", v.req_level), true),
         VerdictKind::Sidegrade => return a("About the same", INK, format!("No real difference from {than}. Wear the one you like."), true),
         _ => {}

@@ -223,7 +223,7 @@ fn map_choice(s: &Store) -> Option<MapChoice> {
 }
 /// What you chose, and the way back.
 fn way_taken(w: &MapChoice, store: &Entity<Store>) -> Div {
-    row().flex_wrap().gap_y(px(0.)).child(small(crate::mapwords::choice_made(w.used()))).child(Button::new("way-change").text().child(fact("Change")).cursor_pointer().h(px(22.)).on_click(on(store, |s, cx| s.reopen_choice(cx))))
+    row().flex_wrap().gap_y(px(0.)).child(small(crate::mapwords::choice_made(w.used(), w.both.as_ref()))).child(Button::new("way-change").text().child(fact("Change")).cursor_pointer().h(px(22.)).on_click(on(store, |s, cx| s.reopen_choice(cx))))
 }
 /// Your level against the area's, in the campaign. (A map's level is what its waystone says, and hideouts have none.)
 pub(super) fn level_gap(s: &Store, a: &Analysis) -> Option<(String, crate::assess::Tone)> {
@@ -297,9 +297,10 @@ impl MainView {
         // the page's sentence already said what the first tip gives
         let said = plan.is_none() && tips.first().map_or(false, |t| tip_headline(t, &a).is_some());
         let way = map_choice(s);
-        let open = way.as_ref().map(|w| w.open);
-        let new = open != self.way_shown.0;
-        if new {
+        // (the numbers of the rows may move the page as well)
+        let open = way.as_ref().map(|w| (w.open, w.both.is_some()));
+        let new = open.map(|o| o.0) != self.way_shown.0.map(|o| o.0);
+        if open != self.way_shown.0 {
             self.way_shown = (open, std::time::Instant::now());
         }
         let mut first = col().gap(px(S32));
@@ -361,16 +362,15 @@ impl MainView {
 
     /// Resistances first, or more damage: where each leads, and which one the plan follows.
     fn ways_to_plan(&self, w: &MapChoice, new: bool, store: &Entity<Store>) -> AnyElement {
-        use crate::mapwords::{choice_line, choice_name, choice_note, choice_title};
+        use crate::mapwords::{choice_name, choice_note, choice_title};
         let way = |c: Choice| {
-            let line = w.both.as_ref().map_or("Being worked out.".into(), |b| choice_line(b.get(c)));
             press_row(SharedString::from(choice_name(c)))
-                .child(col().gap(px(2.)).flex_1().child(body(choice_name(c))).child(small(line).max_w(px(620.)).font_features(tabular())))
+                .child(col().gap(px(2.)).flex_1().child(body(choice_name(c))).child(small(w.line(c)).max_w(px(620.)).font_features(tabular())))
                 .child(pick(c == w.used()))
                 .on_click(on(store, move |s, cx| s.choose_way(c, cx)))
         };
-        let note = w.both.as_ref().and_then(choice_note);
-        let block = col().gap(px(S4)).child(title(choice_title())).child(rows([Choice::Resistances, Choice::Damage].map(way))).children(note.map(label));
+        let note = w.both.as_ref().map(choice_note);
+        let block = col().gap(px(S4)).child(title(choice_title(w.both.as_ref()))).child(rows([Choice::Resistances, Choice::Damage].map(way))).children(note.map(label));
         let block = div().relative().children(self.keep_still(Tab::Home).filter(|_| new)).child(block);
         block.with_animation("ways-to-plan", Animation::new(REVEAL).with_easing(ease_out_quint()), |d, t| d.opacity(t)).into_any_element()
     }

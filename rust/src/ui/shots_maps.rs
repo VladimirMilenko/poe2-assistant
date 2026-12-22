@@ -165,6 +165,16 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         check(same && store.read_with(cx, |s, _| fits(s)), &format!("item checks answer the same {what}"));
     }
     let _ = until(store, cx, idle).await;
+    // several items, and the way changes in the middle: the engine ends on the old one, the page doesn't
+    store.update(cx, |s, cx| s.check_many((60..75).map(ring).collect(), "pasted".into(), cx));
+    wait(30, cx).await;
+    choose(Resistances, cx);
+    let _ = until(store, cx, |s| idle(s) && !s.bulk_busy).await;
+    store.update(cx, |s, cx| s.think(cx));
+    let ok = until(store, cx, idle).await;
+    check(ok && store.read_with(cx, |s, _| fits(s) && caps(s) == Some(true) && s.map_choice().map_or(false, |c| c.both.is_some())), "changed while several items are checked: both ways are known after the next plan");
+    choose(Damage, cx);
+    let _ = until(store, cx, idle).await;
 
     // ── the path ──
     let go = |code: &str, level: u32, cx: &mut AsyncApp| store.update(cx, |s, cx| {
@@ -205,6 +215,23 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     go("MapCrypt", 70, cx);
     die("Other", cx);
     check(store.read_with(cx, |s, _| s.trail() == mine && s.st.bosses.get("Other").map_or(false, |p| p.trail.deaths.len() == 1)), "another character of yours: it's their map and their death");
+    // back on the first one, which doesn't level up any more: nobody is given bosses, and a death says who it is
+    go("MapUberBoss_Divinity", 79, cx);
+    check(store.read_with(cx, |s, _| s.st.bosses["Other"].past.is_empty() && s.st.bosses["Me"].past == mine_past(s)), "a boss's area while it isn't certain who plays: nobody's bosses are ticked");
+    die("Me", cx);
+    check(store.read_with(cx, |s, _| s.someone_else().is_none()), "a death names the one who plays");
+    let deaths = |cx: &mut AsyncApp| store.read_with(cx, |s, _| s.trail().deaths.len());
+    go("MapSteppe", 70, cx);
+    let n = deaths(cx);
+    play("Friend", cx);
+    die("Friend", cx);
+    let a = store.update(cx, |s, _| s.analysis.take());
+    die("Stranger", cx);
+    store.update(cx, |s, _| s.analysis = a);
+    check(deaths(cx) == n, "someone else dying nearby isn't you, whether they levelled up or the app is busy");
+    play("Me", cx);
+    die("Me", cx);
+    check(deaths(cx) == n + 1, "you are");
     store.update(cx, |s, _| { s.boss_who = String::new(); (s.st.bosses.remove("Me"), s.st.bosses.remove("Other"), s.st.acts.remove("Other")); s.svc.log.status.lock().unwrap().character = None });
     go(&west.area_id, 69, cx);
     let back = |ms: i64, cx: &mut AsyncApp| store.update(cx, |s, _| if let Some(i) = s.boss_progress_mut().trail.inside.as_mut() { i.since -= ms });
@@ -231,6 +258,18 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     check(store.read_with(cx, |s, _| fits(s) && s.brain.as_ref().and_then(|p| p.maps).map(|m| m.level) == Some(79)), "which is ready, for the new level");
     let _ = until(store, cx, idle).await;
 
+    // ── the path moves while the way that was just taken isn't there yet ──
+    put_on(8, cx);
+    let ok = until(store, cx, |s| s.thinking_of_other() && !s.busy && !s.brain_busy).await;
+    wait(300, cx).await;
+    choose(Damage, cx);
+    let waits = store.read_with(cx, |s, _| s.replanning && s.brain_busy);
+    store.update(cx, |s, cx| s.set_beaten(west, false, cx));
+    let done = until(store, cx, |s| !s.busy && idle(s)).await;
+    check(ok && waits && done && store.read_with(cx, |s, _| fits(s) && followed(s) && caps(s) == Some(false)), "another level to be ready for while the page waits for the other way: it arrives");
+    choose(Resistances, cx);
+    let _ = until(store, cx, idle).await;
+
     // ── solo self-found, someone else, and a new start of the app ──
     store.update(cx, |s, cx| s.set_play_mode(Some(true), None, cx));
     let ok = until(store, cx, |s| !s.busy && idle(s)).await;
@@ -255,7 +294,17 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     check(store.read_with(cx, |s, _| s.map_choice().is_none() && !s.thinking_of_other() && s.brain.is_none()), "another character: nothing of the first one stays");
     let ok = until(store, cx, |s| !s.busy && idle(s)).await;
     check(ok && store.read_with(cx, |s, _| fits(s) && followed(s)), "and it gets its own plan");
+    // that one looked like the first one a little later. This one can't be the same
+    store.update(cx, |s, cx| {
+        s.st.char_text = s.st.char_text.replacen("level=\"", "level=\"64\" was=\"", 1);
+        s.analyze(cx);
+    });
+    let ok = until(store, cx, |s| s.brain.is_some() && !s.busy && !s.brain_busy).await;
+    check(ok && store.read_with(cx, |s, _| s.trail().choice.is_none() && caps(s) == Some(true) && fits(s)), "someone who wasn't asked yet: resistances first until they choose");
     fails
+}
+fn mine_past(s: &Store) -> std::collections::BTreeSet<String> {
+    s.st.bosses.get("").map(|p| p.past.clone()).unwrap_or_default()
 }
 fn idle_but_taking(s: &Store) -> bool {
     !s.busy && !s.brain_busy && !s.replanning

@@ -3,7 +3,7 @@
 use crate::assess::{cap, fmt_num, list};
 use crate::boss::Boss;
 use crate::brain::BrainPlan;
-use crate::maps::{Choice, Gap, Outcome, Outcomes, Ready, CLEAR};
+use crate::maps::{Choice, Gap, Loss, Outcome, Outcomes, Ready, Risk, CAP, CLEAR};
 use crate::model::{Analysis, Stats};
 use crate::road::{Goal, Trail};
 
@@ -48,8 +48,13 @@ fn to_limits(gaps: &[Gap]) -> String {
 
 // ───────── resistances first, or more damage ─────────
 
-pub fn choice_title() -> &'static str {
-    "Resistances cost damage here. Which matters more to you?"
+/// `o`: None while the numbers aren't there yet.
+pub fn choice_title(o: Option<&Outcomes>) -> &'static str {
+    match o {
+        Some(o) if o.costs_damage() => "Resistances cost damage here. Which matters more to you?",
+        Some(_) => "Resistances cost you no damage right now. Which matters more to you?",
+        None => "Resistances or damage: which matters more to you?",
+    }
 }
 pub fn choice_name(c: Choice) -> &'static str {
     match c {
@@ -65,13 +70,15 @@ pub fn choice_line(o: &Outcome) -> String {
     let hit = worst.map(|i| format!(" A {} hit does {}.", ELEMENTS[i], worse(o.resist[i], o.limit[i]))).unwrap_or_default();
     format!("{}. {} damage, {} tankiness.{hit}", cap(&res), n0(o.damage), n0(o.tanky))
 }
-/// Under the two rows; None when neither plan has items to find.
-pub fn choice_note(o: &Outcomes) -> Option<&'static str> {
-    (o.resistances.finds || o.damage.finds).then_some("Both are after the whole plan, if you find items like these.")
+/// Under the two rows: what both are to be compared with.
+pub fn choice_note(o: &Outcomes) -> String {
+    let finds = if o.resistances.finds || o.damage.finds { ", if you find items like these" } else { "" };
+    format!("Both are after the whole plan{finds}. Right now you have {} damage and {} tankiness.", n0(o.now.0), n0(o.now.1))
 }
-/// Folded, before the link "Change": "Resistances first, your choice."
-pub fn choice_made(c: Choice) -> String {
-    format!("{}, your choice.", choice_name(c))
+/// Folded, before the link "Change": "Resistances first, your choice." Whoever chose the damage hears when resistances don't cost any.
+pub fn choice_made(c: Choice, o: Option<&Outcomes>) -> String {
+    let free = c == Choice::Damage && o.map_or(false, |o| !o.costs_damage());
+    format!("{}, your choice.{}", choice_name(c), if free { " Resistances first gives as much damage right now." } else { "" })
 }
 
 // ───────── Home ─────────
@@ -104,7 +111,13 @@ fn resistances(p: &BrainPlan, gaps: &[Gap]) -> Head {
     };
     let now = list(&v.iter().enumerate().map(|(i, g)| format!("{} {}{}", g.element, if i == 0 { "is at " } else { "at " }, pct(g.has))).collect::<Vec<_>>());
     let low = v.iter().min_by(|a, b| a.has.total_cmp(&b.has)).expect("a gap");
-    let note = format!("{}. Right now a {} hit takes {}. {}", cap(&now), low.element, worse(low.has, low.limit), leads(p, &v));
+    // (everyone else names 75%)
+    let own = match v.iter().find(|g| g.limit < CAP) {
+        Some(g) if same => format!(" {} is your character's limit.", pct(g.limit)),
+        Some(g) => format!(" {} is your character's limit for {}.", pct(g.limit), g.element),
+        None => String::new(),
+    };
+    let note = format!("{}.{own} Right now a {} hit takes {}. {}", cap(&now), low.element, worse(low.has, low.limit), leads(p, &v));
     Head { was: None, says, note }
 }
 /// How far the steps take the resistances that are short.
@@ -118,17 +131,21 @@ fn leads(p: &BrainPlan, gaps: &[&Gap]) -> String {
     if gaps.iter().map(|g| then(g).min(g.limit) - g.has).sum::<f64>() < CLEAR {
         return "Nothing in the plan fixes that yet. Watch for resistance on rings, belt and boots.".into();
     }
-    let to = format!("{} to {}", if gaps.len() == 1 { "it" } else { "them" }, list(&gaps.iter().map(|g| pct(then(g))).collect::<Vec<_>>()));
+    let to = match gaps {
+        [g] => format!("it to {}", pct(then(g))),
+        _ => list(&gaps.iter().map(|g| format!("{} to {}", g.element, pct(then(g)))).collect::<Vec<_>>()),
+    };
     if find { format!("The steps below can take {to}, if you find items like these. Then the app looks again.") } else { format!("The steps below take {to}, and then the app looks again.") }
 }
-/// "1,833 → 2,260 biggest hit you survive", when the plan does something for it.
+/// "1,833 → 2,260 biggest physical hit you survive", when the plan does something for it. The type is the one you're weakest to now,
+/// before and after: two types don't compare.
 fn surviving(p: &BrainPlan, level: u32) -> Option<Head> {
-    let hit = |s| crate::maps::weakest(s, level).map(|w| w.2);
-    let (a, b) = (hit(&p.now)?, hit(&p.full)?);
+    let (_, ty, a) = crate::maps::weakest(&p.now, level)?;
+    let b = p.full.get(&format!("{}MaximumHitTaken", cap(ty)))?;
     let most = if p.steps.iter().any(crate::craftplan::looks_for_rare) { "That's at most, if every step works out. " } else { "" };
     (b >= a * 1.03).then(|| Head {
         was: Some(format!("{} → ", n0(a))),
-        says: format!("{} biggest hit you survive", n0(b)),
+        says: format!("{} biggest {ty} hit you survive", n0(b)),
         note: format!("{most}Surviving counts more in this plan. What helps most for the least trouble comes first."),
     })
 }
@@ -154,11 +171,16 @@ pub fn next_text(g: &Goal, now: &Stats, plan: Option<&BrainPlan>, t: &Trail, har
             let more = says.clone().filter(|_| fine).and_then(|_| more_life(t.through, b.level));
             // not when a hit was named already, or there's something else to do first, or one hit counts more than all others
             let hits = crate::boss::stand(now, &b.damage).filter(|_| more.is_none() && (fine || says.is_none()) && (b.tier == 0 || b.beware.is_empty()));
+            // (after a word about lower tiers "Takes" would be about those)
+            let needs = match b.needs.strip_prefix("Takes ") {
+                Some(what) if died.is_some() => format!("This place takes {what}"),
+                _ => b.needs.clone(),
+            };
             let text = vec![
                 died,
-                Some(b.needs.clone()),
+                Some(needs),
                 (b.free_tries && !hardcore).then(|| "You can try as often as you like there, and dying costs nothing.".into()),
-                says.map(|s| if fine && !came_through(t, b.tier) { format!("{s} The boss hits harder than anything in them.") } else { s }),
+                says.map(|s| if fine { format!("{s} The boss hits harder than anything in them.") } else { s }),
                 more,
                 Some(b.hits_with()),
                 hits,
@@ -187,10 +209,17 @@ fn stands(s: &Stats, tier: u32, plan: Option<&BrainPlan>, t: &Trail, hardcore: b
     let text = match r {
         // whoever chose the damage knows, and Home says it next to the choice
         Ready::Short(_) if t.choice == Some(Choice::Damage) => return (None, false),
-        Ready::Short(gaps) => format!("Get {} first.{}", to_limits(&gaps), if plan.map_or(false, crate::maps::closes) { " The plan above goes for that." } else { "" }),
+        Ready::Short(gaps) => {
+            let plan = if plan.map_or(false, crate::maps::closes) { " The plan above goes for that." } else { "" };
+            // (the same rule as for a waystone of this tier: only what's risky has to wait)
+            match crate::maps::risk(s, 64 + tier, t.through) {
+                Some(Risk::Careful) if tier > 0 => format!("You can go now, but be careful: {}.{plan}", too_little(&gaps)),
+                _ => format!("Get {} first.{plan}", to_limits(&gaps)),
+            }
+        }
         _ if tier == 0 => return (None, false),
-        Ready::Frail { .. } if came_through(t, tier) => format!("You've come through tier {tier} before, but one or two hits can kill you."),
-        Ready::Thin { .. } if came_through(t, tier) => return (Some(format!("You've come through tier {tier} before.")), true),
+        Ready::Frail { .. } if came_through(t, tier) => format!("You've come through tier {tier} maps before, but one or two hits can kill you."),
+        Ready::Thin { .. } if came_through(t, tier) => return (Some(format!("You've come through tier {tier} maps before.")), true),
         Ready::Frail { ty, hit } => hits("too thin", ty, hit, frail),
         Ready::Thin { ty, hit } => hits("on the thin side", ty, hit, thin),
         Ready::Fine => return (Some(format!("{by} you're sturdy enough for tier {tier} maps.")), true),
@@ -210,13 +239,13 @@ fn more_life(through: u32, to: u32) -> Option<String> {
         k if k < 2.5 => "about twice the life of those".into(),
         k => format!("about {} times the life of those", crate::ui::count(k.round() as usize)),
     };
-    Some(format!("Monsters there have {more} where you've been, so more damage helps most now."))
+    Some(format!("Monsters there have {more} where you've been, so fights take longer."))
 }
 /// "You died twice in maps like these lately. …"
 fn died(t: &Trail, tier: u32, at: i64) -> Option<String> {
     let n = crate::road::died_lately(t, 64 + tier, at);
     let times = if n == 2 { "twice".into() } else { format!("{} times", crate::ui::count(n)) };
-    (tier > 1 && n >= 2).then(|| format!("You died {times} in maps like these lately. A tier lower is a good place to get the steps above."))
+    (tier > 1 && n >= 2).then(|| format!("You died {times} in maps like these lately. A tier lower is a good place to work on the steps above."))
 }
 
 // ───────── elsewhere ─────────
@@ -230,19 +259,22 @@ pub fn danger(s: &Stats, level: u32, through: u32) -> Option<String> {
     })
 }
 /// Item check: what `maps::drops` found. "Fire drops to 52%. In maps you want 75%, so find it in another slot first."
-pub fn drops_line(d: &[Gap]) -> Option<String> {
-    let v = in_order(d);
-    let to = list(&v.iter().enumerate().map(|(i, g)| format!("{} {}to {}", g.element, if i == 0 { "drops " } else { "" }, pct(g.has))).collect::<Vec<_>>());
+pub fn drops_line(v: &[Loss]) -> Option<String> {
+    let from = |d: &Loss| d.was.map_or(String::new(), |w| format!("from {} ", pct(w)));
+    let to = list(&v.iter().enumerate().map(|(i, d)| format!("{} {}{}to {}", d.element, if i == 0 { "drops " } else { "" }, from(d), pct(d.has))).collect::<Vec<_>>());
     let want = v.iter().map(|g| g.limit).max_by(f64::total_cmp)?;
     Some(format!("{}. In maps you want {}, so find {} in another slot first.", cap(&to), pct(want), if v.len() == 1 { "it" } else { "them" }))
 }
 /// Waystone check: "Your fire and cold resistances are 33% and 25%, and maps ask for 75%."
 pub fn short_line(gaps: &[Gap]) -> String {
+    format!("{}.", cap(&too_little(gaps)))
+}
+fn too_little(gaps: &[Gap]) -> String {
     let v = in_order(gaps);
     let of = |f: &dyn Fn(&Gap) -> String| list(&v.iter().map(|g| f(g)).collect::<Vec<_>>());
     let (s, are) = if v.len() == 1 { ("", "is") } else { ("s", "are") };
-    let want = if v.iter().all(|g| g.limit >= crate::maps::CAP) { "maps ask for 75%".to_string() } else { format!("you can have {}", if v.iter().all(|g| g.limit == v[0].limit) { pct(v[0].limit) } else { of(&|g| pct(g.limit)) }) };
-    format!("Your {} resistance{s} {are} {}, and {want}.", of(&|g| g.element.into()), of(&|g| pct(g.has)))
+    let want = if v.iter().all(|g| g.limit >= CAP) { "maps ask for 75%".to_string() } else { format!("you can have {}", if v.iter().all(|g| g.limit == v[0].limit) { pct(v[0].limit) } else { of(&|g| pct(g.limit)) }) };
+    format!("your {} resistance{s} {are} {}, and {want}", of(&|g| g.element.into()), of(&|g| pct(g.has)))
 }
 /// Journey, before a boss: the biggest hit you survive, when that's little even against the ordinary monsters of its tier. Never that
 /// it's fine: how hard the boss hits isn't known.
@@ -341,20 +373,25 @@ mod tests {
     fn the_choice() {
         let of = |resist, damage, tanky, finds| Outcome { resist, limit: [75.0; 3], damage, tanky, finds };
         let (r, d) = (of([75.0; 3], 942.3, 6120.4, true), of([33.0, 25.0, -27.2], 1961.0, 5300.0, false));
-        assert_eq!(choice_title(), "Resistances cost damage here. Which matters more to you?");
+        let both = |r: &Outcome, d: &Outcome| Outcomes { resistances: r.clone(), damage: d.clone(), now: (439.2, 1736.0) };
+        assert_eq!(choice_title(Some(&both(&r, &d))), "Resistances cost damage here. Which matters more to you?");
+        // later on the other way round, and while nothing is known yet
+        assert_eq!(choice_title(Some(&both(&d, &r))), "Resistances cost you no damage right now. Which matters more to you?");
+        assert_eq!(choice_title(None), "Resistances or damage: which matters more to you?");
         assert_eq!(choice_name(Choice::Resistances), "Resistances first");
         assert_eq!(choice_line(&r), "Fire 75%, cold 75%, lightning 75%. 942 damage, 6,120 tankiness.");
         assert_eq!(choice_name(Choice::Damage), "More damage");
         assert_eq!(choice_line(&d), "Fire 33%, cold 25%, lightning -27%. 1,961 damage, 5,300 tankiness. A lightning hit does about five times what it would at 75%.");
-        assert_eq!(choice_note(&Outcomes { resistances: r.clone(), damage: d.clone() }), Some("Both are after the whole plan, if you find items like these."));
-        assert_eq!(choice_note(&Outcomes { resistances: d.clone(), damage: d }), None);
+        assert_eq!(choice_note(&both(&r, &d)), "Both are after the whole plan, if you find items like these. Right now you have 439 damage and 1,736 tankiness.");
+        assert_eq!(choice_note(&both(&d, &d)), "Both are after the whole plan. Right now you have 439 damage and 1,736 tankiness.");
         // a few points short, and a limit of one's own
         assert_eq!(choice_line(&of([75.0, 71.0, 75.0], 0.0, 10.0, false)), "Fire 75%, cold 71%, lightning 75%. 0 damage, 10 tankiness.");
         assert_eq!(choice_line(&of([75.0, 70.0, 75.0], 9.0, 10.0, false)), "Fire 75%, cold 70%, lightning 75%. 9 damage, 10 tankiness. A cold hit does about 20% more than it would at 75%.");
         let own = Outcome { limit: [70.0; 3], ..of([70.0, 40.0, 69.0], 9.0, 10.0, false) };
         assert_eq!(choice_line(&own), "Fire 70%, cold 40%, lightning 69%. 9 damage, 10 tankiness. A cold hit does about twice what it would at 70%.");
-        assert_eq!(choice_made(Choice::Resistances), "Resistances first, your choice.");
-        assert_eq!(choice_made(Choice::Damage), "More damage, your choice.");
+        assert_eq!(choice_made(Choice::Resistances, None), "Resistances first, your choice.");
+        assert_eq!(choice_made(Choice::Damage, Some(&both(&r, &d))), "More damage, your choice.");
+        assert_eq!(choice_made(Choice::Damage, Some(&both(&d, &d))), "More damage, your choice. Resistances first gives as much damage right now.");
     }
 
     #[test]
@@ -363,16 +400,17 @@ mod tests {
         let is = |a: &str, b: &str| (a.to_string(), b.to_string());
         let (three, done) = (stats([-2.0, 7.0, -6.0], 2000.0), stats([75.0; 3], 2000.0));
         assert_eq!(of(three.clone(), done.clone(), FIND), is("Get your resistances to 75%", "Fire is at -2%, cold at 7% and lightning at -6%. Right now a lightning hit takes about four times what it would at 75%. The steps below can get you there, if you find items like these."));
-        assert_eq!(of(three.clone(), stats([75.0, 75.0, 53.0], 2000.0), HAVE), is("Get your resistances to 75%", "Fire is at -2%, cold at 7% and lightning at -6%. Right now a lightning hit takes about four times what it would at 75%. The steps below take them to 75%, 75% and 53%, and then the app looks again."));
-        assert_eq!(of(three.clone(), stats([75.0, 75.0, 53.0], 2000.0), FIND).1.rsplit("75%. ").next(), Some("The steps below can take them to 75%, 75% and 53%, if you find items like these. Then the app looks again."));
+        assert_eq!(of(three.clone(), stats([75.0, 75.0, 53.0], 2000.0), HAVE), is("Get your resistances to 75%", "Fire is at -2%, cold at 7% and lightning at -6%. Right now a lightning hit takes about four times what it would at 75%. The steps below take fire to 75%, cold to 75% and lightning to 53%, and then the app looks again."));
+        assert_eq!(of(three.clone(), stats([75.0, 75.0, 53.0], 2000.0), FIND).1.rsplit("75%. ").next(), Some("The steps below can take fire to 75%, cold to 75% and lightning to 53%, if you find items like these. Then the app looks again."));
         assert_eq!(of(three.clone(), three, HAVE).1.rsplit("75%. ").next(), Some("Nothing in the plan fixes that yet. Watch for resistance on rings, belt and boots."));
         // two, and one
         assert_eq!(of(stats([60.0, 45.0, 75.0], 2000.0), done.clone(), HAVE), is("Get fire and cold resistance to 75%", "Fire is at 60% and cold at 45%. Right now a cold hit takes about twice what it would at 75%. The steps below get you there."));
         assert_eq!(of(stats([75.0, 75.0, 62.0], 2000.0), stats([75.0, 75.0, 70.0], 2000.0), HAVE), is("Get lightning resistance to 75%", "Lightning is at 62%. Right now a lightning hit takes about 50% more than it would at 75%. The steps below take it to 70%, and then the app looks again."));
         // your own limits
         let own = |res| limited(stats(res, 2000.0), "Fire", 70.0);
-        assert_eq!(of(own([60.0, 75.0, 75.0]), own([70.0, 75.0, 75.0]), HAVE), is("Get fire resistance to 70%", "Fire is at 60%. Right now a fire hit takes about 35% more than it would at 70%. The steps below get you there."));
-        assert_eq!(of(own([60.0, 60.0, 75.0]), own([70.0, 75.0, 75.0]), HAVE).0, "Get fire to 70% and cold to 75%");
+        assert_eq!(of(own([60.0, 75.0, 75.0]), own([70.0, 75.0, 75.0]), HAVE), is("Get fire resistance to 70%", "Fire is at 60%. 70% is your character's limit. Right now a fire hit takes about 35% more than it would at 70%. The steps below get you there."));
+        let two = of(own([60.0, 60.0, 75.0]), own([70.0, 75.0, 75.0]), HAVE);
+        assert!(two.0 == "Get fire to 70% and cold to 75%" && two.1.starts_with("Fire is at 60% and cold at 60%. 70% is your character's limit for fire. Right now"));
         assert_eq!(of(own([70.0, 75.0, 75.0]), own([70.0, 75.0, 75.0]), HAVE), is("", ""));
         // a point or two isn't worth the page's sentence, and neither is anything once the damage is chosen
         assert_eq!(of(stats([73.0, 75.0, 75.0], 2000.0), done.clone(), HAVE), is("", ""));
@@ -385,8 +423,13 @@ mod tests {
     fn then_for_the_hits_you_survive() {
         let of = |to, title| headline(&plan(&stats([75.0; 3], 1300.0), &stats([75.0; 3], to), title, true));
         let h = of(1595.0, HAVE).unwrap();
-        assert_eq!((h.was.as_deref(), h.says.as_str(), h.note.as_str()), (Some("1,300 → "), "1,595 biggest hit you survive", "Surviving counts more in this plan. What helps most for the least trouble comes first."));
+        assert_eq!((h.was.as_deref(), h.says.as_str(), h.note.as_str()), (Some("1,300 → "), "1,595 biggest physical hit you survive", "Surviving counts more in this plan. What helps most for the least trouble comes first."));
         assert_eq!(of(1595.0, FIND).unwrap().note, "That's at most, if every step works out. Surviving counts more in this plan. What helps most for the least trouble comes first.");
+        // another type is the weakest after it: still the same one before and after
+        let chaos = |s: Stats, h: f64| { let mut s = s; s.0.insert("ChaosMaximumHitTaken".into(), h); s };
+        let of2 = |a: (f64, f64), b: (f64, f64)| headline(&plan(&chaos(stats([75.0; 3], a.0), a.1), &chaos(stats([75.0; 3], b.0), b.1), HAVE, true)).map(|h| (h.was.unwrap_or_default(), h.says));
+        assert_eq!(of2((1400.0, 400.0), (1420.0, 1500.0)), Some(("400 → ".into(), "1,500 biggest chaos hit you survive".into())));
+        assert_eq!(of2((1400.0, 600.0), (2100.0, 700.0)), Some(("1,400 → ".into(), "2,100 biggest physical hit you survive".into())));
         // nothing within reach helps: today's sentence
         assert_eq!(of(1320.0, HAVE), None);
         assert_eq!(headline(&plan(&stats([75.0; 3], 2000.0), &stats([75.0; 3], 9000.0), HAVE, true)), None);
@@ -400,11 +443,14 @@ mod tests {
         let (short, fine) = (stats([60.0, 45.0, 75.0], 2000.0), stats([75.0; 3], 2000.0));
         let p = plan(&short, &fine, FIND, true);
         let west = Goal::Boss(boss("MapUniqueReactor_01"));
-        assert_eq!(of(&Goal::First, &short, Some(&p), &t, false), is("Next: your first map", "Doryani in the Ziggurat Refuge gives you a tier 1 waystone. Get fire and cold to 75% first. The plan above goes for that."));
+        assert_eq!(of(&Goal::First, &short, Some(&p), &t, false), is("Next: your first map", "Doryani in the Ziggurat Refuge gives you a tier 1 waystone. You can go now, but be careful: your fire and cold resistances are 60% and 45%, and maps ask for 75%. The plan above goes for that."));
+        // what's risky for a waystone has to wait here, too
+        let low = stats([60.0, 30.0, 75.0], 2000.0);
+        assert!(of(&Goal::Boss(boss("MapUberBoss_IronCitadel_Quest")), &low, None, &t, false).1.contains("or higher. Get fire and cold to 75% first."));
         assert_eq!(of(&Goal::First, &fine, None, &t, false).1, "Doryani in the Ziggurat Refuge gives you a tier 1 waystone. By the app's estimate you're sturdy enough for tier 1 maps.");
         let needs = "Doryani's quest leads there, past a Precursor Tower and the Ancient Gateway. Takes a tier 5 waystone or higher.";
         let hits = "Hits mostly with fire damage, and some physical.";
-        assert_eq!(of(&west, &short, None, &t, false), is("Next: Precursor Separator, in the Western Gateway", &format!("{needs} Get fire and cold to 75% first. {hits}")));
+        assert_eq!(of(&west, &short, None, &t, false), is("Next: Precursor Separator, in the Western Gateway", &format!("{needs} You can go now, but be careful: your fire and cold resistances are 60% and 45%, and maps ask for 75%. {hits}")));
         assert_eq!(of(&west, &fine, Some(&p), &t, false).1, format!("{needs} By the app's estimate you're sturdy enough for tier 5 maps. The boss hits harder than anything in them. {hits} The biggest physical hit you survive is 2,000. That's your weak spot: for every other kind it's at least 4,000."));
         // the damage is chosen: no nagging about resistances here
         let chose = Trail { choice: Some(Choice::Damage), ..t.clone() };
@@ -414,15 +460,15 @@ mod tests {
         assert_eq!(say(850.0, &t, false), "You'd be too thin there: the biggest physical hit you survive is 850. By the app's estimate the harder-hitting ordinary monsters there can take more than half of that in one hit, and rares hit harder.");
         assert_eq!(say(1300.0, &t, false), "You'd be on the thin side there: the biggest physical hit you survive is 1,300. By the app's estimate the harder-hitting ordinary monsters there can take a third or more of that in one hit, and rares hit harder.");
         let been = Trail { through: 69, ..t.clone() };
-        assert_eq!(say(850.0, &been, false), "You've come through tier 5 before, but one or two hits can kill you.");
-        assert!(say(1300.0, &been, false).starts_with("You've come through tier 5 before. The biggest physical hit you survive is 1,300."));
+        assert_eq!(say(850.0, &been, false), "You've come through tier 5 maps before, but one or two hits can kill you.");
+        assert!(say(1300.0, &been, false).starts_with("You've come through tier 5 maps before. The boss hits harder than anything in them. The biggest physical hit you survive is 1,300."));
         let mut dodgy = stats([75.0; 3], 850.0);
         dodgy.0.insert("Evasion".into(), 5000.0);
         assert!(of(&west, &dodgy, None, &t, false).1.contains("and rares hit harder. Dodging and blocking aren't counted in that. Hits"));
         // a real step up from where you've been
         let ash = boss("MapUberBoss_Monolith");
         let geonor = of(&Goal::Boss(boss("MapUberBoss_IronCitadel_Quest")), &fine, None, &been, false).1;
-        assert_eq!(geonor, "Takes a tier 10 waystone or higher. By the app's estimate you're sturdy enough for tier 10 maps. The boss hits harder than anything in them. Monsters there have about 65% more life than where you've been, so more damage helps most now. Hits mostly with physical damage, and some cold.");
+        assert_eq!(geonor, "Takes a tier 10 waystone or higher. By the app's estimate you're sturdy enough for tier 10 maps. The boss hits harder than anything in them. Monsters there have about 65% more life than where you've been, so fights take longer. Hits mostly with physical damage, and some cold.");
         // no verdict at the Arbiters, however little you survive; trying again is free, but not in hardcore
         let says = of(&Goal::Boss(ash), &stats([75.0; 3], 500.0), None, &t, false).1;
         assert_eq!(says, "Takes the two fragments from Count Geonor and Doryani. You can try as often as you like there, and dying costs nothing. Hits mostly with fire damage, and some physical. The biggest physical hit you survive is 500. That's your weak spot: for every other kind it's at least 1,000.\nTwo of his fire attacks hit many times harder than the rest: get out of them, don't try to survive them.");
@@ -434,7 +480,9 @@ mod tests {
         assert_eq!(of(&Goal::First, &Stats::default(), None, &t, false).1, "Doryani in the Ziggurat Refuge gives you a tier 1 waystone.");
         // deaths
         let died = |n: i64| Trail { deaths: (0..n).map(|i| (999_000 - i, 69)).collect(), ..t.clone() };
-        assert!(of(&west, &fine, None, &died(2), false).1.starts_with("You died twice in maps like these lately. A tier lower is a good place to get the steps above. Doryani's quest"));
+        assert!(of(&west, &fine, None, &died(2), false).1.starts_with("You died twice in maps like these lately. A tier lower is a good place to work on the steps above. Doryani's quest"));
+        let halls = Trail { deaths: vec![(999_000, 79), (998_000, 79)], ..t.clone() };
+        assert!(of(&Goal::Boss(boss("MapMothersoul_Male_Quest")), &fine, None, &halls, false).1.contains("the steps above. This place takes a tier 15 waystone or higher."));
         // and then nobody says that all is well
         assert!(!of(&west, &fine, None, &died(2), false).1.contains("sturdy") && !of(&Goal::Done, &fine, None, &died(2), false).1.contains("sturdy"));
         assert!(of(&west, &fine, None, &died(3), false).1.starts_with("You died three times in maps like these lately."));
@@ -448,9 +496,11 @@ mod tests {
         assert_eq!(danger(&stats([75.0; 3], 700.0), 72, 72), None);
         assert_eq!(danger(&stats([75.0; 3], 3000.0), 72, 0), None);
         let gap = |element, has, limit| Gap { element, has, limit };
+        let drop = |element, was, has| Loss { element, was, has, limit: 75.0 };
         assert_eq!(drops_line(&[]), None);
-        assert_eq!(drops_line(&[gap("fire", 52.0, 75.0)]).as_deref(), Some("Fire drops to 52%. In maps you want 75%, so find it in another slot first."));
-        assert_eq!(drops_line(&[gap("lightning", -3.0, 75.0), gap("fire", 52.0, 75.0)]).as_deref(), Some("Fire drops to 52% and lightning to -3%. In maps you want 75%, so find them in another slot first."));
+        assert_eq!(drops_line(&[drop("lightning", Some(-6.0), -22.0)]).as_deref(), Some("Lightning drops from -6% to -22%. In maps you want 75%, so find it in another slot first."));
+        assert_eq!(drops_line(&[drop("fire", None, 52.0)]).as_deref(), Some("Fire drops to 52%. In maps you want 75%, so find it in another slot first."));
+        assert_eq!(drops_line(&[drop("fire", None, 52.0), drop("lightning", None, -3.0)]).as_deref(), Some("Fire drops to 52% and lightning to -3%. In maps you want 75%, so find them in another slot first."));
         assert_eq!(short_line(&[gap("lightning", -6.0, 75.0)]), "Your lightning resistance is -6%, and maps ask for 75%.");
         assert_eq!(short_line(&[gap("lightning", -27.0, 75.0), gap("cold", 25.0, 75.0), gap("fire", 33.0, 75.0)]), "Your fire, cold and lightning resistances are 33%, 25% and -27%, and maps ask for 75%.");
         assert_eq!(short_line(&[gap("cold", 25.0, 70.0)]), "Your cold resistance is 25%, and you can have 70%.");
@@ -483,10 +533,10 @@ mod tests {
         let now = stats([-2.0, 7.0, -6.0], 900.0);
         let h = headline(&plan(&now, &stats([75.0; 3], 900.0), FIND, true)).unwrap();
         let o = Outcome { finds: true, ..Default::default() };
-        let mut all = vec![h.note, choice_note(&Outcomes { resistances: o.clone(), damage: o }).unwrap().to_string()];
-        for b in crate::road::path() {
+        let mut all = vec![h.note, choice_note(&Outcomes { resistances: o.clone(), damage: o, now: (0.0, 0.0) })];
+        for (b, through) in crate::road::path().into_iter().flat_map(|b| [(b, 0), (b, b.level)]) {
             for hit in [900.0, 1500.0, 9000.0] {
-                let t = next_text(&Goal::Boss(b), &stats([75.0; 3], hit), None, &Trail::default(), false, 0).1;
+                let t = next_text(&Goal::Boss(b), &stats([75.0; 3], hit), None, &Trail { through, ..Default::default() }, false, 0).1;
                 assert!(!t.contains("ready") && !t.contains("sturdy enough") || t.contains(&format!("sturdy enough for tier {} maps. The boss hits harder than anything in them.", b.tier)), "{t}");
                 assert!(b.tier > 0 || !t.contains("estimate"), "{t}");
                 all.push(t);

@@ -523,6 +523,7 @@ mod selftest {
         check(same(&ask(vec![serde_json::json!({})]), you), "the character changed");
         // the rare a step tells you to look for is the one it measured, stat for stat, and the one the item page counts with
         // (when crafting is the best way, it's what that typically gives that was measured)
+        let shown = crate::brain::show(s, &std::sync::Arc::new(a.clone()), &p);
         for (x, c) in p.steps.iter().zip(cases.iter().skip(1)).filter(|(x, _)| x.kind == crate::brain::StepKind::Gear && x.how[0].starts_with("Look for") && !crate::craftplan::craft_first(&x.ways)) {
             let slot = x.slot.clone().unwrap_or_default();
             let raw = c["items"][&slot].as_str().unwrap_or_default();
@@ -531,7 +532,7 @@ mod selftest {
             // (" and " also joins two resistances in one line)
             let words = |v: &mut Vec<String>| { let mut w: Vec<String> = v.iter().flat_map(|l| l.split(' ').filter(|w| *w != "and").map(String::from).collect::<Vec<_>>()).collect(); w.sort(); w };
             check(words(&mut measured) == words(&mut told), &format!("{} doesn't say what it measured", x.id));
-            check(x.how.len() <= 6 && a.items.as_ref().and_then(|i| i.slots.get(&slot)?.ideal.as_ref()).map_or(false, |i| crate::engine::ideal_text(i, a.level()) == raw), &format!("{}: the rare isn't the one the rest of the app shows", x.id));
+            check(x.how.len() <= 6 && shown.items.as_ref().and_then(|i| i.slots.get(&slot)?.ideal.as_ref()).map_or(false, |i| crate::engine::ideal_text(i, a.level()) == raw), &format!("{}: the rare isn't the one the rest of the app shows", x.id));
         }
         // the coach's tools: the plan, and the plan's own points and an item measured through names
         let t = crate::coach::run_tool(s, req, "current_plan", &serde_json::json!({}));

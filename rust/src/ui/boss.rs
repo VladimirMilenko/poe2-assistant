@@ -23,11 +23,23 @@ pub struct MapChoice {
     pub chosen: Option<Choice>,
     /// the two rows; false = one quiet line with "Change"
     pub open: bool,
-    /// where each way leads. None = the other one isn't worked out (yet): the rows go without their lines. Never None before the
-    /// first choice
+    /// where each way leads. None = the other one isn't worked out (yet). Never None before the first choice
     pub both: Option<Outcomes>,
+    /// where the plan on screen leads, for as long as `both` isn't there
+    pub shown: Option<Outcome>,
+    /// the other one couldn't be worked out
+    pub failed: bool,
 }
 impl MapChoice {
+    /// The line under a way.
+    pub fn line(&self, c: Choice) -> String {
+        match (&self.both, &self.shown) {
+            (Some(b), _) => crate::mapwords::choice_line(b.get(c)),
+            (_, Some(o)) if c == self.used() => crate::mapwords::choice_line(o),
+            _ if self.failed => "This couldn't be worked out right now.".into(),
+            _ => "Being worked out.".into(),
+        }
+    }
     /// The one the plan on screen follows.
     pub fn used(&self) -> Choice {
         self.chosen.unwrap_or(Choice::Resistances)
@@ -72,6 +84,8 @@ impl Ways {
     }
 }
 
+/// The other way is given up after this many runs more than one that came to nothing.
+const TRIES: u8 = 1;
 /// What Home shows. `short`: a resistance is clearly short now. `both`: where the ways lead, and if that's something to decide.
 fn choice_shown(chosen: Option<Choice>, open: bool, short: bool, both: Option<&(Outcomes, bool)>) -> Option<MapChoice> {
     let matter = both.map(|b| b.1);
@@ -80,7 +94,7 @@ fn choice_shown(chosen: Option<Choice>, open: bool, short: bool, both: Option<&(
         Some(Choice::Resistances) => open || short && matter != Some(false),
         Some(Choice::Damage) => true, // the way back
     };
-    show.then(|| MapChoice { chosen, open: open || chosen.is_none(), both: both.map(|b| b.0.clone()) })
+    show.then(|| MapChoice { chosen, open: open || chosen.is_none(), both: both.map(|b| b.0.clone()), shown: None, failed: false })
 }
 /// What a click on a way takes.
 #[derive(Debug, PartialEq)]
@@ -147,8 +161,11 @@ impl Store {
     fn maps_moved(&mut self, before: Option<Maps>, cx: &mut Context<Self>) {
         match self.maps_now() {
             now if now == before => {}
-            // it only makes a difference to the other way
+            // it only makes a difference to the other way, unless that's what was chosen a moment ago and isn't there yet
             Some(m) if !m.caps => {
+                if self.stop_waiting() {
+                    return self.analyze(cx);
+                }
                 self.ways.outdated();
                 self.think_of_other(cx);
             }
@@ -165,11 +182,17 @@ impl Store {
     /// None = nothing to decide, or not known yet: show nothing.
     pub fn map_choice(&self) -> Option<MapChoice> {
         let a = self.analysis.as_ref().filter(|a| self.in_maps() && a.you.is_some())?;
-        choice_shown(self.trail().choice, self.ways.open, short(a), self.ways.both.as_ref())
+        let mut c = choice_shown(self.trail().choice, self.ways.open, short(a), self.ways.both.as_ref())?;
+        c.shown = self.brain.as_ref().filter(|p| p.maps.map(Maps::choice) == Some(c.used())).map(|p| Outcome::of(p));
+        c.failed = self.ways.tries > TRIES;
+        Some(c)
     }
     /// Take a way. Also folds the rows, when it's the one in use.
     pub fn choose_way(&mut self, c: Choice, cx: &mut Context<Self>) {
         self.boss_progress_mut().trail.choice = Some(c);
+        if let Some(t) = self.st.learn.get_mut(self.track.as_deref()).filter(|_| self.boss_who.is_empty()) {
+            t.choice = Some(c);
+        }
         self.ways.open = false;
         self.save(cx);
         if self.stop_waiting() {
@@ -220,7 +243,7 @@ impl Store {
             self.ways.both = None;
             return;
         };
-        if shown.maps.map(Maps::choice) != Some(m.choice()) || self.ways.tries > 1 || !(short(&a) || self.ways.open) {
+        if shown.maps.map(Maps::choice) != Some(m.choice()) || self.ways.tries > TRIES || !(short(&a) || self.ways.open) {
             self.ways.both = None;
             return;
         }
@@ -229,7 +252,8 @@ impl Store {
         self.ways.going = true;
         let (svc, run) = (self.svc.clone(), self.ways.run.clone());
         let no = run.load(Ordering::SeqCst);
-        let rx = bg(move || crate::brain::think_aside(&svc, &shown, &req, &asked, &|| run.load(Ordering::SeqCst) != no));
+        let on_screen = a.clone();
+        let rx = bg(move || crate::brain::think_aside(&svc, &on_screen, &req, &asked, &|| run.load(Ordering::SeqCst) != no));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err(anyhow::anyhow!("failed")));
             let _ = this.update(cx, |s, cx| {
@@ -239,8 +263,7 @@ impl Store {
                 s.ways.going = false;
                 match r {
                     Ok(Some(w)) => {
-                        let (this, that) = (Outcome::of(&p), Outcome::of(&w.plan));
-                        let both = if m.caps { Outcomes { resistances: this, damage: that } } else { Outcomes { resistances: that, damage: this } };
+                        let both = Outcomes::of(m, &p, &w.plan);
                         let matter = both.matter(&a.you().state.stats);
                         s.ways.both = Some((both, matter));
                         s.ways.other = Some(w);
@@ -275,7 +298,7 @@ impl Store {
         self.replanning = false;
         self.coach = None; // it was about the other plan
         if let Some(t) = self.st.learn.get_mut(self.track.as_deref()) {
-            t.keep(&w.analysis, &w.plan, vec![], now_ms());
+            t.switch(&w.analysis, &w.plan, now_ms());
         }
         self.save(cx);
         self.offers_into_plan();
@@ -312,6 +335,14 @@ fn short(a: &Analysis) -> bool {
 }
 
 impl Store {
+    /// One of your own characters.
+    pub(super) fn yours(&self, name: &str) -> bool {
+        (!name.is_empty() && self.boss_who == name) || self.chars.iter().any(|c| c.name == name) || self.st.acts.contains_key(name)
+    }
+    /// The game's log names whoever levels up, which is rare in maps. Something else showed that this one is being played.
+    pub(super) fn plays(&self, name: &str) {
+        self.svc.log.status.lock().unwrap().character = Some(name.to_string());
+    }
     /// The character the app shows. (Reads a file: kept in `boss_who`.)
     pub(super) fn playing(&self) -> String {
         if !self.st.use_account {
@@ -323,8 +354,7 @@ impl Store {
     /// name that isn't one of yours says nothing.)
     pub(super) fn someone_else(&self) -> Option<String> {
         let who = self.svc.log.status.lock().unwrap().character.clone()?;
-        let yours = self.chars.iter().any(|c| c.name == who) || self.st.acts.contains_key(&who);
-        Some(who).filter(|w| yours && !self.boss_who.is_empty() && *w != self.boss_who)
+        Some(who).filter(|w| self.yours(w) && !self.boss_who.is_empty() && *w != self.boss_who)
     }
     /// With the area the game's log last named, also when the app wasn't running then.
     fn boss_progress(&self) -> Progress {
@@ -378,7 +408,7 @@ impl Store {
     pub(super) fn boss_area(&mut self, code: &str, level: u32, cx: &mut Context<Self>) {
         let (before, new) = (self.maps_now(), act_num(&self.st.act) == 6);
         let p = self.boss_progress_mut();
-        road::step(p, code, level, now_ms(), new);
+        road::step(p, code, level, now_ms(), new, true);
         p.enter(code, level);
         self.save(cx);
         if self.leave_boss(cx) {
@@ -517,6 +547,16 @@ mod tests {
         }
         assert_eq!(choice_shown(None, false, true, Some(&yes)).unwrap().used(), Resistances);
         assert_eq!(choice_shown(Some(Damage), false, true, None).unwrap().used(), Damage);
+    }
+    #[test]
+    fn the_way_on_screen_has_its_numbers_from_the_start() {
+        let mut c = choice_shown(Some(Damage), true, false, None).unwrap();
+        c.shown = Some(crate::maps::Outcome { damage: 3723.0, tanky: 6370.0, ..Default::default() });
+        assert!(c.line(Damage).ends_with("3,723 damage, 6,370 tankiness.") && c.line(Resistances) == "Being worked out.");
+        c.failed = true;
+        assert_eq!(c.line(Resistances), "This couldn't be worked out right now.");
+        c.both = Some(Outcomes::default());
+        assert!(c.line(Resistances).contains("0 damage"));
     }
     #[test]
     fn a_way_is_taken_with_as_little_work_as_possible() {
