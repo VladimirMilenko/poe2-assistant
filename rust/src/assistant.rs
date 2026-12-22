@@ -35,7 +35,7 @@ fn tier_of(name: &str) -> usize {
 }
 
 /// Support sockets per skill gem from the account character JSON (each skill gem lists its sockets).
-fn sockets_from_account(json: Option<&str>) -> HashMap<String, usize> {
+pub fn sockets_from_account(json: Option<&str>) -> HashMap<String, usize> {
     let mut out = HashMap::new();
     let Some(Ok(c)) = json.map(serde_json::from_str::<Value>) else { return out };
     let ch = if c["character"].is_object() { &c["character"] } else { &c };

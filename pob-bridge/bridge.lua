@@ -738,21 +738,62 @@ function Bridge.outputKeys(a)
 	return t
 end
 
+-- A copy of socket group `old` holding the gems written in `text` (PoB paste format). Gems the group already has keep their
+-- own settings (chosen stat set, minion, corruption…), only level and quality change.
+local function regroup(old, text)
+	local g = copyTable(old, true)
+	g.gemList = {}
+	local used = {}
+	for line in text:gmatch("[^\r\n]+") do
+		local name, level, quality = line:match("^%s*(.-)%s+(%d+)/(%d+)")
+		if name and name ~= "" then
+			local gi
+			for _, x in ipairs(old.gemList) do
+				if x.nameSpec == name and not used[x] then used[x] = true; gi = copyTable(x, true); break end
+			end
+			gi = gi or { asked = name, nameSpec = name, enabled = true, count = 1, enableGlobal1 = true, enableGlobal2 = true, corrupted = false, corruptLevel = 0 }
+			gi.level, gi.quality = tonumber(level), tonumber(quality)
+			g.gemList[#g.gemList + 1] = gi
+		end
+	end
+	build.skillsTab:ProcessSocketGroup(g)
+	local active = false
+	for _, gi in ipairs(g.gemList) do
+		local ge = gi.gemData and gi.gemData.grantedEffect or gi.grantedEffect
+		if gi.asked and not ge then error("no gem called " .. gi.asked) end -- (one PoB doesn't know that was there before is fine)
+		-- PoB counts support gems for the attribute requirement (+5 each) from this field, which only its main pass sets
+		if not ge then
+		elseif ge.support then gi.supportEffect = { grantedEffect = ge } else active = true end
+	end
+	if not active then error("no skill gem in the group") end
+	return g
+end
+
 -- Stats with each of several skill setups as the main skill (PoB paste format), measured one by one and reverted.
 -- a = { texts = { "Permafrost Bolts 9/0  1\nIce Bite II 1/0  1", ... } }
 function Bridge.evalGroups(a)
 	local st = build.skillsTab
+	local groups = st.socketGroupList
 	local prevMain = build.mainSocketGroup
+	-- the group the character already has this skill in, the main one first
+	local function own(name)
+		local function has(g)
+			for _, gi in ipairs(g and g.gemList or {}) do if gi.nameSpec == name then return true end end
+		end
+		if has(groups[prevMain]) then return prevMain end
+		for i, g in ipairs(groups) do if has(g) then return i end end
+	end
 	local out = {}
 	for i, text in ipairs(a.texts or {}) do
-		local before = #st.socketGroupList
-		st:PasteSocketGroup(text)
-		if #st.socketGroupList > before then
-			local idx = #st.socketGroupList
-			build.mainSocketGroup = idx
-			build.calcsTab.input.skill_number = idx
+		local at = own(text:match("^%s*(.-)%s+%d+/%d+") or "")
+		local old = at and groups[at]
+		local ok, new = pcall(regroup, old or { enabled = true, gemList = {}, mainActiveSkill = 1, mainActiveSkillCalcs = 1 }, text)
+		if ok then
+			at = at or #groups + 1
+			groups[at] = new
+			build.mainSocketGroup, build.calcsTab.input.skill_number = at, at
 			out[i] = quick()
-			table.remove(st.socketGroupList, idx)
+			groups[at] = old
 		else
 			out[i] = false
 		end
@@ -1014,67 +1055,183 @@ function Bridge.misc()
 	return { respec = data.goldRespecPrices, utility = utility }
 end
 
--- Hypotheticals, each measured on its own against the loaded character, which is left unchanged.
--- a = { cases = { { add = {nodeIds}, remove = {nodeIds}, items = { [slot] = rawText | "" (empty slot) }, group = "PoB skill group text" }, ... } }
--- Everything in one case applies together. `group` replaces the main skill's group. Returns { base = stats, results = { stats | false } }.
-local trialId = 1000000 -- item ids far above the ones PoB hands out
-function Bridge.whatIf(a)
-	local itemsTab, st = build.itemsTab, build.skillsTab
-	local calcFunc, baseOut = miscCalc()
-	local groups = st.socketGroupList
-	local prevMain, prevCount, prevShown = build.mainSocketGroup, #groups, st.displayGroup
-	local pasted = {} -- group text → processed group, shared by the cases of this call
-	local out = {}
-	for i, case in ipairs(a.cases or {}) do
-		local worn = {}
-		local ok, res = pcall(function()
-			for slotName, raw in pairs(case.items or {}) do
-				local slot = itemsTab.slots[slotName]
-				local id = 0
-				if raw ~= "" then
-					local item, err = tryItem(raw, slotName, function(text)
-						local it, e = newItem(text)
-						if not it then return nil, e end
-						trialId = trialId + 1
-						it.id = trialId
-						it:BuildModList()
-						return it
-					end)
-					if not item then error(err) end
-					id = item.id
-					itemsTab.items[id] = item
-				end
-				worn[#worn + 1] = { slot, slot.selItemId, id }
-				slot:SetSelItemId(id)
-			end
-			if case.group then
-				local group = pasted[case.group]
-				if group then
-					groups[prevCount + 1] = group
-				else
-					st:PasteSocketGroup(case.group)
-					group = groups[prevCount + 1]
-					if not group then error("skill group not accepted") end
-					pasted[case.group] = group
-				end
-				build.mainSocketGroup = prevCount + 1
-			end
-			local add, remove = {}, {}
-			for _, id in ipairs(case.add or {}) do local n = build.spec.nodes[id]; if n then add[n] = true end end
-			for _, id in ipairs(case.remove or {}) do local n = build.spec.allocNodes[id]; if n then remove[n] = true end end
-			return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
-		end)
-		groups[prevCount + 1] = nil
-		build.mainSocketGroup = prevMain
-		for j = #worn, 1, -1 do
-			local w = worn[j]
-			w[1]:SetSelItemId(w[2])
-			itemsTab.items[w[3]] = nil
+-- Hypotheticals, each measured on its own against the loaded character, which is left unchanged: see evalPlan.
+-- (On its own this appended `group` as an extra main skill: the replaced group's supports and buffs still counted, and the
+-- new supports were missing from the attribute requirements.)
+function Bridge.whatIf(a) return Bridge.evalPlan(a) end
+
+-- ───────── the brain: joint hypotheticals, reachable passives, legal supports ─────────
+
+-- An attribute passive with the attribute already chosen (unallocated ones have no stats yet). which = "Strength" | "Dexterity" | "Intelligence"
+local function withAttribute(node, which)
+	local tn = build.spec.tree.nodes[node.id]
+	for _, option in ipairs(tn and tn.options or {}) do
+		if option.dn == which then
+			local n = copyTableSafe(tn, true, true) -- as PassiveSpec:SwitchAttributeNode does
+			build.spec:ReplaceNode(n, option)
+			build.spec.tree:ProcessStats(n)
+			n.allocMode = node.allocMode or 0
+			return n
 		end
-		out[i] = ok and res or false
 	end
-	st.displayGroup = prevShown
-	return { base = pick(baseOut), results = out }
+	return node
+end
+
+-- Hypotheticals, each measured on its own on top of `common`; the loaded character is left unchanged.
+-- a = { common = case | nil, cases = { case, ... } }
+-- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" }, items = { [slot] = rawText | "" },
+--          group = text (replaces the main skill's gems), groups = { [group index] = text } }
+-- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text } }.
+local trialId = 1000000 -- item ids far above the ones PoB hands out
+function Bridge.evalPlan(a)
+	local itemsTab, st, spec = build.itemsTab, build.skillsTab, build.spec
+	local calcFunc, baseOut = miscCalc()
+	local base = pick(baseOut)
+	local flag = build.buildFlag
+	local worn, attrs = {}, {} -- items put in place, attribute passives built once per call
+	local function item(slotName, raw)
+		local it, err = tryItem(raw, "plan " .. slotName, function(text)
+			local new, e = newItem(text)
+			if not new then return nil, e end
+			trialId = trialId + 1
+			new.id = trialId
+			new:BuildModList()
+			return new
+		end)
+		if not it then error(err) end
+		itemsTab.items[it.id], worn[it.id] = it, true
+		return it.id
+	end
+	local function apply(case, undo)
+		for slotName, raw in pairs(case.items or {}) do
+			local slot = itemsTab.slots[slotName]
+			if not slot then error("no slot " .. tostring(slotName)) end
+			local prev = slot.selItemId
+			local id = raw ~= "" and item(slotName, raw) or 0
+			undo[#undo + 1] = function() slot:SetSelItemId(prev) end
+			slot:SetSelItemId(id)
+		end
+		local groups = {}
+		for i, text in pairs(case.groups or {}) do groups[tonumber(i)] = text end
+		if case.group then groups[build.mainSocketGroup] = case.group end
+		for i, text in pairs(groups) do
+			local old = st.socketGroupList[i]
+			if not old then error("no skill group " .. i) end
+			local new = regroup(old, text)
+			undo[#undo + 1] = function() st.socketGroupList[i] = old end
+			st.socketGroupList[i] = new
+		end
+	end
+	local function nodes(case, add, remove)
+		local attr = case.attr or {}
+		for _, id in ipairs(case.add or {}) do
+			local n = spec.nodes[id]
+			if n and not spec.allocNodes[id] then
+				local which = attr[tostring(id)]
+				if n.isAttribute and which then
+					local key = id .. which
+					attrs[key] = attrs[key] or withAttribute(n, which)
+					n = attrs[key]
+				end
+				add[n] = true
+			end
+		end
+		for _, id in ipairs(case.remove or {}) do
+			local n = spec.allocNodes[id]
+			if n then remove[n] = true end
+		end
+	end
+	local function rollback(undo) for j = #undo, 1, -1 do undo[j]() end end
+
+	local out, errors, common = {}, {}, a.common or {}
+	local cundo = {}
+	local ok, err = pcall(apply, common, cundo)
+	if ok then
+		for i, case in ipairs(a.cases or {}) do
+			local undo = {}
+			local ok2, res = pcall(function()
+				apply(case, undo)
+				local add, remove = {}, {}
+				nodes(common, add, remove)
+				nodes(case, add, remove)
+				return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
+			end)
+			rollback(undo)
+			out[i] = ok2 and res or false
+			if not ok2 then errors[tostring(i)] = tostring(res) end
+		end
+	end
+	rollback(cundo)
+	for id in pairs(worn) do itemsTab.items[id] = nil end
+	build.buildFlag = flag
+	if not ok then error(err) end
+	return { base = base, results = out, errors = next(errors) and errors or nil }
+end
+
+-- The part of the passive tree the character can reach within `maxDist` points, plus what is allocated (for connectivity).
+-- Left out: ascendancy passives, campaign reward passives, passives whose unlock condition isn't met.
+function Bridge.treeReach(a)
+	local spec, maxDist = build.spec, a.maxDist or 8
+	local function usable(n)
+		if n.ascendancyName or n.type == "OnlyImage" or n.type == "Mastery" or n.type == "AscendClassStart" then return false end
+		if n.alloc then return true end
+		return not n.isQuestReward and n.type ~= "ClassStart" and n.path and n.pathDist and n.pathDist > 0 and n.pathDist <= maxDist
+			and not n.isOnlyWeaponSet and not n.isMultipleChoiceOption
+	end
+	local out = {}
+	for id, n in pairs(spec.nodes) do
+		if usable(n) then
+			local links, sd = {}, {}
+			for _, o in ipairs(n.linked or {}) do if usable(o) then links[#links + 1] = o.id end end
+			for _, l in ipairs(n.sd or {}) do sd[#sd + 1] = l end
+			out[#out + 1] = {
+				id = id, name = n.dn, type = n.type, links = links, sd = sd, attr = n.isAttribute and true or false, alloc = n.alloc and true or false,
+				free = (n.isQuestReward or n.isFreeAllocate) and true or false, set = n.allocMode or 0,
+				dist = n.pathDist or 0, partial = (n.unknown or n.extra) and true or false,
+			}
+		end
+	end
+	return { nodes = out }
+end
+
+-- Supports the main skill (or group a.group) can use, with what they say and what PoB can't calculate about them.
+-- `tier` is the uncut support gem level they are cut from (0 = not cut from uncut gems: old or drop-only).
+function Bridge.supportCandidates(a)
+	local group = build.skillsTab.socketGroupList[a.group or build.mainSocketGroup]
+	local active
+	for _, s in ipairs(build.calcsTab.mainEnv.player.activeSkillList) do
+		if s.socketGroup == group and not (s.activeEffect.srcInstance and s.activeEffect.srcInstance.fromItem) then active = s; break end
+	end
+	active = active or build.calcsTab.mainEnv.player.mainSkill
+	local ATTR = { "Str", "Dex", "Int" }
+	local out = {}
+	for _, g in pairs(data.gems) do
+		local ge = g.grantedEffect
+		if ge.support and not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hidden and calcLib.canGrantedEffectSupportActiveSkill(ge, active) then
+			local lv = ge.levels[1] or {}
+			local lines, unknown = {}, {}
+			for _, set in ipairs(ge.statSets or {}) do
+				pcall(function()
+					local stats = calcLib.buildSkillInstanceStats({ level = 1, quality = 0 }, ge, set)
+					local text, map = data.describeStats(stats, set.statDescriptionScope)
+					for _, l in ipairs(text) do
+						local stat = map[l]
+						lines[#lines + 1] = stripColor(l)
+						if stat and not ((set.statMap and set.statMap[stat]) or data.skillStatMap[stat]) then unknown[#unknown + 1] = stripColor(l) end
+					end
+				end)
+			end
+			local fam = {}
+			for _, f in ipairs(ge.gemFamily or {}) do fam[#fam + 1] = f end
+			out[#out + 1] = {
+				name = g.name, tier = g.Tier or 0, lineage = ge.isLineage and true or false, attr = ATTR[ge.color or 0], family = fam,
+				reqLevel = lv.levelRequirement or 0, cost = lv.manaMultiplier or 0, spirit = lv.spiritReservationFlat or 0,
+				text = stripColor(ge.description), lines = lines, unknown = unknown,
+			}
+		end
+	end
+	table.sort(out, function(x, y) return x.name < y.name end)
+	return { skill = active.activeEffect.grantedEffect.name, supports = out }
 end
 
 -- Is what this file leaves out really without effect? The loaded character calculated by PoB's untouched code, compared
