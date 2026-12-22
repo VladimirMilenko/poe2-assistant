@@ -33,13 +33,6 @@ fn columns() -> Div {
 fn column(what: &'static str, item: String) -> Div {
     col().flex_1().min_w(px(280.)).gap(px(6.)).child(col().gap(px(0.)).pb(px(2.)).child(label(what)).child(body(item)))
 }
-/// A fact in the details of something: readable, small.
-fn fact(t: impl IntoElement) -> Div {
-    small(t).text_color(c(INK))
-}
-fn plural(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
-}
 
 /// A unique's mods, each with what it gives you now (Path of Building, one mod removed at a time) or what it does.
 pub fn loss_block(l: &crate::uniqueloss::Loss) -> Div {

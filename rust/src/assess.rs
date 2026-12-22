@@ -182,7 +182,9 @@ pub struct Connector {
 pub fn refund_plan(a: &Analysis) -> (Vec<RefundBranch>, Vec<Connector>) {
     let Some(r) = a.divergence.as_ref().and_then(|d| d.refunds.as_ref()) else { return (vec![], vec![]) };
     let connectors = r.nodes.iter().filter(|n| n.connector).map(|n| Connector { id: n.id, name: n.name.clone(), keeps: n.keeps.clone() }).collect();
-    let mut cands: Vec<&RefundNode> = r.nodes.iter().filter(|n| !n.connector && n.branch_ids.is_some() && n.without.is_some()).collect();
+    // (campaign reward passives sit on the tree too, but they cost no points and can't be refunded)
+    let reward = |id: &i64| crate::journey::QUEST_NODES.iter().any(|q| q.0 == *id);
+    let mut cands: Vec<&RefundNode> = r.nodes.iter().filter(|n| !n.connector && n.without.is_some() && n.branch_ids.as_ref().map_or(false, |b| !b.iter().any(reward))).collect();
     cands.sort_by(|x, y| y.branch_ids.as_ref().unwrap().len().cmp(&x.branch_ids.as_ref().unwrap().len()));
     let mut covered = std::collections::HashSet::new();
     let mut branches = vec![];

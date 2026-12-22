@@ -21,7 +21,6 @@ pub struct MainView {
     pub session_input: Entity<InputState>,
     pub log_input: Entity<InputState>,
     pub level_input: Entity<InputState>,
-    pub gear_input: Entity<TextareaState>,
     pub tree_view: Entity<TreeView>,
     pub chat_input: Entity<TextareaState>,
     pub profile_input: Entity<InputState>,
@@ -34,20 +33,6 @@ pub struct MainView {
 /// The rail: what you do while playing, then your character, then the app.
 const NAV: &[&[Tab]] = &[&[Tab::Home, Tab::Item, Tab::Journey, Tab::Coach], &[Tab::Gear, Tab::Skills, Tab::Passives, Tab::Stats], &[Tab::Setup]];
 
-/// Opening line of the pages that don't write their own yet.
-fn default_head(t: Tab) -> Option<(&'static str, &'static str)> {
-    Some(match t {
-        Tab::Item => ("Is it better than what you wear?", "Copy an item in game with Ctrl+C to find out."),
-        Tab::Journey => ("Your journey", "Campaign rewards, passive points, what's coming up and your journal."),
-        Tab::Coach => ("Ask anything", "Answers are checked on your own character."),
-        Tab::Skills => ("Your skills", "Your skills and supports against the build, within the sockets you have."),
-        Tab::Combat => ("How you fight", "How your damage and defences actually work."),
-        Tab::Stats => ("Your numbers", "Next to the build's at your level."),
-        Tab::Setup => ("Setup", "Your build, your character, the loot filter and the app."),
-        Tab::Home | Tab::Gear | Tab::Passives => return None,
-    })
-}
-
 impl MainView {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
@@ -59,19 +44,18 @@ impl MainView {
             let (ph, v) = (ph.to_string(), v.to_string());
             cx.new(|cx| TextareaState::new(window, cx).placeholder(ph).default_value(v))
         };
-        let plan_input = ta("Paste a Path of Building code or a build link (Maxroll, pobb.in, poe.ninja, …)", "", window, cx);
-        let char_input = ta("Paste your character's PoB code (PoB → Import from account → Export)", &st.char_text, window, cx);
-        let item_input = ta("Hover an item in game, press Ctrl+C, paste it here (Ctrl+V)", &st.candidate, window, cx);
-        let gear_input = ta("Optional: paste items you wear (one Ctrl+C each, separated by an empty line)", "", window, cx);
+        let plan_input = ta("Link or code", "", window, cx);
+        let char_input = ta("Path of Building: Import from account, then Export", &st.char_text, window, cx);
+        let item_input = ta("Paste an item here", &st.candidate, window, cx);
         let key_input = cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-…").masked(true));
-        let session_input = cx.new(|cx| InputState::new(window, cx).placeholder("POESESSID value").masked(true));
+        let session_input = cx.new(|cx| InputState::new(window, cx).placeholder("POESESSID").masked(true));
         let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("…\\Path of Exile 2\\logs\\Client.txt"));
         let level_input = cx.new(|cx| InputState::new(window, cx).default_value(format!("{}", st.level)));
         let tree_view = cx.new(|cx| TreeView::new(store.clone(), cx));
-        let chat_input = ta("Ask anything about your character, gear, skills or the build — or paste an item and ask about it", "", window, cx);
-        let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name for this setup"));
-        let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo on GitHub, or a folder with a newer build").default_value(crate::selfupdate::source().unwrap_or_default()));
-        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default() }
+        let chat_input = ta("Your question", "", window, cx);
+        let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("A name for it"));
+        let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo, or a folder").default_value(crate::selfupdate::source().unwrap_or_default()));
+        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default() }
     }
 
     // ───────── what's open ─────────
@@ -248,7 +232,7 @@ impl MainView {
             }
             let id = t.id;
             let st2 = store.clone();
-            note(t.tone, msg)
+            let toast = note(t.tone, sentences(&msg))
                 .w_full()
                 .px(px(S16))
                 .py(px(S12))
@@ -262,13 +246,14 @@ impl MainView {
                         s.toasts.retain(|x| x.id != id);
                         cx.notify();
                     })
-                })
+                });
+            toast.with_animation(SharedString::from(format!("toast-{id}")), Animation::new(REVEAL).with_easing(ease_out_quint()), |d, t| d.opacity(t))
         }))
     }
 }
 
 /// Screenshots of the lower part of a page: shift the content up (developer builds with `shots` only).
-fn shot_scroll(d: Div) -> Div {
+pub fn shot_scroll(d: Div) -> Div {
     #[cfg(feature = "shots")]
     return d.mt(px(-(super::shots::SCROLL.load(std::sync::atomic::Ordering::Relaxed) as f32)));
     #[cfg(not(feature = "shots"))]
@@ -281,6 +266,7 @@ pub fn ago(ms: i64) -> String {
         s if s < 60 => "just now".into(),
         s if s < 3600 => format!("{} min ago", s / 60),
         s if s < 86400 => format!("{} h ago", s / 3600),
+        s if s < 2 * 86400 => "yesterday".into(),
         s => format!("{} days ago", s / 86400),
     }
 }
@@ -302,13 +288,13 @@ impl Render for MainView {
             Tab::Passives => self.passives(window, cx),
         };
         let body: AnyElement = if tab == Tab::Passives {
-            div().flex_1().min_w_0().h_full().px(px(S24)).pt(px(S24)).pb(px(S24)).child(content).into_any_element()
+            // the tree goes to the edges of the window; its page places the rest
+            div().flex_1().min_w_0().h_full().child(content).into_any_element()
         } else {
             let views = matches!(tab, Tab::Stats | Tab::Combat).then(|| {
                 let st2 = store.clone();
                 row().child(segmented("stats-view", &[(Tab::Stats, "Your numbers"), (Tab::Combat, "In a fight")], &tab, move |t, _, cx| st2.update(cx, |s, cx| s.set_tab(*t, cx))))
             });
-            let head = default_head(tab).map(|(l, n)| page_head(lead(l), n));
             // each page has its own scroll position
             div()
                 .flex_1()
@@ -325,7 +311,7 @@ impl Render for MainView {
                         .pt(px(MARGIN))
                         .pb(px(80.))
                         .map(shot_scroll)
-                        .child(col().gap(px(S32)).children(views).children(head).child(content)),
+                        .child(col().gap(px(S32)).children(views).child(content)),
                 )
                 .into_any_element()
         };

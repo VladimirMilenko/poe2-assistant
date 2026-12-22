@@ -87,11 +87,6 @@ impl Todo {
     }
 }
 
-/// "four", "12"
-fn count(n: usize) -> String {
-    ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"].get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string())
-}
-
 /// The page's sentence and the line under it.
 fn headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
     let n = |x: f64| fmt_num(Some(x), 0);
@@ -252,7 +247,7 @@ impl MainView {
             .map(|h| {
                 let tab = h.tab;
                 press_row(SharedString::from(format!("h-{}", h.key)))
-                    .child(note(crate::assess::Tone::Orange, inks(&[(format!("{}  ", h.label), INK), (h.text, SOFT)])).flex_1())
+                    .child(note(crate::assess::Tone::Orange, inks(&[(format!("{}  ", h.label), INK), (sentences(&h.text), SOFT)])).flex_1())
                     .child(arrow())
                     .when_some(crate::assess::glossary(h.key), |d, g| d.tooltip(move |_, cx| cx.new(|_| TipView(g.into())).into()))
                     .on_click(on(store, move |s, cx| s.set_tab(tab, cx)))
@@ -278,7 +273,7 @@ impl MainView {
             lines.push(note(crate::assess::Tone::Red, inks(&[(format!("You died{place} {}. ", ago(d.at)), INK), (d.cause.join(" "), SOFT)])));
         }
         if let Some((t, tn)) = s.area_level.and_then(|al| crate::extras::level_gap(a.level(), al)) {
-            lines.push(note(tn, t));
+            lines.push(note(tn, sentences(&t)));
         }
         // the plan has its own step for unspent points
         let planned = s.brain.as_ref().map_or(false, |p| p.steps.iter().any(|x| x.kind == StepKind::Points));
@@ -300,22 +295,5 @@ impl MainView {
             lines.push(line(format!("PoE2 Assistant {} is available", r.version), "Restarts the app. Your settings stay.", quiet("al-app", "Update").busy(s.app_update_busy).on_click(on(&self.store, |s, cx| s.apply_app_update(cx)))));
         }
         (!lines.is_empty()).then(|| section("Updates", None).child(rows(lines)))
-    }
-
-    /// The AI coach's game plan (on the coach's page).
-    pub fn game_plan(&self, s: &Store) -> Option<Div> {
-        if !s.key_present || s.analysis.as_ref().map_or(true, |a| a.you.is_none()) {
-            return None;
-        }
-        let ask = |t: &'static str| quiet("coach-plan", t).busy(s.coach_busy).on_click(on(&self.store, |s, cx| s.ask_coach(cx)));
-        Some(match &s.coach {
-            Some(Ok(co)) if !s.coach_busy => section(co.headline.clone(), None)
-                .child(rows(co.priorities.iter().map(|p| plain_row().items_start().child(label(crate::assess::cap(&p.urgency)).w(px(72.)).flex_none().pt(px(2.))).child(col().gap(px(2.)).flex_1().child(body(p.action.clone())).child(small(p.why.clone()))))))
-                .when(!co.where_you_diverge.is_empty(), |d| d.child(col().gap(px(S4)).pt(px(S12)).child(label("Where you differ from the build")).children(co.where_you_diverge.iter().map(|x| body(x.clone())))))
-                .children(co.warnings.iter().map(|w| note(crate::assess::Tone::Orange, w.clone())))
-                .child(row().child(ask("Ask again"))),
-            Some(Err(e)) if !s.coach_busy => col().child(note(crate::assess::Tone::Red, format!("The coach couldn't answer: {e}"))).child(row().child(ask("Try again"))),
-            _ => row().gap(px(S16)).child(ask("Write me a game plan")).child(small(if s.coach_busy { "Reading your character…" } else { "A short plan in plain words, from everything the app knows about you." }).flex_1()),
-        })
     }
 }

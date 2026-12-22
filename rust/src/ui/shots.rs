@@ -1,8 +1,10 @@
 //! Developer tool (`--features shots`): draws every page into PNG files from windows that are never shown, so the UI can
 //! be reviewed without touching the desktop.
 //!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
-//!   --state noplan|loading|error|full   other situations (full = made-up search results, alerts and saved setups)
+//!   --state noplan|loading|error|new|many|ready|full   other situations (full = made-up search results, alerts, a chat and
+//!       saved setups; many = the items checked before, all at once; new = nothing set up)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
+//!   --item file.txt   the item to check (else the last one copied)
 //!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
 //!   --click 900,455/300,520   click these points (px) on the first tab before its picture is taken
 //! Tabs: home item journey coach gear skills tree combat stats setup hud verdict. No trade or update requests are made.
@@ -74,7 +76,7 @@ async fn snap(win: AnyWindowHandle, dim: (f32, f32), path: std::path::PathBuf, c
 }
 
 /// Put the store in a situation that's hard to reach offline.
-fn stage(s: &mut Store, state: &str) {
+fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
     use crate::shop::{Buy, ShopPlan, SlotFind, UniquePick};
     match state {
         "noplan" => {
@@ -117,11 +119,50 @@ fn stage(s: &mut Store, state: &str) {
             s.update.status = Some(Ok(crate::update::Status { current: "fe64d19".into(), latest: "4ca8cb2".into(), available: true }));
             s.area_level = Some(42);
             s.st.journal.deaths.insert(0, crate::journey::DeathEntry { at: crate::account::now_ms() - 180_000, area: "The Dreadnought".into(), area_level: Some(42), level: 37.0, cause: vec!["Your fire resistance is 16%: fire hits did three times the damage they should.".into()] });
+            s.death = s.st.journal.deaths.first().cloned().map(|d| (d, Instant::now()));
+            s.key_present = true;
+            let say = |role: &str, text: &str| crate::config::ChatLine { role: role.into(), text: text.into() };
+            s.st.coach_chat = vec![
+                say("user", "Is Double Vision still good for me?"),
+                say("assistant", "Not really. It was fine ten levels ago.\n\n- **Damage:** a rare crossbow at your level gives +92%.\n- **What you'd lose:** nothing that matters for Permafrost Bolts."),
+                say("user", "What's my biggest weakness right now?"),
+                say("assistant", "Your **resistances**. Fire is at 16%, so a fire hit does more than three times what it should.\n\nDo this, in order:\n1. Put on the *Lizardscale Boots* from your backpack.\n2. Look for a ring with fire and cold resistance. Your left ring gives you the least, so replace that one first.\n3. Socket a resistance rune in your body armour."),
+            ];
+            s.coach = Some(Ok(serde_json::from_value(serde_json::json!({
+                "headline": "Fix your resistances, then your weapon",
+                "priorities": [
+                    { "area": "gear", "urgency": "now", "action": "Wear the Lizardscale Boots", "why": "They bring cold resistance to 45% and cost nothing." },
+                    { "area": "gear", "urgency": "soon", "action": "Buy a rare Bombard Crossbow with high physical damage", "why": "Your weapon is the biggest single limit on your damage." },
+                    { "area": "passives", "urgency": "later", "action": "Finish the Full Salvo cluster", "why": "It pays off once the weapon is there." }
+                ],
+                "where_you_diverge": ["You use Herald of Ice instead of Herald of Thunder. That's fine while levelling."],
+                "warnings": ["The act 3 boss deals mostly fire damage."]
+            })).expect("demo coach")));
+            let now = crate::account::now_ms();
+            s.st.journal.acts = vec![(1, 7 * 60, 1), (2, 5 * 60, 14), (3, 2 * 60, 26)].into_iter().map(|(act, min, level)| crate::extras::ActMark { character: "Me".into(), act, at: now - min * 60_000, level }).collect();
+            s.svc.log.status.lock().unwrap().character = Some("Me".into());
+            s.st.journal.levels = vec![(now - 50 * 60_000, 36), (now - 20 * 60_000, 37)];
+            s.st.combat_overrides.insert("conditionEnemyShocked".into(), false);
+            if let Some(ch) = s.check.as_mut() {
+                ch.price = Some(Ok(crate::trade::PriceInfo { total: 41, prices: vec![(3.0, "exalted".into()), (5.0, "exalted".into()), (8.0, "exalted".into())], url: "https://example.invalid".into(), basis: "4 of its 6 mods".into() }));
+                ch.ai = Some(Ok(serde_json::from_value(serde_json::json!({ "verdict": "skip", "confidence": "high", "summary": "The damage rolls are low for its level, and the rest doesn't help a crossbow build.", "pros": ["+2 to projectile skills"], "cons": ["Physical damage is far below what you have"] })).expect("demo opinion")));
+            }
             for n in ["Witchhunter, FragRound", "Second build with quite a long name"] {
                 s.st.profiles.push(crate::config::Profile { name: n.into(), ..Default::default() });
             }
             s.st.active_profile = "Witchhunter, FragRound".into();
         }
+        // several items at once: the last ones checked
+        "many" => {
+            let raws: Vec<String> = s.st.history.iter().take(14).map(|h| h.raw.clone()).collect();
+            s.check_many(raws, "backpack".into(), cx);
+        }
+        // the very first start
+        "new" => {
+            (s.analysis, s.brain, s.check) = (None, None, None);
+            s.st = crate::config::AppState::default();
+        }
+        "ready" => s.st.filter.enabled = true,
         _ => {}
     }
 }
@@ -162,7 +203,7 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
         println!("fonts: {} / {}", super::display_font(), super::text_font());
         println!("ready after {} ms", t0.elapsed().as_millis());
         store.update(cx, |s, cx| {
-            let raw = s.st.candidate.clone();
+            let raw = arg("--item").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_else(|| if arg("--item").is_some() { String::new() } else { s.st.candidate.clone() });
             if !raw.is_empty() && s.analysis.is_some() {
                 s.check_item(raw, true, cx);
             }
@@ -170,14 +211,28 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
         });
         cx.background_executor().timer(Duration::from_millis(2500)).await;
         store.update(cx, |s, cx| {
-            stage(s, &arg("--state").unwrap_or_default());
+            stage(s, &arg("--state").unwrap_or_default(), cx);
             if arg("--state").as_deref() == Some("full") {
                 s.toast("Copied. Paste it in the game's chat.", crate::assess::Tone::Green, cx);
             }
         });
+        if arg("--state").as_deref() == Some("many") {
+            while store.read_with(cx, |s, _| s.bulk_busy) {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+        }
         let mut clicks: Vec<Point<Pixels>> = arg("--click").unwrap_or_default().split('/').filter_map(|p| p.split_once(',').and_then(|(x, y)| Some(point(px(x.parse().ok()?), px(y.parse().ok()?))))).collect();
         for t in &tabs {
             if t == "hud" || t == "verdict" {
+                // the item card goes away by itself; take its picture as if the item was just copied
+                store.update(cx, |s, _| {
+                    if let Some(ch) = s.check.as_mut() {
+                        ch.at = Instant::now();
+                    }
+                    if let Some(w) = s.way.as_mut() {
+                        w.1 = Instant::now();
+                    }
+                });
                 let s2 = store.clone();
                 let hud = t == "hud";
                 let r = cx.update(|cx| cx.open_window(hidden(380., 640.), move |window, cx| cx.new(|cx| overlay::OverlayView::preview(s2, hud, window, cx)))).await;

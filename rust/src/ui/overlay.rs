@@ -1,18 +1,18 @@
-//! In-game overlay: two small always-on-top windows, each exactly the size of its card — the HUD (who you are, damage,
-//! problems, next steps) and the item card when you Ctrl+C an item. Nothing covers the rest of the screen; a card
+//! In-game overlay: two small always-on-top windows, each exactly the size of its card: the HUD (the next thing to do,
+//! your numbers, what's wrong) and the item card when you Ctrl+C an item (one word, the numbers behind it). Nothing covers the rest of the screen; a card
 //! that isn't showing is hidden entirely. Drag a card by its header (the window moves); positions are remembered.
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-#[allow(unused_imports)]
-use gpui_kit::component::{Disableable, Selectable, Sizable};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use super::store::Store;
-use super::tabs::verdict_card;
+use super::item::{card_item, card_waystone};
 use super::*;
-use crate::assess::{build_advice, health_checks, impact_level};
-use crate::combat::dps_of;
+use crate::assess::{build_advice, fmt_num, health_checks};
+use crate::brain::StepKind;
+use crate::combat::{dps_of, ehp_of};
 
 const VERDICT_SECS: u64 = 12;
 
@@ -187,14 +187,15 @@ impl OverlayView {
                 div()
                     .id(if which == Card::Hud { "hud-x" } else { "ver-x" })
                     .flex_none()
-                    .size(px(22.))
-                    .rounded(px(5.))
+                    .size(px(24.))
+                    .mr(px(-6.))
+                    .rounded(px(6.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .hover(|d| d.bg(ca(0xffffff, 0.08)))
-                    .child(icon(Ico::Close, 12., c(FAINT)))
+                    .child(icon(Ico::Close, 14., c(FAINT)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if which == Card::Hud {
@@ -219,51 +220,18 @@ impl OverlayView {
     }
 }
 
-/// Overlay card: opaque dark body with a soft wash of the accent colour at the top, accent-tinted hairline border.
-fn glass(width: f32, accent: u32) -> Div {
-    const BASE: u32 = BG;
-    div()
-        .flex()
-        .flex_col()
-        .w(px(width))
-        .bg(linear_gradient(180., linear_color_stop(c(mix(BASE, accent, 0.16)), 0.), linear_color_stop(c(BASE), 0.32)))
-        .border_1()
-        .border_color(c(mix(BASE, accent, 0.45)))
+/// The card: one flat, opaque surface with a hairline edge, so it holds against any scene behind it. The 1 px border is part
+/// of how the window is sized.
+fn panel(width: f32) -> Div {
+    div().flex().flex_col().w(px(width)).bg(c(BG)).border_1().border_color(c(EDGE))
 }
-/// Blend two colours (t = share of `b`), opaque.
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |x: u32, sh: u32| ((x >> sh) & 0xff) as f32;
-    let m = |sh: u32| ((ch(a, sh) * (1.0 - t) + ch(b, sh) * t).round() as u32) << sh;
-    m(16) | m(8) | m(0)
-}
-fn section(label: &str) -> Div {
-    div().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(FAINT)).child(SharedString::from(label.to_uppercase()))
-}
-/// One stat tile in the HUD's strip.
-fn stat(ic: Ico, value: String, label: &str, tn: Tone) -> Div {
-    let h = tone_hex(tn);
-    div()
-        .flex_1().min_w_0()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .px_2()
-        .py(px(7.))
-        .rounded(px(8.))
-        .bg(c(mix(BG, h, 0.1)))
-        .child(row().gap_1().child(icon(ic, 12., c(h))).child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value)))
-        .child(div().min_w_0().text_xs().text_color(c(MUTED)).child(label.to_string()))
-}
-fn kbd(k: &str) -> Div {
-    div().min_w_0().px(px(5.)).py(px(1.)).rounded(px(4.)).border_1().border_color(c(BORDER_STRONG)).bg(ca(0xffffff, 0.04)).text_xs().text_color(c(MUTED)).child(k.to_string())
-}
-fn keys(ks: &[&str], what: &str) -> Div {
-    row().gap(px(3.)).children(ks.iter().map(|k| kbd(k))).child(div().min_w_0().pl_1().text_xs().text_color(c(FAINT)).child(what.to_string()))
-}
-/// A warning line: tinted icon + text that wraps.
-fn line(ic: Ico, tn: Tone, body: Div) -> Div {
-    row().items_start().gap_2().child(div().mt(px(2.)).flex_none().child(icon(ic, 13., tone(tn)))).child(body.flex_1().min_w_0().text_xs().line_height(px(17.)))
+/// A number of the HUD, its label next to it.
+fn number(value: String, what: &str, warn: bool) -> Div {
+    col()
+        .gap(px(0.))
+        .flex_none()
+        .child(div().font_family(display_font()).text_size(px(T_TITLE)).line_height(px(26.)).font_features(tabular()).text_color(c(if warn { WARN } else { INK })).child(value))
+        .child(label(what.to_string()))
 }
 
 fn rect_tracker(slot: Rc<RefCell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
@@ -275,134 +243,110 @@ impl Render for OverlayView {
         let store = self.store.clone();
         let s = store.read(cx);
         let _ = window;
-        let root = div().bg(c(BG));
+        let root = div().bg(c(BG)).text_color(c(INK)).font_family(text_font());
         *self.rect.borrow_mut() = None;
         if !self.visible(cx) {
             return root;
         }
-        // HUD
         if self.which == Card::Hud {
-            let s = store.read(cx);
-            let you = s.analysis.as_ref().filter(|a| a.you.is_some()).map(|a| a.you());
-            let title_el = {
-                let logo = div().flex_none().size(px(26.)).rounded(px(7.)).bg(ca(GOLD, 0.16)).flex().items_center().justify_center().child(icon(Ico::Gem, 14., c(GOLD)));
-                let (name, sub) = match you {
-                    Some(y) => (
-                        y.state.who().to_string(),
-                        {
-                            let mut parts = vec![format!("Act {}", if s.st.act.is_empty() { "?" } else { s.st.act.as_str() })];
-                            if let Some(al) = s.area_level {
-                                parts.push(format!("area level {al}"));
-                            }
-                            parts.join(" · ")
-                        },
-                    ),
-                    None => ("PoE2 Assistant".to_string(), "Levelling companion".to_string()),
-                };
-                let mut r = row()
-                    .gap_2()
-                    .child(logo)
-                    .child(col().gap(px(0.)).min_w_0().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(name)).child(div().min_w_0().text_xs().text_color(c(FAINT)).child(sub)));
-                if let Some(y) = you {
-                    r = r.child(div().flex_none().px(px(7.)).py(px(1.)).rounded(px(5.)).bg(ca(GOLD, 0.16)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(GOLD)).child(format!("Lv {}", y.state.level)));
-                }
-                r.into_any_element()
+            let who = match s.analysis.as_ref().and_then(|a| a.you.as_ref()) {
+                Some(y) => format!("{}, level {}", y.state.who(), y.state.level),
+                None => "PoE2 Assistant".to_string(),
             };
-            let mut hud = glass(340., GOLD).relative().child(rect_tracker(self.rect.clone()));
-            let mut body = div().flex().flex_col().gap_3().px_3().pt_2().pb_3().child(self.header(Card::Hud, title_el, cx));
-            let s = store.read(cx);
-            match s.analysis.as_ref().filter(|a| a.you.is_some()) {
-                Some(a) => {
-                    let st = &a.you().state.stats;
-                    let res = ["FireResist", "ColdResist", "LightningResist"].iter().map(|k| st.get(*k).unwrap_or(0.0)).fold(f64::MAX, f64::min);
-                    let life = st.get("Life").unwrap_or(0.0);
-                    let es = st.get("EnergyShield").unwrap_or(0.0);
-                    body = body.child(
-                        row()
-                            .gap(px(6.))
-                            .child(stat(Ico::Swords, crate::assess::fmt_num(Some(dps_of(st)), 0), "DPS", Tone::Gold))
-                            .child(stat(Ico::Heart, crate::assess::fmt_num(Some(life), 0), if es >= 1.0 { "life (+ES)" } else { "life" }, Tone::Red))
-                            .child(stat(Ico::Shield, crate::assess::fmt_num(Some(crate::combat::ehp_of(st)), 0), "EHP", Tone::Blue))
-                            .child(stat(Ico::Flame, format!("{res:.0}%"), "lowest res", if res >= 75.0 { Tone::Green } else if res >= 40.0 { Tone::Yellow } else { Tone::Orange })),
-                    );
-                    if let Some((d, _)) = s.death.as_ref().filter(|d| d.1.elapsed() < Duration::from_secs(120)) {
-                        body = body.child(
-                            col()
-                                .gap_1()
-                                .p_2()
-                                .rounded(px(8.))
-                                .bg(ca(tone_hex(Tone::Red), 0.12))
-                                .border_1()
-                                .border_color(ca(tone_hex(Tone::Red), 0.3))
-                                .child(row().gap_2().child(icon(Ico::Skull, 14., tone(Tone::Red))).child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone(Tone::Red)).child(format!("You died{}", if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) }))))
-                                .children(d.cause.iter().take(2).map(|c_| div().min_w_0().text_xs().line_height(px(17.)).text_color(c(TEXT)).child(c_.clone()))),
-                        );
-                    }
-                    let mut warn: Vec<Div> = vec![];
-                    if let Some(al) = s.area_level {
-                        let gap = al as f64 - a.you().state.level;
-                        if gap >= 3.0 {
-                            warn.push(line(Ico::Skull, Tone::Orange, div().min_w_0().text_color(c(TEXT)).child(format!("Area level {al} is {gap:.0} above you — play carefully"))));
-                        }
-                    }
-                    for h in health_checks(a).into_iter().filter(|h| !h.ok) {
-                        warn.push(line(Ico::CircleAlert, Tone::Orange, div().text_color(c(MUTED)).child(div().min_w_0().text_color(c(TEXT)).font_weight(FontWeight::MEDIUM).child(h.label.to_string())).child(h.text)));
-                    }
-                    if !warn.is_empty() {
-                        body = body.child(col().gap(px(7.)).child(section("Watch out")).children(warn));
-                    }
-                    let adv = build_advice(a);
-                    if !adv.is_empty() {
-                        body = body.child(col().gap(px(7.)).child(section("Next up")).children(adv.iter().take(3).enumerate().map(|(i, ad)| {
-                            let (_, tn) = impact_level(ad.score);
-                            let h = tone_hex(tn);
-                            row()
-                                .items_start()
-                                .gap_2()
-                                .child(div().flex_none().size(px(18.)).rounded_full().bg(ca(h, 0.18)).flex().items_center().justify_center().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(h)).child(format!("{}", i + 1)))
-                                .child(div().flex_1().min_w_0().text_xs().line_height(px(17.)).text_color(c(TEXT)).child(ad.title.clone()))
-                        })));
-                    }
-                    if s.busy {
-                        body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 12., c(FAINT))).child(div().text_xs().text_color(c(FAINT)).child("Updating…")));
-                    }
-                }
-                None if s.busy => body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 12., c(FAINT))).child(muted("Calculating…"))),
-                None => body = body.child(muted("Open the assistant to set up your character.")),
-            }
-            body = body.child(row().flex_wrap().gap_3().pt_2().border_t_1().border_color(ca(0xffffff, 0.06)).child(keys(&["Ctrl", "C"], "check item")).child(keys(&["Ctrl", "Shift", "Space"], "hide")));
-            hud = hud.child(body);
-            return root.child(hud);
+            let head = self.header(Card::Hud, label(who).into_any_element(), cx).into_any_element();
+            let hud = hud_body(store.read(cx));
+            let card = panel(340.).relative().child(rect_tracker(self.rect.clone()));
+            return root.child(card.child(col().gap(px(S4)).px(px(S16)).pt(px(S8)).pb(px(S16)).child(head).child(hud)));
         }
 
         // item card
-        {
-            let s = store.read(cx);
-            let way = s.way.as_ref().filter(|w| w.2).map(|w| &w.0);
-            let accent = match way {
-                Some(w) => tone_hex(w.tone),
-                None => s.check.as_ref().and_then(|ch| ch.verdict.as_ref()).filter(|_| !s.checking).map_or(GOLD, |v| tone_hex(v.kind.text("", v.req_level).1)),
-            };
-            let title_el = row().gap_2().child(icon(if way.is_some() { Ico::Map } else { Ico::ScanSearch }, 14., c(accent))).child(div().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child(if way.is_some() { "WAYSTONE CHECK" } else { "ITEM CHECK" })).into_any_element();
-            let mut v = glass(360., accent).relative().child(rect_tracker(self.rect.clone()));
-            // upgrade found in game: three soft pulses of the border and a glow
-            if let Some(t) = s.flash_at.filter(|t| t.elapsed() < Duration::from_millis(1600)) {
-                let k = (t.elapsed().as_secs_f32() * std::f32::consts::PI * 2.0 / 0.53).sin().abs() * (1.0 - t.elapsed().as_secs_f32() / 1.6);
-                v = v.border_color(ca(tone_hex(Tone::Green), 0.35 + 0.65 * k)).bg(ca(tone_hex(Tone::Green), 0.10 * k + 0.0));
-            }
-            let mut body = div().flex().flex_col().gap_2().px_3().pt_2().pb_3().child(self.header(Card::Verdict, title_el, cx));
-            let s = store.read(cx);
-            if let Some(w) = s.way.as_ref().filter(|w| w.2) {
-                body = body.child(super::tabs::waystone_card(&w.0, false).p_0().border_0().bg(ca(0, 0.0)));
-            } else if s.checking {
-                body = body.child(row().gap_2().child(icon(Ico::RefreshCw, 13., c(FAINT))).child(muted("Checking the item…")));
-            } else if let Some(ch) = &s.check {
-                body = body.child(verdict_card(ch, s, &store, false).p_0().border_0().bg(ca(0, 0.0)));
-            }
-            v = v.child(body);
-            root.child(v)
+        let s = store.read(cx);
+        let way = s.way.as_ref().filter(|w| w.2).map(|w| &w.0);
+        let name = match (way, &s.check) {
+            _ if s.checking => String::new(),
+            (Some(w), _) => w.way.name.clone(),
+            (_, Some(ch)) => ch.compare.item.display_name(),
+            _ => String::new(),
+        };
+        let answer = match (way, &s.check) {
+            _ if s.checking => hero("One moment", T_HERO_SMALL, SOFT),
+            (Some(w), _) => card_waystone(w),
+            (_, Some(ch)) => card_item(ch, s),
+            _ => div(),
+        };
+        let mut card = panel(360.).relative().child(rect_tracker(self.rect.clone()));
+        // upgrade found in game: the edge pulses green three times
+        if let Some(t) = s.flash_at.filter(|t| t.elapsed() < Duration::from_millis(1600)) {
+            let k = (t.elapsed().as_secs_f32() * std::f32::consts::PI * 2.0 / 0.53).sin().abs() * (1.0 - t.elapsed().as_secs_f32() / 1.6);
+            card = card.border_color(ca(GOOD, 0.25 + 0.75 * k));
         }
+        let head = self.header(Card::Verdict, label(name).into_any_element(), cx).into_any_element();
+        root.child(card.child(col().gap(px(0.)).px(px(S16)).pt(px(S8)).pb(px(S16)).child(head).child(answer)))
     }
+}
+
+/// The HUD, most urgent first: what just killed you, the next thing to do, your numbers, what's wrong.
+fn hud_body(s: &Store) -> Div {
+    let Some(a) = s.analysis.as_ref().filter(|a| a.you.is_some()) else {
+        return small(if s.busy { "Working out your numbers…" } else { "Open the assistant to load your character." });
+    };
+    let st = &a.you().state.stats;
+    let mut out = col().gap(px(S16));
+
+    let mut danger = vec![];
+    if let Some((d, _)) = s.death.as_ref().filter(|d| d.1.elapsed() < Duration::from_secs(120)) {
+        let place = if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) };
+        danger.push(caution(Tone::Red, col().gap(px(0.)).child(fact(format!("You died{place}."))).children(d.cause.iter().take(2).map(|t| small(sentences(t))))));
+    }
+    if let Some(al) = s.area_level.filter(|al| *al as f64 - a.level() >= 3.0) {
+        danger.push(caution(Tone::Orange, fact(format!("This area is {:.0} levels above you. Play carefully.", al as f64 - a.level()))));
+    }
+    if !danger.is_empty() {
+        out = out.child(col().gap(px(S8)).children(danger));
+    }
+
+    // the next step: from the plan, else the best tip
+    let mut next: Vec<(String, Option<crate::assess::Delta>)> = match &s.brain {
+        Some(p) => p.steps.iter().map(|x| (x.title.clone(), Some(x.gain.clone()))).collect(),
+        None => build_advice(a).into_iter().map(|x| (x.title, x.impact)).collect(),
+    };
+    next.truncate(2);
+    let mut next = next.into_iter();
+    if let Some((t, d)) = next.next() {
+        out = out.child(
+            col()
+                .gap(px(S4))
+                .child(title(t))
+                .children(d.map(|d| gain(&d, false)))
+                .children(next.next().map(|(t, _)| small(format!("Then: {t}")))),
+        );
+    }
+
+    let res = [("fire", "FireResist"), ("cold", "ColdResist"), ("lightning", "LightningResist")].map(|(n, k)| (n, st.g(k)));
+    let low = res.iter().map(|r| r.1).fold(f64::MAX, f64::min);
+    let n = |x: f64| fmt_num(Some(x), 0);
+    out = out.child(
+        row()
+            .justify_between()
+            .gap(px(S16))
+            .child(number(n(dps_of(st)), "damage", false))
+            .child(number(n(st.g("Life")), "life", false))
+            .child(number(n(ehp_of(st)), "tankiness", false))
+            .child(number(format!("{low:.0}%"), "lowest res.", low < 75.0)),
+    );
+
+    let gems_planned = s.brain.as_ref().map_or(false, |p| p.steps.iter().any(|x| x.kind == StepKind::Gems));
+    let wrong: Vec<Div> = health_checks(a)
+        .into_iter()
+        .filter(|h| !h.ok && !(h.key == "gems" && gems_planned))
+        .map(|h| {
+            // resistances speak for themselves; the others need their name
+            let t = if h.key == "res" { sentences(&h.text) } else { format!("{}: {}", h.label, sentences(&h.text)) };
+            caution(Tone::Orange, small(t))
+        })
+        .collect();
+    out.when(!wrong.is_empty(), |d| d.child(col().gap(px(S4)).children(wrong)))
+        .child(label(if s.busy { "Updating…" } else { "Ctrl+C on an item checks it. Ctrl+Shift+Space hides this." }))
 }
 
 /// Win32 bits: tool window (no taskbar entry), never takes focus, click-through toggling.
@@ -489,13 +433,6 @@ mod native {
         }
     }
     #[cfg(windows)]
-    pub fn cursor_screen(scale: f32) -> Option<(f32, f32)> {
-        unsafe {
-            let mut p = POINT { x: 0, y: 0 };
-            (GetCursorPos(&mut p) != 0).then(|| (p.x as f32 / scale, p.y as f32 / scale))
-        }
-    }
-    #[cfg(windows)]
     pub fn cursor_over(hwnd: isize) -> bool {
         if hwnd == 0 {
             return false;
@@ -525,10 +462,6 @@ mod native {
     pub fn begin_move(_: isize) {}
     #[cfg(not(windows))]
     pub fn client_origin(_: isize) -> Option<(i32, i32)> {
-        None
-    }
-    #[cfg(not(windows))]
-    pub fn cursor_screen(_: f32) -> Option<(f32, f32)> {
         None
     }
     #[cfg(not(windows))]

@@ -1,13 +1,18 @@
 //! Native UI (GPUI + gpui-component): main window, in-game overlay, tray icon and global hotkeys.
+mod coach;
 mod gear;
 mod home;
+mod item;
+mod journey;
 mod kit;
+mod numbers;
 mod overlay;
+mod setup;
 #[cfg(feature = "shots")]
 mod shots;
+mod skills;
 mod store;
 mod tabs;
-mod tabs2;
 mod tree;
 mod view;
 
@@ -209,7 +214,7 @@ fn system_integration(store: Entity<Store>, cx: &mut App) {
                         if crate::service::looks_like_item(&t) {
                             s.check_item(t, true, cx);
                         } else {
-                            s.toast("No item on the clipboard — hover an item in game and press Ctrl+C.", Tone::Orange, cx);
+                            s.toast("No item copied yet. Point at one in the game and press Ctrl+C.", Tone::Orange, cx);
                         }
                     }
                 }

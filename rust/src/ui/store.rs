@@ -62,6 +62,7 @@ pub struct Bulk {
     pub source: String,
     pub rows: Vec<BulkRow>,
     pub failed: usize,
+    pub at: Instant,
 }
 
 pub struct UpdateState {
@@ -1163,7 +1164,7 @@ impl Store {
                             }
                             s.st.save();
                         }
-                        s.bulk = Some(Bulk { source, rows, failed });
+                        s.bulk = Some(Bulk { source, rows, failed, at: Instant::now() });
                     }
                     Ok(Err(e)) => s.toast(format!("{e:#}"), Tone::Red, cx),
                     Err(_) => {}

@@ -27,15 +27,16 @@
 //! ```
 //! `fold` / `is_open` / `toggle` on `MainView` keep what the player opened across re-renders (`MainView.expanded`).
 //!
-//! The functions under "older names" (`card`, `eyebrow`, `pill`, `metric`, …) keep not-yet-rewritten pages in the same
-//! language. Don't use them in new code.
+//! Smaller pieces: [`hero`] is only for the answer to a checked item; [`slim_row`] for tables; [`fact`] for the lines inside
+//! something that was opened; [`tick`] for checklists; `tabs::switch_row` for a setting that is on or off and
+//! `tabs::action_row` for something you can do. Texts from the engine side may say "x — y": show them through [`sentences`].
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Sizable, Theme};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::OnceLock;
 
-use crate::assess::{phrases, Delta, Tone};
+use crate::assess::{cap, phrases, Delta, Tone};
 
 // ───────── colour ─────────
 /// The one background, window caption included. Neutral, a hair above black.
@@ -60,6 +61,9 @@ pub const BAD: u32 = 0xf07167;
 
 // ───────── type ─────────
 pub const T_DISPLAY: f32 = 34.;
+/// The answer to a checked item: on the page, and over the game.
+pub const T_HERO: f32 = 64.;
+pub const T_HERO_SMALL: f32 = 40.;
 /// Large type is thin: between light and regular.
 pub const DISPLAY_WEIGHT: FontWeight = FontWeight(350.);
 pub const T_TITLE: f32 = 20.;
@@ -150,6 +154,10 @@ pub fn rows(items: impl IntoIterator<Item = impl IntoElement>) -> Div {
 pub fn plain_row() -> Div {
     row().gap(px(S16)).py(px(14.)).min_h(px(52.))
 }
+/// A line of a table.
+pub fn slim_row() -> Div {
+    plain_row().py(px(S8)).min_h(px(38.))
+}
 /// A clickable row. Its fill reaches past the text edge so the text stays aligned with the page.
 pub fn press_row(id: impl Into<ElementId>) -> Stateful<Div> {
     plain_row().id(id).mx(px(-BLEED)).px(px(BLEED)).rounded(px(R_CTRL)).cursor_pointer().hover(|d| d.bg(wash())).active(|d| d.bg(ca(0xffffff, 0.07)))
@@ -166,6 +174,10 @@ pub fn lead(t: impl IntoElement) -> Div {
 }
 fn lead_box() -> Div {
     div().min_w_0().font_family(display_font()).font_weight(DISPLAY_WEIGHT).text_size(px(T_DISPLAY)).line_height(px(44.)).text_color(c(INK)).font_features(tabular())
+}
+/// One answer, as large as it gets.
+pub fn hero(t: impl IntoElement, size: f32, hex: u32) -> Div {
+    lead_box().text_size(px(size)).line_height(px((size * 1.15).round())).text_color(c(hex)).child(t)
 }
 /// Display type in several inks, as one wrapping sentence.
 pub fn says<S: AsRef<str>>(parts: &[(S, u32)]) -> Div {
@@ -196,6 +208,23 @@ pub fn small(t: impl IntoElement) -> Div {
 /// Labels of numbers and columns.
 pub fn label(t: impl IntoElement) -> Div {
     small(t).text_color(c(FAINT))
+}
+/// A line in the details of something: readable, small.
+pub fn fact(t: impl IntoElement) -> Div {
+    small(t).text_color(c(INK))
+}
+/// "3 items"
+pub fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+/// "four", "12"
+pub fn count(n: usize) -> String {
+    ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"].get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string())
+}
+/// "Fire 16% — aim for 75%" → "Fire 16%. Aim for 75%".
+pub fn sentences(t: &str) -> String {
+    let parts: Vec<String> = t.split(" — ").enumerate().map(|(i, p)| if i == 0 { p.trim_end_matches('.').to_string() } else { cap(p) }).collect();
+    if parts.len() == 1 { t.to_string() } else { parts.join(". ") }
 }
 /// A number with its label underneath.
 pub fn figure(value: impl IntoElement, what: impl IntoElement, hex: u32) -> Div {
@@ -240,8 +269,12 @@ pub fn gain_or(d: &Delta, all: bool, none: &'static str) -> Div {
 /// The same from stored text ("damage +12%, tankiness -2%"): "+12% damage  −2% tankiness". Small.
 pub fn gain_text(t: &str) -> Div {
     div().flex().flex_row().flex_wrap().gap_x(px(S12)).min_w_0().text_size(px(T_SMALL)).line_height(px(19.)).font_features(tabular()).children(t.split(", ").map(|p| {
-        let (what, n) = p.rsplit_once(' ').filter(|(_, n)| n.starts_with(['+', '-'])).unwrap_or((p, ""));
-        div().min_w_0().text_color(c(if n.starts_with('+') { GOOD } else { SOFT })).child(if n.is_empty() { what.to_string() } else { format!("{} {what}", n.replace('-', "−")) })
+        // "damage +12%" or "+12% damage"
+        let p = match p.rsplit_once(' ').filter(|(_, n)| n.starts_with(['+', '-'])) {
+            Some((what, n)) => format!("{n} {what}"),
+            None => cap(p),
+        };
+        div().min_w_0().text_color(c(if p.starts_with('+') { GOOD } else { SOFT })).child(if p.starts_with('-') { p.replacen('-', "−", 1) } else { p })
     }))
 }
 /// `gain` at the end of a row, aligned right.
@@ -252,8 +285,11 @@ pub fn gain_end(d: &Delta, all: bool) -> Div {
 pub fn note(tn: Tone, t: impl IntoElement) -> Div {
     row().items_start().gap(px(S12)).child(div().size(px(6.)).mt(px(8.5)).rounded_full().flex_none().bg(tone(tn))).child(div().flex_1().min_w_0().text_size(px(T_BODY)).line_height(px(22.)).text_color(c(INK)).child(t))
 }
+/// `note` in small type, for the card over the game and for lists of points.
+pub fn caution(tn: Tone, t: impl IntoElement) -> Div {
+    row().items_start().gap(px(S8)).child(div().size(px(6.)).mt(px(6.5)).rounded_full().flex_none().bg(tone(tn))).child(div().flex_1().min_w_0().child(t))
+}
 /// Work in progress, said quietly.
-#[allow(dead_code)]
 pub fn working(t: impl IntoElement) -> Div {
     row().gap(px(S8)).child(gpui_kit::component::spinner::Spinner::new().small()).child(small(t))
 }
@@ -315,6 +351,18 @@ pub fn segmented<K: Clone + PartialEq + 'static>(id: &str, options: &[(K, &str)]
             .child(text.to_string())
             .on_click(move |_, w, cx| pick(&k, w, cx))
     }))
+}
+/// The box of a checklist.
+pub fn tick(on: bool) -> Div {
+    div()
+        .size(px(18.))
+        .flex_none()
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| d.bg(c(EDGE)).child(icon(Ico::Check, 13., c(INK))))
+        .when(!on, |d| d.border_1().border_color(c(EDGE)))
 }
 /// Mark at the end of a row that opens.
 pub fn chevron(open: bool) -> gpui_kit::component::Icon {
@@ -452,58 +500,12 @@ pub(crate) fn apply_theme(cx: &mut App) {
     t.tokens = gpui_kit::component::ThemeTokens::from(&t.colors);
 }
 
-// ───────── older names ─────────
-// Pages that haven't been rewritten with the primitives above use these. They draw the new language (no boxes, no
-// capitals, no badges), so those pages stay in keeping until their turn.
-pub const PANEL: u32 = SURFACE;
-pub const PANEL2: u32 = SURFACE;
-pub const BORDER: u32 = LINE;
-pub const BORDER_STRONG: u32 = EDGE;
-pub const TEXT: u32 = INK;
-pub const MUTED: u32 = SOFT;
-pub const GOLD: u32 = ACCENT;
-
-pub fn tone_hex(t: Tone) -> u32 {
-    match t {
+/// Colour of a small mark. Only problems and gains have one.
+pub fn tone(t: Tone) -> Hsla {
+    c(match t {
         Tone::Red => BAD,
         Tone::Orange => WARN,
         Tone::Teal | Tone::Green => GOOD,
-        Tone::Blue => 0x7fb0ea,
-        Tone::Gold => ACCENT,
-        Tone::Yellow | Tone::Violet => SOFT,
-        Tone::Gray => FAINT,
-    }
-}
-pub fn tone(t: Tone) -> Hsla {
-    c(tone_hex(t))
-}
-pub fn card() -> Div {
-    col().gap(px(S12))
-}
-pub fn accent_card(_: Tone) -> Div {
-    card()
-}
-pub fn h2(t: impl IntoElement) -> Div {
-    title(t)
-}
-pub fn eyebrow(t: impl IntoElement) -> Div {
-    label(t)
-}
-pub fn muted(t: impl IntoElement) -> Div {
-    small(t)
-}
-pub fn text(t: impl IntoElement) -> Div {
-    body(t)
-}
-pub fn pill(t: impl IntoElement, tn: Tone) -> Div {
-    small(t).flex_none().text_color(tone(tn))
-}
-pub fn dot(tn: Tone) -> Div {
-    div().size(px(6.)).rounded_full().bg(tone(tn)).flex_none()
-}
-pub fn value_bar(frac: f32, width: f32) -> Div {
-    progress(frac, width)
-}
-pub fn metric(what: impl IntoElement, value: impl IntoElement, sub: Option<(String, Tone)>, _: Ico, _: Tone) -> Div {
-    figure(value, what, INK).w(px(170.)).children(sub.map(|(t, tn)| label(t).when(matches!(tn, Tone::Orange | Tone::Red), |d| d.text_color(tone(tn)))))
+        _ => FAINT,
+    })
 }
