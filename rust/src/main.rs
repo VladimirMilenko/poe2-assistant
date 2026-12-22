@@ -128,6 +128,10 @@ mod selftest {
                 return 1;
             }
         };
+        if let Ok(f) = std::env::var("POE2_DUMP") {
+            // the whole analysis as JSON, to compare two versions of the engine layer
+            let _ = std::fs::write(f, serde_json::to_string_pretty(&*a).unwrap_or_default());
+        }
         let you = a.you();
         println!("analysis ok ({} ms): {} level {} — DPS {:.0}, life {:.0}", t0.elapsed().as_millis(), you.state.who(), you.state.level, crate::combat::dps_of(&you.state.stats), you.state.stats.g("Life"));
         println!("campaign rewards seen on the character: {:?}", crate::journey::inferred(&a));

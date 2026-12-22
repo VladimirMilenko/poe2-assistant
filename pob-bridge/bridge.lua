@@ -98,6 +98,58 @@ function hookCalcs(calcs)
 end
 hookCalcs(build.calcsTab.calcs)
 
+-- The unique item database, read name by name when PoB looks one up (boot.lua skips loading all of it at start).
+if main.uniqueDB and not next(main.uniqueDB.list) then
+	local byTitle
+	setmetatable(main.uniqueDB.list, { __index = function(list, name)
+		if type(name) ~= "string" then return nil end
+		if not byTitle then
+			byTitle = {}
+			for _, group in pairs(data.uniques) do
+				for _, raw in pairs(group) do
+					local title = raw:match("^%s*([^\r\n]+)")
+					if title then
+						byTitle[title] = byTitle[title] or {}
+						table.insert(byTitle[title], raw)
+					end
+				end
+			end
+		end
+		local from = 1
+		while true do
+			local cut = name:find(", ", from, true)
+			if not cut then return nil end
+			local raws = byTitle[name:sub(1, cut - 1)]
+			if raws then
+				byTitle[name:sub(1, cut - 1)] = nil -- once; also stops the item from looking itself up
+				for _, raw in ipairs(raws) do
+					local item = new("Item"):Item(raw, "UNIQUE", true)
+					if item.base then
+						itemLib.addRuneforgingBaseVariants(item)
+						rawset(list, item.name, item)
+					end
+				end
+				return rawget(list, name)
+			end
+			from = cut + 1
+		end
+	end })
+end
+
+-- Undo history and gem edit boxes belong to PoB's window; both cost time on every pasted skill group.
+local quietTab
+local function quietUI()
+	local st = build.skillsTab
+	if quietTab == st then return end
+	quietTab = st
+	local function nothing() end
+	st.AddUndoState, build.itemsTab.AddUndoState, build.configTab.AddUndoState = nothing, nothing, nothing
+	function st:SetDisplayGroup(group)
+		self.displayGroup = group
+		if group then self:ProcessSocketGroup(group) end
+	end
+end
+
 -- PoB's calculator for hypotheticals on the current character: calcFunc(override) → stats, and the stats as they are.
 -- Call it before changing anything temporarily: it is built from the state at that moment.
 local function miscCalc()
@@ -154,6 +206,20 @@ local function newItem(raw)
 	return item
 end
 
+-- Items that are only tried on, never put into the build: reading one takes as long as calculating with it, and the same
+-- ones are tried again and again. `use` keeps apart copies that may be worn at the same time (one per slot).
+local triedOn, triedCount = {}, 0
+local function tryItem(raw, use, make)
+	local key = (use or "") .. "\0" .. raw
+	local hit = triedOn[key]
+	if hit then return hit end
+	local item, err = (make or newItem)(raw)
+	if not item then return nil, err end
+	if triedCount >= 400 then triedOn, triedCount = {}, 0 end
+	triedOn[key], triedCount = item, triedCount + 1
+	return item
+end
+
 function Bridge.state()
 	local specs, sets, skillSets = {}, {}, {}
 	for i, spec in ipairs(build.treeTab.specList) do specs[#specs + 1] = { id = i, title = spec.title or ("Tree " .. i) } end
@@ -206,8 +272,9 @@ function Bridge.equip(a)
 			if slot and slot.selItemId ~= 0 and not a.items[slotName] then slot:SetSelItemId(0) end
 		end
 	end
-	for slotName, raw in pairs(a.items or {}) do
-		if MAIN[slotName] then
+	for _, slotName in ipairs(MAIN_SLOTS) do
+		local raw = (a.items or {})[slotName]
+		if raw then
 			local item, err = newItem(raw)
 			if item then
 				itemsTab:AddItem(item, true)
@@ -226,7 +293,7 @@ end
 
 -- PoB's own item comparison: stats of the whole character with the item swapped in.
 function Bridge.compare(a)
-	local item, err = newItem(a.raw)
+	local item, err = tryItem(a.raw)
 	if not item then return { error = err } end
 	local itemsTab = build.itemsTab
 	local slots = {}
@@ -267,8 +334,8 @@ function Bridge.uniqueMods()
 			local had = skillNames(cur)
 			local mods = {}
 			for i, l in ipairs(cur.explicitModLines or {}) do
-				local ok, copy = pcall(function()
-					local c = new("Item"):Item(cur:BuildRaw())
+				local ok, copy = pcall(tryItem, cur:BuildRaw(), "without" .. i, function(raw)
+					local c = new("Item"):Item(raw)
 					table.remove(c.explicitModLines, i)
 					c:BuildAndParseRaw()
 					return c
@@ -296,7 +363,7 @@ function Bridge.evaluateSlots(a)
 		if MAIN[slotName] then
 			local entry = { empty = pick(calcFunc({ repSlotName = slotName })) }
 			if spec.ideal then
-				local item = newItem(spec.ideal)
+				local item = tryItem(spec.ideal)
 				if item then entry.ideal = pick(calcFunc({ repSlotName = slotName, repItem = item })) end
 			end
 			res.slots[slotName] = entry
@@ -356,6 +423,8 @@ function Bridge.details()
 		local item = slot and build.itemsTab.items[slot.selItemId]
 		if item then items[slotName] = { raw = item:BuildRaw(), summary = itemSummary(item) } end
 	end
+	table.sort(ids)
+	table.sort(nodes, function(x, y) return x.id < y.id end)
 	return { level = build.characterLevel, groups = groups, mainSocketGroup = build.mainSocketGroup, nodes = nodes, nodeIds = ids, counts = counts, items = items }
 end
 
@@ -367,14 +436,15 @@ function Bridge.nodeImpact(a)
 	for _, id in ipairs(a.add or {}) do
 		local node = build.spec.nodes[tonumber(id)] or build.spec.nodes[id]
 		if node then
-			res.add[tostring(id)] = pick(calcFunc({ addNodes = { [node] = true } }))
+			local alone = pick(calcFunc({ addNodes = { [node] = true } }))
+			res.add[tostring(id)] = alone
 			-- realistic cost: allocate the whole path from your current tree to this node
 			if node.path and #node.path > 0 then
 				local set, ids = {}, {}
 				for _, pn in ipairs(node.path) do set[pn] = true; ids[#ids + 1] = pn.id end
 				res.path[tostring(id)] = #node.path
 				res.pathIds[tostring(id)] = ids
-				res.pathStats[tostring(id)] = pick(calcFunc({ addNodes = set }))
+				res.pathStats[tostring(id)] = #node.path == 1 and set[node] and alone or pick(calcFunc({ addNodes = set }))
 			end
 		end
 	end
@@ -506,7 +576,10 @@ function Bridge.combat()
 					if mods then
 						used = true
 						for _, m in ipairs(mods) do
-							if #sources < 4 and m.source and m.source ~= "" then sources[#sources + 1] = m.source end
+							if m.source and m.source ~= "" and not sources[m.source] then
+								sources[m.source] = true
+								sources[#sources + 1] = m.source
+							end
 						end
 					end
 				end
@@ -520,6 +593,14 @@ function Bridge.combat()
 				end
 			end
 			if used then
+				-- PoB collects them in no fixed order; what you wear or picked says more than "Config"
+				local list = {}
+				table.sort(sources, function(x, y)
+					if (x == "Config") ~= (y == "Config") then return y == "Config" end
+					return x < y
+				end)
+				for i = 1, math.min(4, #sources) do list[i] = sources[i] end
+				sources = list
 				relevant[#relevant + 1] = { var = v.var, label = stripColor(v.label), enemy = (v.ifEnemyCond ~= nil) or (v.var:match("^conditionEnemy") ~= nil), on = configInput()[v.var] == true, sources = sources }
 			end
 		end
@@ -638,7 +719,11 @@ local TYPE_CODE = { Notable = "N", Keystone = "K", Mastery = "M", ClassStart = "
 function Bridge.treeLayout()
 	local nodes, edges, seen = {}, {}, {}
 	local eo = {}
-	for id, node in pairs(build.spec.nodes) do
+	local order = {}
+	for id in pairs(build.spec.nodes) do order[#order + 1] = id end
+	table.sort(order)
+	for _, id in ipairs(order) do
+		local node = build.spec.nodes[id]
 		if node.x and node.y and node.type ~= "OnlyImage" then
 			local sd = {}
 			for _, l in ipairs(node.sd or {}) do sd[#sd + 1] = l end
@@ -678,7 +763,7 @@ function Bridge.nearbyNotables(a)
 			list[#list + 1] = node
 		end
 	end
-	table.sort(list, function(x, y) return x.pathDist < y.pathDist end)
+	table.sort(list, function(x, y) if x.pathDist ~= y.pathDist then return x.pathDist < y.pathDist end return x.id < y.id end)
 	local out = {}
 	for i = 1, math.min(#list, a.limit or 40) do
 		local node = list[i]
@@ -719,6 +804,7 @@ function Bridge.refundCandidates(a)
 			out[#out + 1] = entry
 		end
 	end
+	table.sort(out, function(x, y) return x.id < y.id end)
 	return { base = pick(baseOut), nodes = out }
 end
 
@@ -787,7 +873,7 @@ function Bridge.uniques(a)
 			end
 		end
 	end
-	table.sort(out, function(x, y) return x.req > y.req end)
+	table.sort(out, function(x, y) if x.req ~= y.req then return x.req > y.req end return x.name .. x.base < y.name .. y.base end)
 	return out
 end
 
@@ -873,56 +959,71 @@ function Bridge.misc()
 			}
 		end
 	end
-	table.sort(utility, function(x, y) return x.req < y.req end)
+	table.sort(utility, function(x, y) if x.req ~= y.req then return x.req < y.req end return x.name < y.name end)
 	return { respec = data.goldRespecPrices, utility = utility }
 end
 
 -- Hypotheticals, each measured on its own against the loaded character, which is left unchanged.
 -- a = { cases = { { add = {nodeIds}, remove = {nodeIds}, items = { [slot] = rawText | "" (empty slot) }, group = "PoB skill group text" }, ... } }
 -- Everything in one case applies together. `group` replaces the main skill's group. Returns { base = stats, results = { stats | false } }.
+local trialId = 1000000 -- item ids far above the ones PoB hands out
 function Bridge.whatIf(a)
 	local itemsTab, st = build.itemsTab, build.skillsTab
-	local base = pick((select(2, miscCalc())))
+	local calcFunc, baseOut = miscCalc()
+	local groups = st.socketGroupList
+	local prevMain, prevCount, prevShown = build.mainSocketGroup, #groups, st.displayGroup
+	local pasted = {} -- group text → processed group, shared by the cases of this call
 	local out = {}
 	for i, case in ipairs(a.cases or {}) do
-		local undo = {}
+		local worn = {}
 		local ok, res = pcall(function()
 			for slotName, raw in pairs(case.items or {}) do
 				local slot = itemsTab.slots[slotName]
-				local prev = slot.selItemId
 				local id = 0
 				if raw ~= "" then
-					local item, err = newItem(raw)
+					local item, err = tryItem(raw, slotName, function(text)
+						local it, e = newItem(text)
+						if not it then return nil, e end
+						trialId = trialId + 1
+						it.id = trialId
+						it:BuildModList()
+						return it
+					end)
 					if not item then error(err) end
-					itemsTab:AddItem(item, true)
 					id = item.id
+					itemsTab.items[id] = item
 				end
-				undo[#undo + 1] = function()
-					slot:SetSelItemId(prev)
-					if id ~= 0 then itemsTab:DeleteItem(itemsTab.items[id], true) end
-				end
+				worn[#worn + 1] = { slot, slot.selItemId, id }
 				slot:SetSelItemId(id)
 			end
 			if case.group then
-				local prevMain, before = build.mainSocketGroup, #st.socketGroupList
-				st:PasteSocketGroup(case.group)
-				if #st.socketGroupList == before then error("skill group not accepted") end
-				build.mainSocketGroup = #st.socketGroupList
-				undo[#undo + 1] = function()
-					table.remove(st.socketGroupList)
-					build.mainSocketGroup = prevMain
+				local group = pasted[case.group]
+				if group then
+					groups[prevCount + 1] = group
+				else
+					st:PasteSocketGroup(case.group)
+					group = groups[prevCount + 1]
+					if not group then error("skill group not accepted") end
+					pasted[case.group] = group
 				end
+				build.mainSocketGroup = prevCount + 1
 			end
 			local add, remove = {}, {}
 			for _, id in ipairs(case.add or {}) do local n = build.spec.nodes[id]; if n then add[n] = true end end
 			for _, id in ipairs(case.remove or {}) do local n = build.spec.allocNodes[id]; if n then remove[n] = true end end
-			local calcFunc = miscCalc()
 			return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
 		end)
-		for j = #undo, 1, -1 do undo[j]() end
+		groups[prevCount + 1] = nil
+		build.mainSocketGroup = prevMain
+		for j = #worn, 1, -1 do
+			local w = worn[j]
+			w[1]:SetSelItemId(w[2])
+			itemsTab.items[w[3]] = nil
+		end
 		out[i] = ok and res or false
 	end
-	return { base = base, results = out }
+	st.displayGroup = prevShown
+	return { base = pick(baseOut), results = out }
 end
 
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
@@ -930,6 +1031,7 @@ function Bridge.call(name, json)
 	local args = dkjson.decode(json) or {}
 	local fn = Bridge[name]
 	if not fn then return dkjson.encode({ ok = false, error = "unknown function " .. tostring(name) }) end
+	quietUI()
 	local ok, res = pcall(fn, args)
 	if not ok then return dkjson.encode({ ok = false, error = tostring(res) }) end
 	return dkjson.encode({ ok = true, result = res })
