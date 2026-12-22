@@ -10,9 +10,20 @@ use crate::engine::templ;
 use crate::model::EngineSlot;
 use crate::paths;
 
-/// Which listings count: "Instant Buyout and In Person", as the trade site calls it. ("online" is in person only: nothing on it
-/// has a Travel to Hideout button.)
-pub const LISTED: &str = "available";
+/// Which listings a search asks for. "Instant Buyout": Travel to Hideout, buy it, done; the seller needn't be there. Always asked
+/// for first.
+pub const INSTANT: &str = "securable";
+/// "In Person (Online)": write to the seller and wait for an invite. Only when instant buyout has nothing.
+pub const IN_PERSON: &str = "online";
+/// Both of them.
+const EITHER: &str = "available";
+
+/// The same search among other listings.
+pub fn among(q: &Value, listed: &str) -> Value {
+    let mut q = q.clone();
+    q["query"]["status"] = json!({ "option": listed });
+    q
+}
 
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 
@@ -133,7 +144,7 @@ pub fn slot_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) 
     let need = if filters.is_empty() { 0 } else { (filters.len() / 2).max(1) };
     let mut query = json!({
         "query": {
-            "status": { "option": LISTED },
+            "status": { "option": INSTANT },
             "filters": {
                 "type_filters": { "filters": type_filters },
                 "req_filters": { "filters": { "lvl": { "max": level.max(1.0) as i64 } } },
@@ -314,7 +325,7 @@ pub struct PriceInfo {
 /// Trade query for items like this one: a unique by name; a rare / magic by item category and most of its explicit
 /// mods at 85% of its rolls.
 pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, ids: &HashMap<String, String>) -> (Value, String) {
-    let status = json!({ "option": LISTED });
+    let status = json!({ "option": INSTANT });
     if item.rarity == "UNIQUE" && !item.name.is_empty() {
         return (json!({ "query": { "status": status, "name": item.name, "type": item.base }, "sort": { "price": "asc" } }), "the same unique".into());
     }
@@ -530,12 +541,20 @@ fn paced(lane: &'static str, send: impl FnOnce() -> Result<ureq::Response, ureq:
     }
 }
 
-/// Search the trade site for items like `raw` and read the cheapest listings (2 requests).
+/// Fewer instant buyouts than this don't make a price: sellers in person count too then.
+const FEW: u64 = 3;
+
+/// Search the trade site for items like `raw` and read the cheapest listings (2 requests, 3 when hardly any is sold for instant
+/// buyout).
 pub fn price_check(raw: &str, gd: &crate::engine::GameData, league: &str) -> Result<PriceInfo> {
     let item = crate::engine::parse_item(raw, gd).ok_or_else(|| anyhow::anyhow!("Couldn't read that item."))?;
     let ids = stat_ids()?;
     let (q, basis) = similar_query(&item, gd, &ids);
-    let (id, total, hashes) = search(league, &q)?;
+    let mut found = search(league, &q)?;
+    if found.1 < FEW {
+        found = search(league, &among(&q, EITHER))?;
+    }
+    let (id, total, hashes) = found;
     let mut prices = vec![];
     for l in fetch(&id, &hashes[..hashes.len().min(10)])? {
         let p = &l["listing"]["price"];
@@ -629,6 +648,11 @@ mod tests {
         assert_eq!(w["sort"]["statgroup.0"], "desc");
         assert_eq!(w["query"]["filters"]["trade_filters"]["filters"]["price"]["max"], 5.0);
         let q = slot_query(&slot, 32.0, &ids).unwrap();
+        // instant buyout first, on the site as in the app; in person is the same search otherwise
+        assert_eq!((&w["query"]["status"]["option"], &q["query"]["status"]["option"]), (&json!("securable"), &json!("securable")));
+        let p = among(&q, IN_PERSON);
+        assert_eq!(p["query"]["status"]["option"], "online");
+        assert_eq!(among(&p, INSTANT), q);
         assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "armour.helmet");
         assert_eq!(q["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"], 32);
         let f = q["query"]["stats"][0]["filters"].as_array().unwrap();

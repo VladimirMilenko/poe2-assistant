@@ -63,8 +63,8 @@ fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud:
             crate::travel::Act::Whisper => ("Whisper", format!("The game sends the message to {who} for you. You need to be in the game.")),
         };
         act("go", name).tooltip(tip).on_click(on(store, move |s, cx| s.press_seller(p.clone(), cx)))
-    } else if b.whisper.is_empty() {
-        // sold for a fixed price: there's no message to copy, only the site's own button
+    } else if b.whisper.is_empty() || !b.in_person {
+        // instant buyout: nobody to write to, only the site's own button
         return row().flex_none().child(act("op", "Open").tooltip("Opens it on the trade site. Press Travel to Hideout there. With your trade site session in Setup, one click here takes you to the seller.").on_click(move |_, _, cx| cx.open_url(&url)));
     } else {
         let whisper = b.whisper.clone();
@@ -85,19 +85,35 @@ fn site_button(id: String, tip: &'static str, url: String) -> Button {
 
 const EARLIER: &str = "Tried on your character as it was then. Search again for the gains now.";
 /// Said once above results: what the button next to each one does.
-pub(super) fn how_to_buy(buys: &[Buy], session: bool) -> &'static str {
-    if session && buys.iter().any(|b| b.fee.is_some()) && buys.iter().all(|b| b.hideout_token.is_none()) {
-        // the site shows its buttons to everyone who's signed in
-        "Your trade site sign-in has probably ended, so Travel isn't offered. Paste a new one in Setup, Trade in one click."
-    } else if session && buys.iter().any(|b| b.hideout_token.is_some()) {
-        "Travel takes you to the seller. You need to be in the game."
-    } else if session && buys.iter().any(|b| b.whisper_token.is_some()) {
-        "Whisper has the game write to the seller. You need to be in the game."
-    } else if buys.iter().all(|b| b.whisper.is_empty()) {
-        "These are bought without talking to the seller. Open one on the trade site and press Travel to Hideout there."
-    } else {
-        "Copy the message and paste it in the game's chat. The seller invites you."
+pub(super) fn how_to_buy(buys: &[Buy], session: bool) -> String {
+    let (person, instant) = (buys.iter().any(|b| b.in_person), buys.iter().any(|b| !b.in_person));
+    let ended = session && buys.iter().any(|b| b.fee.is_some()) && buys.iter().all(|b| b.hideout_token.is_none());
+    let mut say = vec![];
+    if person && !instant {
+        say.push("Nothing better turned up for instant buyout, so these are sold in person.");
     }
+    if ended {
+        // the site shows its buttons to everyone who's signed in
+        say.push("Your trade site sign-in has probably ended, so Travel isn't offered. Paste a new one in Setup, Trade in one click.");
+    } else if instant && session {
+        say.push("Travel takes you to the seller's hideout, where you buy it without waiting for an answer.");
+    } else if instant {
+        say.push("Instant buyout: open it on the trade site and press Travel to Hideout there. You don't wait for the seller.");
+    }
+    if person {
+        if instant {
+            say.push("For what's sold in person:");
+        }
+        say.push(if session && buys.iter().any(|b| b.in_person && b.whisper_token.is_some()) {
+            "Whisper has the game write to the seller, who then invites you."
+        } else {
+            "Copy the message and paste it in the game's chat. The seller invites you."
+        });
+    }
+    if session && !ended {
+        say.push("You need to be in the game.");
+    }
+    say.join(" ")
 }
 
 /// Something for sale: name, what it does for you, price, how to get it. `loud`: getting it is the page's main action.
@@ -111,7 +127,7 @@ fn offer(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: boo
     plain_row()
         .flex_wrap()
         .gap_y(px(S8))
-        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)))
+        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)).when(b.in_person, |d| d.child(label("Sold in person"))))
         .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session, loud)))
 }
 

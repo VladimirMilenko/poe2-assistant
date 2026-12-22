@@ -880,7 +880,7 @@ mod tests {
         step.id = "craft-Belt".into();
         step.ways = vec![way(WayKind::CraftWorn, 0.01, None)];
         p.steps.insert(0, step);
-        let buy = crate::shop::Buy { slot: "Belt".into(), name: "Corpse Lash".into(), raw: String::new(), price: 3.0, asked: None, value: 0.4, delta: Delta { value: 0.4, ..Default::default() }, impact: "tankiness +30%".into(), kind: crate::assess::VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false };
+        let buy = crate::shop::Buy { slot: "Belt".into(), name: "Corpse Lash".into(), raw: String::new(), price: 3.0, asked: None, value: 0.4, delta: Delta { value: 0.4, ..Default::default() }, impact: "tankiness +30%".into(), kind: crate::assess::VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false };
         with_offer(&mut p, &crate::shop::SlotFind { buys: vec![buy], ..nothing });
         let w = &p.steps[1].ways[0];
         assert_eq!((p.steps[1].title.as_str(), w.kind, w.price, w.estimate), ("Find a better belt", WayKind::Buy, Some(3.0), false));

@@ -43,6 +43,8 @@ pub struct Buy {
     pub listing: String,
     /// gold it costs on top of the price: only what's sold for a fixed price, without the seller, has one
     pub fee: Option<f64>,
+    /// sold in person: the seller has to answer and invite you. Otherwise it's an instant buyout.
+    pub in_person: bool,
     /// the site said others want it too: the next press travels all the same
     pub again: bool,
 }
@@ -95,7 +97,14 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     let mut plan = ShopPlan { budget, ..Default::default() };
     // (the trade module paces requests by the limits the site reports, so this never trips a lockout)
     for s in slots.iter() {
-        let (id, _total, listings) = match find(s, level, &ids, budget, league, PER_SLOT) {
+        let key = a.key.clone().unwrap_or_default();
+        let found = look(
+            |listed| find(s, level, &ids, budget, league, PER_SLOT, listed),
+            |l, url, in_person| try_listing(assistant, &key, &a, &s.slot, l, url, league, in_person),
+            league,
+            false,
+        );
+        let found = match found {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
@@ -104,18 +113,7 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
             }
         };
         plan.searched.push(s.slot.clone());
-        let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
-        if dbg {
-            eprintln!("[shop] {}: {} listed, {} fetched", s.slot, _total, listings.len());
-        }
-        let key = a.key.clone().unwrap_or_default();
-        let mut best: Option<Buy> = None;
-        for l in &listings {
-            let Some(b) = try_listing(assistant, &key, &a, &s.slot, l, &crate::trade::listing_url(league, &id), league, dbg) else { continue };
-            if best.as_ref().map_or(true, |x| b.per_ex() > x.per_ex()) {
-                best = Some(b);
-            }
-        }
+        let best = found.buys.into_iter().reduce(|x, b| if b.per_ex() > x.per_ex() { b } else { x });
         match best {
             Some(b) => plan.best.push(b),
             None => plan.nothing.push(s.slot.clone()),
@@ -126,14 +124,52 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     Ok(plan)
 }
 
+/// What came of looking for one slot.
+#[derive(Default)]
+struct Looked {
+    buys: Vec<Buy>,
+    /// the search the buys are from (the first one, when there are none)
+    url: String,
+    /// for sale, read and left out for want of a rate: all searches together
+    total: u64,
+    read: usize,
+    unpriced: usize,
+}
+
+type Found = Option<(String, u64, Vec<Value>)>;
+/// Instant buyout first. Sellers in person are only asked for when that has nothing better: always with `thorough`, else (a list
+/// of many slots, on a limited number of requests) only if all there was got tried.
+fn look(mut search: impl FnMut(&str) -> Result<Found>, mut try_on: impl FnMut(&Value, &str, bool) -> Option<Buy>, league: &str, thorough: bool) -> Result<Option<Looked>> {
+    let mut out = Looked::default();
+    let rates = crate::prices::known(league);
+    for listed in [crate::trade::INSTANT, crate::trade::IN_PERSON] {
+        let Some((id, total, listings)) = search(listed)? else { return Ok(None) };
+        let url = crate::trade::listing_url(league, &id);
+        if std::env::var("POE2_TRADE_DEBUG").is_ok() {
+            eprintln!("[shop] {listed}: {total} listed, {} fetched", listings.len());
+        }
+        out.buys = listings.iter().filter_map(|l| try_on(l, &url, listed == crate::trade::IN_PERSON)).collect();
+        out.total += total;
+        out.read += listings.len();
+        out.unpriced += listings.iter().filter(|l| price_ex(&l["listing"], rates.as_deref()).is_none()).count();
+        if out.url.is_empty() || !out.buys.is_empty() {
+            out.url = url;
+        }
+        if !out.buys.is_empty() || !(thorough || total <= listings.len() as u64) {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Listings for a slot: ranked by weighted stats (best for you first), or — if the site refuses that search — the
 /// cheapest that roll at least half the slot's mods. None when there's nothing to search for.
-fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMap<String, String>, budget: f64, league: &str, n: usize) -> Result<Option<(String, u64, Vec<Value>)>> {
+fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMap<String, String>, budget: f64, league: &str, n: usize, listed: &str) -> Result<Found> {
     use std::sync::atomic::{AtomicBool, Ordering};
     // the site refused a ranked search once: don't spend a search on it again this session
     static REFUSED: AtomicBool = AtomicBool::new(false);
     if let Some(q) = crate::trade::ranked_query(s, level, ids, budget).filter(|_| !REFUSED.load(Ordering::Relaxed)) {
-        match crate::trade::search_fetch(league, &q, n) {
+        match crate::trade::search_fetch(league, &crate::trade::among(&q, listed), n) {
             Ok(r) => return Ok(Some(r)),
             // rate limits / network: stop; a rejected query: fall back to the plain search
             Err(e) if !e.to_string().contains("400") => return Err(e),
@@ -148,11 +184,12 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
     }
     let Some(mut q) = crate::trade::slot_query(s, level, ids) else { return Ok(None) };
     q["query"]["filters"]["trade_filters"] = serde_json::json!({ "filters": { "price": { "max": budget.max(1.0), "option": "exalted" } } });
-    crate::trade::search_fetch(league, &q, n).map(Some)
+    crate::trade::search_fetch(league, &crate::trade::among(&q, listed), n).map(Some)
 }
 
 /// Try one trade listing on your character; an upgrade becomes a Buy.
-fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, dbg: bool) -> Option<Buy> {
+fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, in_person: bool) -> Option<Buy> {
+    let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
     if l["gone"] == true {
         return None; // sold since
     }
@@ -202,6 +239,7 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         whisper_token: l["listing"]["whisper_token"].as_str().map(String::from),
         listing: l["id"].as_str().unwrap_or("").to_string(),
         fee: l["listing"]["fee"].as_f64(),
+        in_person,
         again: false,
     })
 }
@@ -241,20 +279,25 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
     let a = assistant.analyze(req)?;
     let level = a.level();
     let s = a.items.as_ref().and_then(|l| l.slots.get(slot).cloned()).ok_or_else(|| anyhow::anyhow!("no such slot"))?;
-    let (id, total, listings) = find(&s, level, &ids, budget, league, PER_SLOT_DEEP)?.ok_or_else(|| anyhow::anyhow!("nothing to search for in this slot"))?;
-    let url = crate::trade::listing_url(league, &id);
-    let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
     let key = a.key.clone().unwrap_or_default();
-    let mut out = SlotFind { slot: slot.to_string(), budget, total, url: url.clone(), key: key.clone(), ..Default::default() };
-    let rates = crate::prices::known(league);
-    out.unpriced = listings.iter().filter(|l| price_ex(&l["listing"], rates.as_deref()).is_none()).count();
-    out.tried = listings.len() - out.unpriced;
-    out.at = Some(std::time::Instant::now());
-    for l in &listings {
-        if let Some(b) = try_listing(assistant, &key, &a, slot, l, &url, league, dbg) {
-            out.buys.push(b);
-        }
-    }
+    let found = look(
+        |listed| find(&s, level, &ids, budget, league, PER_SLOT_DEEP, listed),
+        |l, url, in_person| try_listing(assistant, &key, &a, slot, l, url, league, in_person),
+        league,
+        true,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("nothing to search for in this slot"))?;
+    let mut out = SlotFind {
+        slot: slot.to_string(),
+        budget,
+        total: found.total,
+        tried: found.read - found.unpriced,
+        buys: found.buys,
+        url: found.url,
+        unpriced: found.unpriced,
+        key,
+        at: Some(std::time::Instant::now()),
+    };
     out.buys.sort_by(|x, y| y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal));
     Ok(out)
 }
@@ -314,14 +357,16 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
             if let Some((ex, n)) = ninja.get(&p.name) {
                 p.price = Some(((ex * 10.0).round() / 10.0, "exalted".into()));
                 p.listed = *n;
-                let q = serde_json::json!({ "query": { "status": { "option": crate::trade::LISTED }, "name": p.name }, "sort": { "price": "asc" } });
+                let q = serde_json::json!({ "query": { "status": { "option": crate::trade::INSTANT }, "name": p.name }, "sort": { "price": "asc" } });
                 p.url = Some(format!("https://www.pathofexile.com/trade2/search/poe2/{}?q={}", urlencoding::encode(if league.is_empty() { "Standard" } else { league }), urlencoding::encode(&q.to_string())));
             }
         }
         for p in picks.iter_mut().filter(|p| p.price.is_none()) {
             // by name only: unique names are unique, and PoB's base names don't always match the trade site's
-            let q = serde_json::json!({ "query": { "status": { "option": crate::trade::LISTED }, "name": p.name }, "sort": { "price": "asc" } });
-            match crate::trade::search(league, &q) {
+            let q = serde_json::json!({ "query": { "status": { "option": crate::trade::INSTANT }, "name": p.name }, "sort": { "price": "asc" } });
+            // (sold in person only: rather that than no price)
+            let found = crate::trade::search(league, &q).and_then(|r| if r.1 == 0 { crate::trade::search(league, &crate::trade::among(&q, crate::trade::IN_PERSON)) } else { Ok(r) });
+            match found {
                 Ok((id, total, hashes)) => {
                     p.listed = total;
                     p.url = Some(crate::trade::listing_url(league, &id));
@@ -354,7 +399,7 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
 mod tests {
     use super::*;
     fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false }
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false }
     }
     #[test]
     fn seller_link_narrows_to_the_listing() {
@@ -375,6 +420,36 @@ mod tests {
         assert_eq!(price_ex(&l("chaos", 2.0), Some(&rates)), None);
         assert_eq!(Buy { asked: Some((2.0, "divine".into())), ..buy("Belt", 600.0, 0.1) }.price_words(), "2 divine (about 600 exalted)");
         assert_eq!(buy("Belt", 6.0, 0.1).price_words(), "6 exalted");
+    }
+    #[test]
+    fn instant_buyout_comes_first() {
+        // (for sale, of those better) with instant buyout and in person → who was asked, the buys, in person?, for sale in all
+        let run = |instant: (usize, usize), person: (usize, usize), thorough: bool| {
+            let mut asked = vec![];
+            let r = look(
+                |listed| {
+                    asked.push(listed.to_string());
+                    let (n, good) = if listed == "securable" { instant } else { person };
+                    let l = (0..n.min(10)).map(|i| serde_json::json!({ "good": i < good, "listing": { "price": { "amount": 1.0, "currency": "exalted" } } })).collect();
+                    Ok(Some((format!("id-{listed}"), n as u64, l)))
+                },
+                |l, url, in_person| (l["good"] == true).then(|| Buy { url: url.into(), in_person, ..buy("Belt", 1.0, 0.1) }),
+                "Standard",
+                thorough,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(r.buys.iter().all(|b| b.url == r.url && b.in_person == r.url.ends_with("id-online")));
+            (asked.join(" "), r.buys.len(), r.url.ends_with("id-online"), r.total, r.read)
+        };
+        let s = |t: &str| t.to_string();
+        // something better for instant buyout: nobody else is asked, however good theirs are
+        assert_eq!(run((50, 2), (50, 9), true), (s("securable"), 2, false, 50, 10));
+        // nothing better: one slot looks on, a whole list only when it has seen all there is
+        assert_eq!(run((50, 0), (4, 3), true), (s("securable online"), 3, true, 54, 14));
+        assert_eq!(run((50, 0), (4, 3), false), (s("securable"), 0, false, 50, 10));
+        assert_eq!(run((6, 0), (4, 3), false), (s("securable online"), 3, true, 10, 10));
+        assert_eq!(run((0, 0), (0, 0), true), (s("securable online"), 0, false, 0, 0));
     }
     #[test]
     fn fills_budget_by_value_per_orb() {

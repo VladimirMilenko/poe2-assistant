@@ -116,6 +116,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 whisper_token: None,
                 listing: String::new(),
                 fee: None,
+                in_person: false,
                 again: false,
             };
             // as with a trade site session: one to travel to, one that others want too, one to write to
@@ -129,7 +130,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             let best: Vec<Buy> = best
                 .into_iter()
                 .enumerate()
-                .map(|(i, b)| Buy { hideout_token: token().filter(|_| i < 2), whisper_token: token().filter(|_| i == 2), fee: Some(1200.0).filter(|_| i < 2), again: i == 1, ..b })
+                .map(|(i, b)| Buy { hideout_token: token().filter(|_| i < 2), whisper_token: token().filter(|_| i == 2), fee: Some(1200.0).filter(|_| i < 2), in_person: i == 2, again: i == 1, ..b })
                 .collect();
             s.got_offers(&owner, "Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), key: key.clone(), ..Default::default() }), cx);
             s.got_shop(&owner, key, Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }), cx);
@@ -203,7 +204,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             }
             let buy = |slot: &str, name: &str, price: f64, asked: Option<(f64, String)>, dps_pct: f64| {
                 let delta = crate::assess::Delta { value: (1.0 + dps_pct / 100.0).ln(), dps_pct, ehp_pct: -2.0, ..Default::default() };
-                Buy { slot: slot.into(), name: name.into(), raw: String::new(), price, asked, value: delta.value, impact: crate::assess::impact_text(&delta), delta, kind: crate::assess::VerdictKind::Upgrade, whisper: "@seller hi".into(), seller: "Seller".into(), url: "https://example.invalid".into(), seller_url: "https://example.invalid".into(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, again: false }
+                Buy { slot: slot.into(), name: name.into(), raw: String::new(), price, asked, value: delta.value, impact: crate::assess::impact_text(&delta), delta, kind: crate::assess::VerdictKind::Upgrade, whisper: "@seller hi".into(), seller: "Seller".into(), url: "https://example.invalid".into(), seller_url: "https://example.invalid".into(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false }
             };
             for (i, slot) in slots.into_iter().take(2).enumerate() {
                 let buys = if i == 0 && state == "offer" { vec![buy(&slot, "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, None, 64.0), buy(&slot, "Doom Loop, Bombard Crossbow", 9.0, Some((1.0, "chaos".into())), 41.0), buy(&slot, "Rift Bane, Bombard Crossbow", 2.0, None, 22.0)] } else { vec![] };

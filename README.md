@@ -115,6 +115,7 @@ It's one `.exe`, with no Node, browser or Electron.
 
 **Shopping list (Gear).**
 - Pick a budget (Exalted Orbs). For each slot, highest build priority first, it searches the trade site for the slot's realistic rare that you can wear now, at most your budget.
+- Instant buyout comes first, in every search: you travel to the seller's hideout and buy, without waiting for an answer. Sellers in person are only asked for when instant buyout has nothing better, and those items say "Sold in person".
 - The cheapest listings are tried on your character with Path of Building, and the buys are ranked by gain per Exalted Orb. A greedy pick fills the budget (one item per slot).
 - *Copy message* copies the seller message, to paste in the game chat. With your trade site session (Setup, *Trade in one click*), *Travel* takes your character to the seller's hideout and *Whisper* has the game write to the seller: the same requests the trade site's own buttons send, one per click. What the site answered is in the log file.
 - Requests are paced by the limits the trade site reports in its headers, so a long search never trips a lockout.
