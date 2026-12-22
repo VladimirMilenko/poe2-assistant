@@ -29,6 +29,8 @@ pub struct Toast {
     pub text: String,
     pub tone: Tone,
     pub at: Instant,
+    /// advice just turned down: offers to take it back
+    pub undo: Option<String>,
 }
 
 /// An item that couldn't be checked: the card over the game and the page say so, by name.
@@ -101,6 +103,10 @@ pub struct Store {
     plan_no: u64,
     /// failed runs in a row for this analysis
     plan_tries: u8,
+    /// what is remembered about advice for this character and build (`st.learn`): set with the first plan
+    pub track: Option<String>,
+    /// something was just turned down: the plan on screen is without it, its totals aren't yet
+    pub replanning: bool,
     pending: bool,
     pub error: Option<String>,
     pub check: Option<Check>,
@@ -191,7 +197,7 @@ impl Store {
             let ok = this.update(cx, |s, cx| {
                 let n = s.toasts.len();
                 // longer messages and errors stay up longer
-                s.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.tone == Tone::Red || t.text.len() > 90 { 10 } else { 6 }));
+                s.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.tone == Tone::Red || t.undo.is_some() || t.text.len() > 90 { 10 } else { 6 }));
                 if n != s.toasts.len() {
                     cx.notify();
                 }
@@ -213,6 +219,8 @@ impl Store {
             brain_busy: false,
             plan_no: 0,
             plan_tries: 0,
+            track: None,
+            replanning: false,
             pending: false,
             error: None,
             check: None,
@@ -306,7 +314,7 @@ impl Store {
 
     pub fn toast(&mut self, text: impl Into<String>, tone: Tone, cx: &mut Context<Self>) {
         self.toast_id += 1;
-        self.toasts.push(Toast { id: self.toast_id, text: text.into(), tone, at: Instant::now() });
+        self.toasts.push(Toast { id: self.toast_id, text: text.into(), tone, at: Instant::now(), undo: None });
         cx.notify();
     }
     pub fn save(&mut self, cx: &mut Context<Self>) {
@@ -413,6 +421,7 @@ impl Store {
                     self.check_item(text, true, cx);
                 }
             }
+            Event::Advice(c) => self.on_advice(c, cx),
             Event::DataReady => {
                 self.data_ready = true;
                 cx.notify();
@@ -459,6 +468,8 @@ impl Store {
         self.made_from = None;
         self.brain = None;
         self.brain_busy = false;
+        (self.track, self.replanning) = (None, false);
+        self.toasts.retain(|t| t.undo.is_none());
         self.plan_no += 1;
         (self.coach, self.shop, self.uniques) = (None, None, None);
         self.slot_finds.clear();
@@ -577,18 +588,28 @@ impl Store {
             self.brain = Some(Arc::new(crate::brain::demo(&a)));
             return;
         }
+        let track = self.st.learn.track_for(&req, &a, now_ms());
+        self.track = Some(track.clone());
+        let known = self.st.learn.get(Some(&track)).cloned().unwrap_or_default();
         let mut ctx = crate::brain::Context {
             unspent: self.unspent(),
             owned: crate::extras::backpack_items().into_iter().chain(self.kept()).collect(),
             ssf: self.ssf_mode(),
             gold_per_point: 0.0,
+            declined: known.declined.clone(),
+            luck: known.luck(),
             ..Default::default()
         };
         self.brain_busy = true;
-        let svc = self.svc.clone();
+        let (svc, for_a) = (self.svc.clone(), a.clone());
         let rx = bg(move || {
+            // first how the last plan's steps turned out: what it says needs the character as it is loaded now
+            let news = known.last().map_or(Ok(vec![]), |l| crate::learn::judge(&svc, &a, &l)).unwrap_or_else(|e| {
+                crate::logfile::log(format!("results: {e:#}"));
+                vec![]
+            });
             ctx.gold_per_point = svc.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level()));
-            crate::brain::think(&svc, &req, &a, &ctx).map_err(|e| format!("{e:#}"))
+            crate::brain::think(&svc, &req, &a, &ctx).map(|p| (p, news)).map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
@@ -599,8 +620,13 @@ impl Store {
                 }
                 s.brain_busy = false;
                 match r {
-                    Ok(p) => {
+                    Ok((p, news)) => {
                         s.plan_tries = 0;
+                        s.replanning = false;
+                        if let Some(t) = s.st.learn.get_mut(Some(&track)) {
+                            t.keep(&for_a, &p, news, now_ms());
+                            s.st.save();
+                        }
                         s.brain = Some(Arc::new(p));
                     }
                     Err(e) => {
@@ -612,6 +638,7 @@ impl Store {
                             s.analyze(cx);
                         } else if !s.busy {
                             s.brain = None; // of an earlier state of the character
+                            s.replanning = false;
                         }
                     }
                 }
@@ -801,7 +828,8 @@ impl Store {
         }
         self.coach_busy = true;
         cx.notify();
-        let rx = bg(move || ai::coach(&key, &ai::analysis_context(&a)).map_err(|e| e.to_string()));
+        let known = self.known_advice();
+        let rx = bg(move || ai::coach(&key, &(ai::analysis_context(&a) + &known)).map_err(|e| e.to_string()));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
             let _ = this.update(cx, |s, cx| {
@@ -1712,7 +1740,7 @@ impl Store {
         self.save(cx);
         let svc = self.svc.clone();
         let req = self.request();
-        let ctx = ai::analysis_context(&a);
+        let ctx = ai::analysis_context(&a) + &self.known_advice();
         let rx = bg(move || ai::chat(&key, &ctx, &history, &question, &|name, input| crate::coach::run_tool(&svc, &req, name, input)).map_err(|e| e.to_string()));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));

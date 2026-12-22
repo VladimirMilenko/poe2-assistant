@@ -17,8 +17,10 @@ mod coach;
 mod combat;
 mod config;
 mod craft;
+mod decline;
 mod filter;
 mod journey;
+mod learn;
 mod logfile;
 mod trade;
 mod update;
@@ -513,6 +515,9 @@ mod selftest {
             let _ = std::fs::write(f, serde_json::json!({ "cases": cases, "full": p.full.0 }).to_string());
         }
         println!("plan checks: {}", if fails == 0 { "ok" } else { "FAILED" });
+        if std::env::args().any(|x| x == "--learn") {
+            fails += crate::learn::selftest(s, req, a, &ctx, &p);
+        }
         fails
     }
 

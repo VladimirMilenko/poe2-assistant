@@ -164,6 +164,12 @@ fn chat_tools() -> Value {
                   "slot": { "type": "string", "enum": ["Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots", "Amulet", "Ring 1", "Ring 2", "Belt"], "description": "Only needed to choose between two slots" },
                   "item_text": { "type": "string", "description": "Full item text, as copied from the game or in PoB format" } } } },
               "supports": { "type": "array", "items": { "type": "string" }, "description": "All supports the main skill should have (replaces the current ones), exact names" } } } },
+        { "name": "turn_down", "description": "Leave a step out of the player's plan, because the player said they don't want it or can't get it. Changes the plan in the app and returns the new one. Never call it on your own idea.",
+          "input_schema": obj(json!({
+              "step": { "type": "string", "description": "Title of the step in current_plan, or the name of one gem, support or passive in it" },
+              "why": { "type": "string", "enum": ["later", "cant_get", "never"], "description": "later = suggest it again in 3 levels; cant_get = only for items: they can't find or afford it, look for other ways and suggest it again in 3 levels; never = until they bring it back" } })) },
+        { "name": "bring_back", "description": "Put something the player turned down back into the plan, because they asked for it. Changes the plan in the app and returns the new one.",
+          "input_schema": obj(json!({ "what": { "type": "string", "description": "What was turned down, as listed" } })) },
         { "name": "stat_values", "description": "What one good roll of each relevant stat is worth on this character right now (measured).",
           "input_schema": { "type": "object", "properties": {}, "additionalProperties": false } },
     ])

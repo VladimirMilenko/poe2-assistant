@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::assess::{article, list, tidy, Delta, Tab};
 use crate::assistant::group_text;
 use crate::combat::value_of;
+use crate::decline::{No, Part};
 use crate::engine::{ideal_text, without_each};
 use crate::model::{Analysis, Capabilities, Details, Gem, IdealItem, Stats};
 
@@ -160,9 +161,18 @@ pub struct BrainPlan {
     /// in the order to do them
     pub steps: Vec<Step>,
     pub insights: Vec<Insight>,
+    /// what each step changes and what can be turned down about it, by step id (see learn.rs)
+    pub asks: Vec<crate::learn::Ask>,
     /// Path of Building calculations run for this plan, and how long it took
     pub evals: usize,
     pub ms: u64,
+}
+
+impl BrainPlan {
+    /// What can be turned down about a step.
+    pub fn about(&self, s: &Step) -> Vec<Part> {
+        self.asks.iter().find(|a| a.id == s.id).map(|a| a.about.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| vec![Part::new(&s.id, &s.title)])
+    }
 }
 
 /// What `think` needs besides the analysis.
@@ -179,6 +189,8 @@ pub struct Context {
     pub declined: Vec<Declined>,
     /// get ready for this fight first
     pub boss: Option<BossFight>,
+    /// how much of what the plan looked for your finds gave, when that's clearly less than all (0.5..1): see learn.rs
+    pub luck: Option<f64>,
 }
 
 // ───────── how it works ─────────
@@ -267,6 +279,10 @@ struct Lab<'a> {
     t0: std::time::Instant,
     /// for each change of the last `measure`: the off-hand came off, because the weapon needs both hands
     off_hand_off: Vec<bool>,
+    /// advice turned down
+    no: No,
+    /// see `Context.luck`
+    luck: f64,
 }
 /// Without a main skill PoB calculates a bare default attack; no advice should be about that.
 pub fn without_damage(mut s: Stats) -> Stats {
@@ -277,7 +293,7 @@ const BATCH_MS: f64 = 80.0;
 impl<'a> Lab<'a> {
     fn new(svc: &'a crate::service::Services, a: &'a Analysis) -> anyhow::Result<Self> {
         let key = a.key.clone().ok_or_else(|| anyhow::anyhow!("no character"))?;
-        Ok(Lab { svc, key, you: &a.you().details, evals: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now(), off_hand_off: vec![] })
+        Ok(Lab { svc, key, you: &a.you().details, evals: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now(), off_hand_off: vec![], no: No::default(), luck: 1.0 })
     }
     fn call(&self, f: &str, args: Value) -> anyhow::Result<Value> {
         self.svc.assistant.call_on(&self.key, f, args)
@@ -586,6 +602,16 @@ struct Tree {
     alloc: HashSet<i64>,
     /// the target build's passives (empty without one, or when it's for another class)
     plan: HashSet<i64>,
+    /// turned down as something to go for, but fine to walk over
+    soft: HashSet<i64>,
+}
+impl Tree {
+    /// The same tree without the passives that were turned down.
+    fn without(self, no: &No) -> Tree {
+        let mut nodes = self.g.nodes;
+        let soft = no.prune(&mut nodes);
+        Tree { g: Graph::new(nodes), soft, ..self }
+    }
 }
 /// What single passives are worth on top of some state.
 #[derive(Clone, Default)]
@@ -597,7 +623,7 @@ struct Scores {
 impl Scores {
     /// Stick to the target build: its passives count in full, others only connect (and will have to be refunded later).
     fn on_build(&self, t: &Tree) -> HashMap<i64, f64> {
-        self.solo.iter().map(|(i, v)| (*i, if t.plan.contains(i) { v + ON_BUILD } else { v.min(0.0) - OFF_BUILD })).collect()
+        self.solo.iter().map(|(i, v)| (*i, if t.plan.contains(i) && !t.soft.contains(i) { v + ON_BUILD } else { v.min(0.0) - OFF_BUILD })).collect()
     }
 }
 const ON_BUILD: f64 = 0.002;
@@ -614,7 +640,7 @@ fn score_passives(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, reach: &Has
         if !planned && (n.ty == "Keystone" || (n.partial && n.sd.iter().any(|l| drawback(l)))) {
             continue;
         }
-        if n.ty == "Socket" || n.sd.is_empty() && !n.attr {
+        if n.ty == "Socket" || (n.sd.is_empty() || t.soft.contains(&n.id)) && !n.attr {
             out.solo.insert(n.id, 0.0);
             continue;
         }
@@ -650,7 +676,7 @@ fn score_passives(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, reach: &Has
         let spare = |a: &str| ATTRS.iter().find(|x| x.2 == a).map_or(0.0, |x| if now.g(x.1) > 0.0 { now.g(x.0) - now.g(x.1) } else { 1e9 });
         let best = if attr.first().map_or(false, |a| a.0 > 1e-4) { attr[0] } else { ATTRS.iter().map(|x| (0.0, x.2)).min_by(|a, b| spare(a.1).total_cmp(&spare(b.1))).unwrap() };
         for i in ids {
-            out.solo.insert(*i, best.0);
+            out.solo.insert(*i, if t.soft.contains(i) { best.0.min(0.0) } else { best.0 });
             out.attr.insert(*i, best.1);
         }
     }
@@ -759,7 +785,7 @@ fn respec(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, s: &Scores, on_buil
             branches.push((b, loss));
         }
     }
-    branches.retain(|b| b.1 / b.0.len() as f64 <= 0.012);
+    branches.retain(|b| b.1 / b.0.len() as f64 <= 0.012 && !lab.no.has("respec"));
     branches.sort_by(|a, b| (a.1 / a.0.len() as f64).total_cmp(&(b.1 / b.0.len() as f64)).then_with(|| b.0.len().cmp(&a.0.len())).then_with(|| a.0.iter().min().cmp(&b.0.iter().min())));
     if std::env::var_os("POE2_TRACE").is_some() {
         for i in have.iter().filter(|i| !t.plan.contains(i)) {
@@ -902,6 +928,7 @@ fn supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, on: &C
     let none = Capabilities::default();
     let caps = a.combat.as_ref().map(|c| &c.capabilities).unwrap_or(&none);
     let mut left_out = vec![];
+    let no = lab.no.clone();
     let cands: Vec<&Support> = all
         .iter()
         .filter(|s| {
@@ -909,7 +936,7 @@ fn supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, on: &C
                 return true;
             }
             let usable = owned.contains(s.name.as_str()) || (s.tier >= 1.0 && s.tier <= tier && !s.lineage);
-            if !usable {
+            if !usable || no.has(&format!("support-{}", s.name)) {
                 return false;
             }
             if let Some(why) = trap(s, caps) {
@@ -1011,7 +1038,7 @@ fn gem_levels(lab: &mut Lab, on: &Change, now: &Stats) -> anyhow::Result<(Change
     let main = main_group(you);
     let mut ups: Vec<((usize, usize), f64, f64)> = vec![];
     for (gi, g) in you.groups.iter().enumerate().filter(|x| !x.1.from_item) {
-        for (i, x) in g.gems.iter().enumerate().filter(|x| x.1.can_level() && !x.1.name.is_empty()) {
+        for (i, x) in g.gems.iter().enumerate().filter(|x| x.1.can_level() && !x.1.name.is_empty() && !lab.no.has(&format!("gem-{}", x.1.name))) {
             ups.push(((gi, i), x.level, x.max_level.unwrap_or(x.level)));
         }
     }
@@ -1072,7 +1099,7 @@ fn wear(lab: &mut Lab, on: &Change, now: &Stats, level: f64, texts: &[String]) -
         }
         let c = lab.svc.assistant.compare(&lab.key, &raw)?;
         lab.evals += c.results.len();
-        if c.error.is_some() || c.item.req.level > level {
+        if c.error.is_some() || c.item.req.level > level || lab.no.has(&format!("wear-{}", c.item.display_name())) {
             continue;
         }
         let slots: Vec<String> = c.results.iter().filter(|r| r.valid && r.current.as_ref().map_or(true, |x| x.name != c.item.name)).map(|r| r.slot.clone()).collect();
@@ -1152,7 +1179,7 @@ fn gear(lab: &mut Lab, on: &Change, now: &Stats, a: &Analysis, max: usize) -> an
     let mut opts: Vec<(String, Option<crate::model::ItemSummary>, String)> = vec![];
     if let Some(l) = &a.items {
         for (slot, e) in &l.slots {
-            if let Some(i) = e.ideal.as_ref().filter(|i| i.base.req_level <= level) {
+            if let Some(i) = e.ideal.as_ref().filter(|i| i.base.req_level <= level && !lab.no.rare(slot)) {
                 opts.push((slot.clone(), None, ideal_text(i, level)));
             }
         }
@@ -1160,7 +1187,7 @@ fn gear(lab: &mut Lab, on: &Change, now: &Stats, a: &Analysis, max: usize) -> an
     if let (Some(p), Some(d)) = (&a.plan, &a.divergence) {
         for (slot, it) in &p.details.items {
             // rares in a build are endgame wishes; uniques are the same item at any level
-            if it.summary.rarity == "UNIQUE" && it.summary.req.level <= level && d.plan_items.contains_key(slot) && a.you().details.items.get(slot).map_or(true, |c| c.summary.name != it.summary.name) {
+            if it.summary.rarity == "UNIQUE" && it.summary.req.level <= level && d.plan_items.contains_key(slot) && a.you().details.items.get(slot).map_or(true, |c| c.summary.name != it.summary.name) && !lab.no.unique(&it.summary.display_name(), slot) {
                 opts.push((slot.clone(), Some(it.summary.clone()), it.raw.clone()));
             }
         }
@@ -1169,9 +1196,10 @@ fn gear(lab: &mut Lab, on: &Change, now: &Stats, a: &Analysis, max: usize) -> an
     let (mut on, mut now) = (on.clone(), now.clone());
     while out.len() < max && !opts.is_empty() {
         let res = lab.measure(&on, &opts.iter().map(|o| Change::item(&o.0, &o.2)).collect::<Vec<_>>())?;
-        // a unique of the build is one search away, a perfect rare is not
-        let top = opts.iter().zip(res).zip(&lab.off_hand_off).enumerate().filter_map(|(i, ((o, r), off))| r.filter(|r| !breaks(r, &now)).map(|r| (worth(&r, &now) + if o.1.is_some() { 0.05 } else { 0.0 }, i, r, *off))).max_by(|x, y| x.0.total_cmp(&y.0));
-        let Some((_, i, r, off)) = top.filter(|t| t.0 >= 0.03) else { break };
+        // a unique of the build is one search away, a perfect rare is not (and how close to it your finds came is known, after a few)
+        let luck = lab.luck;
+        let top = opts.iter().zip(res).zip(&lab.off_hand_off).enumerate().filter_map(|(i, ((o, r), off))| r.filter(|r| !breaks(r, &now)).map(|r| (if o.1.is_some() { worth(&r, &now) + 0.05 } else { worth(&r, &now) * luck }, i, r, *off))).max_by(|x, y| x.0.total_cmp(&y.0));
+        let Some((_, i, r, off)) = top.filter(|t| t.0 >= 0.03 * luck) else { break };
         let (slot, unique, raw) = opts[i].clone();
         opts.retain(|o| o.0 != slot && unique.as_ref().map_or(true, |u| o.1.as_ref().map_or(true, |x| x.name != u.name)));
         let ch = put_on(&slot, &raw, off);
@@ -1201,15 +1229,31 @@ struct Draft {
     change: Change,
     /// keep even if the gain is tiny (points lying around, a requirement fixed)
     keep: bool,
+    /// what can be turned down about it (see decline.rs)
+    about: Vec<Part>,
+}
+impl Draft {
+    /// It asks for a rare, which won't be as good as the one it was measured with.
+    fn rare(&self) -> bool {
+        self.about.iter().any(|p| p.id.starts_with("gear-"))
+    }
 }
 fn draft(id: impl Into<String>, kind: StepKind, cost: Cost, tab: Tab, title: String, why: String, how: Vec<String>, change: Change) -> Draft {
-    Draft { step: Step { id: id.into(), kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab, ways: vec![] }, change, keep: false }
+    let id: String = id.into();
+    let about = vec![Part::new(&id, &title)];
+    Draft { about, step: Step { id, kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab, ways: vec![] }, change, keep: false }
 }
 
 static LATEST: Mutex<Option<(String, Arc<BrainPlan>)>> = Mutex::new(None);
 /// The last finished plan, if it is for this analysis (for the coach).
 pub fn latest(key: Option<&str>) -> Option<Arc<BrainPlan>> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| Some(l.0.as_str()) == key).map(|l| l.1.clone())
+}
+
+/// What the last plan was asked for, finished or not.
+static ASKED: Mutex<Option<(String, Context)>> = Mutex::new(None);
+pub fn asked(key: Option<&str>) -> Option<Context> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| Some(l.0.as_str()) == key).map(|l| l.1.clone())
 }
 
 /// The passive tree around the character, as PoB sees it.
@@ -1219,7 +1263,7 @@ fn load_tree(lab: &Lab, a: &Analysis, max_dist: usize) -> anyhow::Result<Tree> {
     let g = Graph::new(nodes);
     let same_class = a.divergence.as_ref().map_or(false, |d| d.class_match);
     let plan = a.plan.as_ref().filter(|_| same_class).map(|p| p.details.node_ids.iter().copied().collect()).unwrap_or_default();
-    Ok(Tree { alloc: g.allocated(), g, plan })
+    Ok(Tree { alloc: g.allocated(), g, plan, soft: HashSet::new() })
 }
 
 /// Everything settled so far, and the character with it.
@@ -1265,6 +1309,9 @@ pub fn points_step(svc: &crate::service::Services, a: &Analysis, n: usize) -> an
 pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
     let mut lab = Lab::new(svc, a)?;
     let lab = &mut lab;
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), ctx.clone()));
+    lab.no = No::new(&ctx.declined);
+    lab.luck = ctx.luck.unwrap_or(1.0);
     let none = Change::default();
     let base = lab.one(&none, &none)?.ok_or_else(|| anyhow::anyhow!("PoB gave no numbers"))?;
     let has_plan = a.plan.is_some() && a.divergence.as_ref().map_or(false, |d| d.class_match);
@@ -1282,7 +1329,7 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     mark(lab, "gems");
     plan_wear(lab, a, ctx, &mut st, &mut out)?;
     mark(lab, "owned items");
-    let mut tree = load_tree(lab, a, FAR)?;
+    let mut tree = load_tree(lab, a, FAR)?.without(&lab.no);
     let unspent = ctx.unspent.max(0) as usize;
     plan_points(lab, &tree, &mut st, &mut out, unspent, has_plan, &skill)?;
     mark(lab, "points");
@@ -1295,6 +1342,7 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     mark(lab, "gear");
 
     let (mut plan, cases) = assemble(lab, a, &base, out, ctx.ssf)?;
+    luck_note(&mut plan, ctx.luck);
     mana_notes(&mut plan, &skill);
     plan.insights = insights(a, &plan, &tree, &alone, &skill, waits);
     plan.evals = lab.evals;
@@ -1326,6 +1374,9 @@ fn plan_gems(lab: &mut Lab, st: &mut State, out: &mut Drafts, skill: &str) -> an
     let title = if n == 1 { format!("Level up {}", name(ks[0]).name) } else { format!("Level up {n} gems") };
     let mut d = draft("gems", StepKind::Gems, Cost::Find, Tab::Skills, title, why, how, c.clone());
     d.keep = has_main;
+    d.about = ks.iter().map(|k| Part::new(format!("gem-{}", name(k).name), format!("Level up {}", name(k).name))).collect();
+    let mut seen = HashSet::new();
+    d.about.retain(|p| seen.insert(p.id.clone()));
     st.settle(lab, &c)?;
     out.gems.push(d);
     Ok(())
@@ -1344,6 +1395,7 @@ fn plan_wear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &mut State, out: &m
         let word = slot_word(&slot, Some(&o.item.ty));
         let title = if word == "ring" { format!("Wear {n}, a ring you already have") } else { format!("Wear the {word} you already have") };
         let mut d = draft(format!("wear-{slot}"), StepKind::Wear, Cost::Free, Tab::Gear, title, String::new(), how, c.clone());
+        d.about = vec![Part::new(format!("wear-{n}"), format!("Wear {n}"))];
         st.wears.insert(slot.clone(), n);
         d.step.slot = Some(slot);
         st.settle(lab, &c)?;
@@ -1440,12 +1492,15 @@ fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, uns
     }
     // starting towards something good can beat using the points up on small things
     let mut toward: Option<(String, usize)> = None;
+    let mut full = order.clone();
     if look > n {
         let big = spend(lab, &st.on, &start, tree, &[], &s, has_plan, look, Aim::PerPoint, 18)?.filter(|b| b.order.len() > n && b.value / b.order.len() as f64 > 1.5 * sp.value / n as f64);
         if let Some((goal, len)) = big.as_ref().and_then(|b| further_goal(tree, &from, &b.order, n, &s)) {
-            let c = Change::nodes(&big.unwrap().order[..n], &[], &tree.g, &s.attr);
+            let whole = big.unwrap().order;
+            let c = Change::nodes(&whole[..n], &[], &tree.g, &s.attr);
             if let Some(r) = lab.one(&st.on, &c)?.filter(|r| !breaks(r, &start)) {
                 toward = Some((goal, len - n));
+                full = whole;
                 (order, change, after) = (c.add.clone(), c, r);
             }
         }
@@ -1453,6 +1508,7 @@ fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, uns
     st.on = st.on.and(&change);
     st.now = after;
     let n = order.len();
+    let about = goal_parts(tree, &full, &toward.as_ref().map_or_else(|| goals(tree, &order, &s), |t| vec![t.0.clone()]));
     let title = match &toward {
         Some((g, _)) => format!("Spend {} toward {g}", points(n)),
         None => format!("Spend {} on {}", points(n), names(&goals(tree, &order, &s), 2)),
@@ -1478,8 +1534,19 @@ fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, uns
     }
     d.step.add_note(flask_note(tree, &order));
     d.keep = true;
+    d.about = about;
     out.free.push(d);
     Ok(())
+}
+/// What the points are for, as things to turn down: the passives the title names.
+fn goal_parts(t: &Tree, order: &[i64], names: &[String]) -> Vec<Part> {
+    let id = |name: &String| order.iter().rev().filter(|i| t.g.get(**i).map_or(false, |n| !n.attr && n.name == *name)).max_by_key(|i| is_big(t, **i));
+    let mut out: Vec<Part> = names.iter().take(2).map(|n| match id(n) {
+        Some(i) => Part::new(format!("node-{i}"), format!("Points for {n}")),
+        None => Part::new("attr", "Points for attributes"),
+    }).collect();
+    out.dedup();
+    out
 }
 /// The passive worth going for beyond the first `n` points of `order`: its name, and how many points it takes in all.
 fn further_goal(t: &Tree, from: &HashSet<i64>, order: &[i64], n: usize, s: &Scores) -> Option<(String, usize)> {
@@ -1507,6 +1574,7 @@ fn plan_supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, s
     how.extend(rm.map(|(r, _)| format!("Take out {r}")));
     let lost: Vec<String> = s.remove.iter().filter_map(|(r, u)| u.as_ref().map(|u| format!("Without {r} you lose: {}.", support_words(std::slice::from_ref(u))))).collect();
     let new: Vec<String> = s.add.iter().map(|x| x.name.clone()).collect();
+    let about = new.iter().map(|n| Part::new(format!("support-{n}"), format!("{n} on {}", s.skill))).collect();
     let title = match (new.len(), s.remove.len()) {
         (1, 1) => format!("Swap {} for {}", s.remove[0].0, new[0]),
         (1, 0) => format!("Add {} to {}", new[0], s.skill),
@@ -1519,6 +1587,7 @@ fn plan_supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, s
     let c = Change { supports: Some(s.gems), ..Default::default() };
     st.settle(lab, &c)?;
     let mut d = draft("supports", StepKind::Supports, Cost::Find, Tab::Skills, title, why, how, c);
+    d.about = about;
     d.step.add_note((!lost.is_empty()).then(|| lost.join(" ")));
     out.find.push(d);
     Ok(())
@@ -1537,7 +1606,9 @@ fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut 
         let mut how = refund_lines(tree, &r.gone);
         how.extend(take_lines(tree, &r.spent.order, &s));
         let why = format!("The {} you'd refund do{} almost nothing for {skill} or for staying alive.", points(n), if n == 1 { "es" } else { "" });
-        let c = Change { remove: r.gone.clone(), ..r.spent.change.clone() };
+        let mut c = Change { remove: r.gone.clone(), ..r.spent.change.clone() };
+        // (what the refunded attribute passives gave, to measure the way back once it's done)
+        c.attr.extend(r.gone.iter().filter_map(|i| Some((*i, tree.g.get(*i).filter(|n| n.attr).and_then(|n| ATTRS.iter().find(|a| a.2 == n.name))?.2))));
         let mut d = draft("respec", StepKind::Respec, Cost::Gold(ctx.gold_per_point * n as f64), Tab::Passives, format!("Move {} into {}", points(n), names(&g, 2)), why, how, c.clone());
         d.step.nodes = r.spent.order.clone();
         d.step.add_note(flask_note(tree, &r.spent.order));
@@ -1570,6 +1641,7 @@ fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut 
                 None => format!("{next} into {}", names(&goals(tree, &order, &s), 2)),
             };
             let mut d = points_draft(tree, &order, &s, &change, &title, Cost::Later);
+            d.about = goal_parts(tree, &sp.order, &goal.as_ref().map_or_else(|| goals(tree, &order, &s), |g| vec![g.0.clone()]));
             d.step.why = why_passives(tree, &order, &after, &st.now, has_plan, skill);
             if let Some((g, k)) = goal {
                 let with = if k == sp.order.len() { sp.after.clone() } else { lab.one(&st.on, &part(k))?.unwrap_or(sp.after) };
@@ -1611,6 +1683,9 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
             _ => format!("Find {}", if plural(&word) { word.clone() } else { article(&word) }),
         };
         let mut d = draft(format!("gear-{slot}"), StepKind::Gear, Cost::Find, Tab::Gear, title, String::new(), how, c);
+        if let Target::Unique(u) = &t {
+            d.about = vec![Part::new(format!("unique-{}", u.display_name()), &d.step.title)];
+        }
         // (what you own and put on first gave it up already)
         d.step.add_note(gives_up(a, &slot).filter(|_| !st.wears.contains_key(&slot)).map(|t| t + "."));
         d.step.slot = Some(slot);
@@ -1638,13 +1713,15 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
     };
     let paid: Vec<Draft> = d.gems.into_iter().chain(d.gold).chain(d.later).chain(d.find).collect();
     for (mut group, max) in [(d.free, 5), (paid, 7)] {
+        group.retain(|d| !lab.no.all(&d.about));
         let mut took = 0;
         while !group.is_empty() && took < max {
             let res = lab.measure(&on, &group.iter().map(|d| d.change.clone()).collect::<Vec<_>>())?;
             let v: Vec<(usize, f64, Stats)> = res.into_iter().enumerate().filter_map(|(i, r)| r.filter(|r| !breaks(r, &now)).map(|r| (i, worth(&r, &now), r))).collect();
             // the next points were chosen for the tree as it is after the respec
             let respec = v.iter().any(|x| group[x.0].step.kind == StepKind::Respec);
-            let rank = |x: &(usize, f64, Stats)| x.1 * ease(group[x.0].step.kind);
+            let luck = lab.luck;
+            let rank = |x: &(usize, f64, Stats)| x.1 * ease(group[x.0].step.kind) * if group[x.0].rare() { luck } else { 1.0 };
             let top = v.into_iter().filter(|x| !(respec && group[x.0].step.cost == Cost::Later)).max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0)));
             let Some((i, gain, r)) = top else { break };
             let d = group.remove(i);
@@ -1667,6 +1744,7 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
     let mut plan = BrainPlan { free: now.clone(), now: now.clone(), ..Default::default() };
     let mut before = now;
     for (d, r) in drafts.into_iter().zip(res) {
+        let mut ask = ask(&d, lab.you);
         let mut s = d.step;
         let r = r.ok_or_else(|| anyhow::anyhow!("step {} can't be measured", s.id))?;
         s.gain = crate::assess::delta(&r, &before);
@@ -1681,10 +1759,42 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         if s.title == "Find a ring" && plan.steps.iter().any(|x| x.title == s.title) {
             s.title = SECOND_RING.into();
         }
+        (ask.title, ask.gain) = (s.title.clone(), (&s.gain).into());
+        plan.asks.push(ask);
         plan.steps.push(s);
     }
     plan.full = before;
     Ok((plan, cum.iter().map(|c| c.json(lab.you, None)).collect()))
+}
+
+/// What a step changes on the character as it is, to tell later whether it was done and what it gave (learn.rs).
+fn ask(d: &Draft, you: &Details) -> crate::learn::Ask {
+    let c = &d.change;
+    let main = c.supports.as_ref().and_then(|_| main_group(you)).map(|g| &you.groups[g]);
+    let mine: Vec<&Gem> = main.iter().flat_map(|g| &g.gems).filter(|x| x.support && !x.name.is_empty()).collect();
+    let want = c.supports.as_deref().unwrap_or_default();
+    crate::learn::Ask {
+        id: d.step.id.clone(),
+        about: d.about.clone(),
+        add: c.add.clone(),
+        remove: c.remove.clone(),
+        attr: c.attr.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+        items: c.items.clone(),
+        was: c.items.keys().map(|s| (s.clone(), you.items.get(s).map_or_else(String::new, |i| i.raw.clone()))).collect(),
+        name: d.about.iter().find_map(|p| p.id.strip_prefix("unique-").or(p.id.strip_prefix("wear-"))).map(String::from),
+        gems: c.levels.iter().map(|(k, to)| crate::learn::GemAsk { skill: you.groups[k.0].active().map_or_else(String::new, |x| x.name.clone()), gem: you.groups[k.0].gems[k.1].name.clone(), from: you.groups[k.0].gems[k.1].level, to: *to }).collect(),
+        skill: main.and_then(|g| g.active()).map(|x| x.name.clone()).unwrap_or_default(),
+        supports: want.iter().filter(|x| !mine.iter().any(|m| m.name == x.name)).map(|x| x.name.clone()).collect(),
+        dropped: mine.into_iter().filter(|m| !want.is_empty() && !want.iter().any(|x| x.name == m.name)).map(|m| (m.name.clone(), m.level, m.quality.unwrap_or(0.0))).collect(),
+        ..Default::default()
+    }
+}
+/// Why gear comes later than its numbers say, once, where it's about gear.
+fn luck_note(p: &mut BrainPlan, luck: Option<f64>) {
+    let rare: Vec<&str> = p.asks.iter().filter(|a| a.rare()).map(|a| a.id.as_str()).collect();
+    if let (Some(l), Some(s)) = (luck.filter(|l| *l < 1.0), p.steps.iter_mut().find(|s| rare.contains(&s.id.as_str()))) {
+        s.add_note(Some(crate::learn::luck_words(l)));
+    }
 }
 
 // ───────── for the coach ─────────
@@ -2206,6 +2316,7 @@ pub fn demo(a: &Analysis) -> BrainPlan {
         ],
         evals: 1240,
         ms: 3900,
+        ..Default::default()
     }
 }
 
@@ -2332,7 +2443,7 @@ mod tests {
         let mut g = graph(&[]);
         let i = g.at[&6];
         g.nodes[i].ty = "Notable".into();
-        let t = Tree { alloc: g.allocated(), g, plan: HashSet::from([2, 3, 4]) };
+        let t = Tree { alloc: g.allocated(), g, plan: HashSet::from([2, 3, 4]), soft: HashSet::new() };
         let s = Scores { solo: scores(&[(4, 0.3), (6, 0.9)]), ..Default::default() };
         let from = t.alloc.clone();
         assert_eq!(goals(&t, &[6, 2, 3, 4], &s), vec!["n4"]);
@@ -2349,7 +2460,7 @@ mod tests {
     fn attributes_and_flasks_are_named() {
         let n = |id: i64, ty: &str, attr: bool, sd: &str| GNode { id, name: if attr { "Attribute".into() } else { format!("n{id}") }, ty: ty.into(), attr, sd: vec![sd.into()], links: vec![1], ..Default::default() };
         let g = Graph::new(vec![n(1, "ClassStart", false, ""), n(2, "Normal", true, ""), n(3, "Notable", false, "50% increased Damage if you've used a Flask in the past 8 seconds"), n(4, "Normal", false, "10% increased Flask Charges gained")]);
-        let t = Tree { alloc: HashSet::from([1]), g, plan: HashSet::new() };
+        let t = Tree { alloc: HashSet::from([1]), g, plan: HashSet::new(), soft: HashSet::new() };
         let s = Scores { attr: [(2, "Intelligence")].into(), ..Default::default() };
         assert_eq!(goals(&t, &[2], &s), vec!["Intelligence"]);
         assert_eq!(goals(&t, &[2, 4], &s), vec!["n4"]);

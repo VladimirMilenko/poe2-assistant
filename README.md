@@ -68,6 +68,11 @@ It's one `.exe`, with no Node, browser or Electron.
 - **Coming up in your build:** gems the build uses that you don't have yet, later tree and gear stages, and plan items by level.
 - **Journal:** level-ups (from the game log, with levelling pace) and deaths.
 
+**Saying no, and keeping promises (Home).**
+- Every step of the plan can be turned down: *Not now* and *Can't get it* bring it back after three levels, *Never* leaves it out until you bring it back. The plan is worked out again without it. A list at the end of Home shows what you turned down. Kept per character and build.
+- When you did a step, the app says what it gave: your character as it is now, measured against itself with that one thing undone. The results are listed on the Journey tab.
+- If at least five rares you put on gave clearly less than the ones the plan looked for, gear counts for less when steps are put in order (never less than half), and the plan says so.
+
 **Death post-mortem.**
 - When the game log says you died, PoB's maximum-hit numbers name your weakest damage type.
 - It adds uncapped resistances, being under-levelled for the area (area level comes from the log), and missing spirit.

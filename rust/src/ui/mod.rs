@@ -5,6 +5,7 @@ mod home;
 mod item;
 mod journey;
 mod kit;
+mod learn;
 mod numbers;
 mod overlay;
 mod setup;

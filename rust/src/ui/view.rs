@@ -275,7 +275,14 @@ impl MainView {
             }
             let id = t.id;
             let st2 = store.clone();
+            let undo = t.undo.clone().map(|what| {
+                link(("undo", id as usize), "Undo").h(px(22.)).flex_none().on_click(super::tabs::on(&store, move |s, cx| {
+                    s.toasts.retain(|x| x.id != id);
+                    s.bring_back(&what, cx);
+                }))
+            });
             let toast = note(t.tone, sentences(&msg))
+                .children(undo)
                 .max_w(px(440.))
                 .px(px(S16))
                 .py(px(S12))

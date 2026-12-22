@@ -63,7 +63,7 @@ impl MainView {
         if let Some(d) = pace(s, a.as_deref()) {
             out = out.child(d);
         }
-        out.child(self.deaths(s, &me)).into_any_element()
+        out.children(self.outcomes(s)).child(self.deaths(s, &me)).into_any_element()
     }
 
     /// Before the act's boss: only what isn't ready; the rest on demand.

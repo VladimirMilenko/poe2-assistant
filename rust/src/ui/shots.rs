@@ -1,7 +1,8 @@
 //! Developer tool (`--features shots`): draws every page into PNG files from windows that are never shown, so the UI can
 //! be reviewed without touching the desktop.
 //!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
-//!   --state noplan|loading|error|new|many|ready|full   other situations (full = made-up search results, alerts, a chat and
+//!   --state noplan|loading|error|new|many|ready|full|advice   other situations (advice = things turned down and how steps
+//!       turned out; full = made-up search results, alerts, a chat and
 //!       saved setups; many = the items checked before, all at once; new = nothing set up)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
 //!   --item file.txt   the item to check (else the last one copied)
@@ -9,7 +10,7 @@
 //!   --click 900,455/300,520   click these points (px) on the first tab before its picture is taken
 //!   --time 60   also draw each page that often and say how long a frame takes (CPU only)
 //! Tabs: home item journey coach gear skills tree combat stats setup hud verdict. No trade or update requests are made.
-//!   poe2-helper --shots <dir> --drill   no pictures: a level-up while planning, the engine dying, and a switch to another
+//!   poe2-helper --shots <dir> --drill   no pictures: turning advice down, doing a step, a level-up while planning, the engine dying, and a switch to another
 //!       character, checked on the real store. Changes the state folder: only with POE2_STATE_DIR and POE2_CONFIG set.
 use gpui_kit::*;
 use std::sync::Arc;
@@ -177,6 +178,21 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             }
             s.st.active_profile = "Witchhunter, FragRound".into();
         }
+        "advice" => {
+            use crate::brain::{DeclineWhy, Declined};
+            let now = crate::account::now_ms();
+            let id = s.track.clone();
+            if let Some(t) = s.st.learn.get_mut(id.as_deref()) {
+                let d = |id: &str, title: &str, why| Declined { id: id.into(), title: title.into(), why, at: now, level: 37.0 };
+                t.declined = vec![d("gear-Belt", "Find a better belt", DeclineWhy::CantGet), d("gem-Frost Bomb", "Level up Frost Bomb", DeclineWhy::Later), d("unique-The Pandemonius", "Get The Pandemonius, your build's amulet", DeclineWhy::Never)];
+                let o = |key: &str, title: &str, text: &str, ago: i64| crate::learn::Outcome { key: key.into(), at: now - ago * 60_000, level: 37.0, title: title.into(), text: text.into(), ..Default::default() };
+                t.results = vec![
+                    o("a", "Better crossbow", "Promised +96% damage, you got +71% and −8% tankiness. A weaker roll than the plan looked for.", 4),
+                    o("b", "Put your next 5 points toward Efficient Loading", "3 of 5 points are in: +6% damage so far. All of it promised +13%.", 190),
+                    o("c", "Better ring than Golem Grasp", "Promised +16% damage, you got +30%. The promise counted on the steps before it, and not all of them are done.", 3000),
+                ];
+            }
+        }
         // several items at once: the last ones checked
         "many" => {
             let raws: Vec<String> = s.st.history.iter().take(14).map(|h| h.raw.clone()).collect();
@@ -241,6 +257,44 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     };
     let event = |name: &str| Event::Character { changed: true, level: None, name: name.into() };
 
+    // ── advice turned down, by hand and by the coach, and brought back ──
+    let first = store.read_with(cx, |s, _| s.brain.as_ref().and_then(|p| p.steps.first().map(|x| (p.about(x), x.id.clone(), x.title.clone()))));
+    if let Some((parts, id, title)) = first {
+        let planned = |s: &Store| s.brain.iter().any(|p| p.steps.iter().any(|x| x.id == id && p.about(x) == parts));
+        store.update(cx, |s, cx| s.turn_down(&parts, title.clone(), crate::brain::DeclineWhy::Later, cx));
+        check(store.read_with(cx, |s, _| !planned(s) && s.replanning && s.brain_busy && s.toasts.iter().any(|t| t.undo.is_some())), "advice turned down: gone at once");
+        let done = settle(store, 60, cx).await;
+        check(done && store.read_with(cx, |s, _| !planned(s) && !s.replanning && fits(s) && s.declined().len() == 1), "advice turned down: the plan without it arrives");
+        let undo = store.read_with(cx, |s, _| s.declined().first().map(|d| d.id.clone())).unwrap_or_default();
+        store.update(cx, |s, cx| s.bring_back(&undo, cx));
+        let done = settle(store, 60, cx).await;
+        check(done && store.read_with(cx, |s, _| planned(s) && s.declined().is_empty() && s.toasts.iter().all(|t| t.undo.is_none())), "brought back: it's in the plan again");
+        for (tool, input, there) in [("turn_down", serde_json::json!({ "step": title, "why": "never" }), false), ("bring_back", serde_json::json!({ "what": title }), true)] {
+            let (svc, req) = store.read_with(cx, |s, _| (s.svc.clone(), s.request()));
+            let said = super::store::bg(move || crate::coach::run_tool(&svc, &req, tool, &input)).recv_async().await.unwrap_or_default();
+            wait(300, cx).await;
+            let done = settle(store, 60, cx).await;
+            check(done && !said.starts_with("Error") && store.read_with(cx, |s, _| planned(s) == there && s.declined().is_empty() == there), &format!("the coach's {tool}: {}", said.lines().next().unwrap_or("")));
+        }
+    }
+    // ── the passives of the plan are taken: how did that turn out? ──
+    let nodes = store.read_with(cx, |s, _| s.brain.iter().flat_map(|p| &p.asks).find(|x| x.id == "points").map(|x| x.add.clone())).unwrap_or_default();
+    for (n, want) in [(nodes.len().saturating_sub(1), 1), (nodes.len(), 1)] {
+        let mut v: serde_json::Value = serde_json::from_str(&was.json).unwrap_or_default();
+        let ch = if v["character"].is_object() { &mut v["character"] } else { &mut v };
+        if let Some(h) = ch["passives"]["hashes"].as_array_mut() {
+            h.extend(nodes[..n].iter().map(|n| serde_json::json!(n)));
+        }
+        store_character(&crate::config::StoredCharacter { hash: format!("points{n}"), at: 0, name: was.name.clone(), json: v.to_string() });
+        store.update(cx, |s, cx| s.on_event(event(&was.name), cx));
+        let done = settle(store, 60, cx).await;
+        let r = store.read_with(cx, |s, _| s.st.learn.get(s.track.as_deref()).map(|t| t.results.clone())).unwrap_or_default();
+        check(done && r.len() == want && r[0].title.contains("point"), &format!("{n} of {} passives of the plan taken: {}", nodes.len(), r.first().map_or("", |o| o.text.as_str())));
+    }
+    store_character(&was);
+    store.update(cx, |s, cx| s.on_event(event(&was.name), cx));
+    let _ = settle(store, 60, cx).await;
+
     // ── a level-up, and an item checked while the plan for it is being worked out ──
     let kept = own.lines().map(|l| if l.starts_with("Physical Damage:") { "Physical Damage: 300-500".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
     let kept = regex::Regex::new(r"(?m)^(LevelReq:|Requires:? Level:?|Level:) *\d+").unwrap().replace(&kept, format!("$1 {}", level + 1.0).as_str()).to_string() + "\n100% increased Physical Damage\nAdds 50 to 90 Physical Damage\n";
@@ -295,6 +349,7 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         mixed |= store.read_with(cx, |s, _| s.brain.is_some() && !fits(s));
         wait(50, cx).await;
     }
+    check(store.read_with(cx, |s, _| s.declined().is_empty() && s.st.learn.get(s.track.as_deref()).map_or(false, |t| t.results.is_empty())), "the other character starts without results of the first one");
     check(!mixed && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level - 5.0)), "the other character gets its own plan");
     store.update(cx, |s, cx| s.set_plan_text(if s.st.plan_text.is_empty() { was.json.clone() } else { String::new() }, String::new(), cx));
     check(store.read_with(cx, |s, _| s.brain.is_none()), "another target build: the old plan goes away");
