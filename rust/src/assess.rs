@@ -412,7 +412,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
     let level = you.state.level;
 
     // defences
-    let low: Vec<(&str, f64)> = ["Fire", "Cold", "Lightning"].iter().map(|e| (*e, s.g(&format!("{e}Resist")).round())).filter(|x| x.1 < 75.0).collect();
+    let low: Vec<(&str, f64)> = ["Fire", "Cold", "Lightning"].into_iter().zip(res_goal(a)).map(|(e, g)| (e, s.g(&format!("{e}Resist")).round(), g)).filter(|x| x.1 < x.2).map(|x| (x.0, x.1)).collect();
     if !low.is_empty() {
         let gap: f64 = low.iter().map(|x| 75.0 - x.1).sum();
         out.push(
@@ -669,20 +669,26 @@ pub struct Health {
     pub text: String,
     pub tab: Tab,
 }
+/// What to aim for in fire, cold and lightning resistance: 75%, or in maps your own limit when that's lower.
+fn res_goal(a: &Analysis) -> [f64; 3] {
+    if a.maps.is_some() { crate::maps::limits(&a.you().state.stats) } else { [75.0; 3] }
+}
 pub fn health_checks(a: &Analysis) -> Vec<Health> {
     let you = a.you();
     let s = &you.state.stats;
     let mut out = vec![];
-    let low: Vec<&str> = ["Fire", "Cold", "Lightning"].into_iter().filter(|e| s.g(&format!("{e}Resist")) < 75.0).collect();
+    let goal = res_goal(a);
+    let low: Vec<&str> = ["Fire", "Cold", "Lightning"].into_iter().zip(goal).filter(|(e, g)| s.g(&format!("{e}Resist")) < *g).map(|x| x.0).collect();
+    let most = goal.into_iter().fold(0.0, f64::max);
     out.push(Health {
         key: "res",
         label: "Resistances",
         ok: low.is_empty(),
         tab: Tab::Gear,
         text: if low.is_empty() {
-            "Fire, cold and lightning at the 75% limit".into()
+            format!("Fire, cold and lightning at the {most}% limit")
         } else {
-            format!("{}. Aim for 75%", low.iter().map(|e| format!("{e} {}%", s.g(&format!("{e}Resist")).round())).collect::<Vec<_>>().join(", "))
+            format!("{}. Aim for {most}%", low.iter().map(|e| format!("{e} {}%", s.g(&format!("{e}Resist")).round())).collect::<Vec<_>>().join(", "))
         },
     });
     let spirit = s.get("SpiritUnreserved");

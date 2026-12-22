@@ -347,6 +347,19 @@ impl Render for OverlayView {
     }
 }
 
+/// The area you're in, when it's too hard for you.
+fn area_danger(s: &Store, a: &crate::model::Analysis) -> Option<String> {
+    let (level, code) = (s.area_level?, s.area_code.as_deref()?);
+    if crate::road::is_map(code, level) {
+        let st = &a.you().state.stats;
+        // (whoever chose the damage knows about the resistances, and the check below still names them)
+        let known = s.trail().choice == Some(crate::maps::Choice::Damage) && !crate::maps::gaps(st).is_empty();
+        return crate::mapwords::danger(st, level, s.trail().through).filter(|_| !known);
+    }
+    let above = level as f64 - a.level();
+    (above >= 3.0 && crate::road::in_campaign(code)).then(|| format!("This area is {above:.0} levels above you. Play carefully."))
+}
+
 /// The HUD, most urgent first: what just killed you, the next thing to do, your numbers, what's wrong.
 fn hud_body(s: &Store) -> Div {
     let Some(a) = s.analysis.as_ref().filter(|a| a.you.is_some()) else {
@@ -360,9 +373,7 @@ fn hud_body(s: &Store) -> Div {
         let place = if d.area.is_empty() { String::new() } else { format!(" in {}", d.area) };
         danger.push(caution(Tone::Red, col().gap(px(0.)).child(fact(format!("You died{place}."))).children(d.cause.iter().take(2).map(|t| small(sentences(t))))));
     }
-    if let Some(al) = s.area_level.filter(|al| *al as f64 - a.level() >= 3.0) {
-        danger.push(caution(Tone::Orange, fact(format!("This area is {:.0} levels above you. Play carefully.", al as f64 - a.level()))));
-    }
+    danger.extend(area_danger(s, a).map(|t| caution(Tone::Orange, fact(t))));
     if !danger.is_empty() {
         out = out.child(col().gap(px(S8)).children(danger));
     }

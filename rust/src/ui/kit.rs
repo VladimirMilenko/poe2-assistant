@@ -32,7 +32,7 @@
 //! Text is typed on a [`pad`] (a filled surface, no box inside a box); an [`object`] never holds one.
 //!
 //! Smaller pieces: [`hero`] is only for the answer to a checked item; [`slim_row`] for tables; [`fact`] for the lines inside
-//! something that was opened; [`tick`] for checklists; `tabs::switch_row` for a setting that is on or off and
+//! something that was opened; [`tick`] for checklists; [`pick`] for one of a few; `tabs::switch_row` for a setting that is on or off and
 //! `tabs::action_row` for something you can do. Texts from the engine side may say "x — y": show them through [`sentences`].
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Sizable, Theme};
@@ -433,6 +433,11 @@ pub fn tick(on: bool) -> Div {
         .justify_center()
         .when(on, |d| d.bg(c(EDGE)).child(icon(Ico::Check, 13., c(INK))))
         .when(!on, |d| d.border_1().border_color(c(EDGE)))
+}
+/// Mark at the end of a row that is one of a few to choose from: a ring, filled for the one in use.
+pub fn pick(on: bool) -> Div {
+    let ring = div().size(px(18.)).flex_none().rounded_full().flex().items_center().justify_center().border_1();
+    if on { ring.border_color(c(SOFT)).child(div().size(px(8.)).rounded_full().bg(c(INK))) } else { ring.border_color(c(EDGE)) }
 }
 /// Mark at the end of a row that opens.
 pub fn chevron(open: bool) -> gpui_kit::component::Icon {

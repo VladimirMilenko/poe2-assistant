@@ -49,7 +49,25 @@ impl MainView {
             };
             self.fold(&format!("act-{act}"), format!("Act {act}"), None, Some(state), || rows(of.into_iter().map(|r| reward_row(r, s, &store))).into_any_element(), &me)
         });
-        let mut out = page().child(checklist.child(rows(acts)));
+        // in maps the campaign is behind you, and the path through them takes its place
+        let campaign = |missing: usize| {
+            let state = if missing == 0 { small("All picked up") } else { small(format!("{} may be missing", cap(&count(missing)))).text_color(c(WARN)) };
+            let act = |n: u32| col().gap(px(S4)).child(label(format!("Act {n}"))).child(rows(CAMPAIGN.iter().filter(|r| r.act == n).map(|r| reward_row(r, s, &store))));
+            self.fold("campaign", "The campaign", None, Some(state), || col().gap(px(S24)).children((1..=6).map(act)).into_any_element(), &me)
+        };
+        let mut out = page();
+        out = if cur <= 6 {
+            out.child(checklist.child(rows(acts)))
+        } else {
+            let path = crate::road::path();
+            let bosses = || rows(path.iter().map(|b| boss_row(b, s, &store)));
+            if path.iter().all(|b| s.is_beaten(b)) {
+                let story = self.fold("story", "The story in maps", None, Some(small("All done")), || bosses().into_any_element(), &me);
+                out.child(checklist.child(rows([campaign(missed), story])))
+            } else {
+                out.child(checklist.child(campaign(missed))).child(section("The story in maps", Some("Tick what's behind you. The app notices most of it by itself.".into())).child(bosses()))
+            }
+        };
 
         if let Some((a, b)) = a.as_ref().zip(s.boss_shown()) {
             out = out.child(self.boss(s, a, b, &store, &me));
@@ -70,8 +88,10 @@ impl MainView {
     fn boss(&self, s: &Store, a: &Analysis, b: &crate::boss::Boss, store: &Entity<Store>, me: &Entity<Self>) -> Div {
         let util = s.misc.as_ref().and_then(|m| crate::extras::utility_advice(a, m, s.rewards_done().contains("a2-relics") as usize));
         let (fine, weak): (Vec<_>, Vec<_>) = crate::extras::boss_prep(a, util.as_ref(), Some(b)).into_iter().partition(|x| x.ok);
-        let about = format!("{} {}", b.about, if weak.is_empty() { "Nothing here holds you back." } else { "Worth fixing first:" });
-        let q = format!("I'm about to fight {} {} (act {}). What are its dangerous attacks and how do I deal with them, and is my character ready? Use my numbers.", b.name, b.place, b.act);
+        // (how hard a boss in maps hits isn't known, so nothing there says you're fine)
+        let end = if !weak.is_empty() { "Worth fixing first:" } else if b.act >= 7 { "" } else { "Nothing here holds you back." };
+        let about = [b.about.as_str(), &b.beware, end].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        let q = format!("I'm about to fight {} {} ({}). What are its dangerous attacks and how do I deal with them, and is my character ready? Use my numbers.", b.name, b.place, if b.act >= 7 { "a map boss".into() } else { format!("act {}", b.act) });
         let mut last: Vec<Div> = vec![];
         if !fine.is_empty() {
             let names = list(&fine.iter().map(|x| x.label.to_lowercase()).collect::<Vec<_>>());
@@ -200,6 +220,16 @@ impl MainView {
     }
 }
 
+/// A boss on the path through maps: beaten or not, where it is, and what opens the way.
+fn boss_row(b: &'static crate::boss::Boss, s: &Store, store: &Entity<Store>) -> Stateful<Div> {
+    let done = s.is_beaten(b);
+    press_row(SharedString::from(format!("path-{}", b.key())))
+        .child(tick(done))
+        .child(col().gap(px(0.)).flex_1().child(body(b.name.clone()).when(done, |d| d.text_color(c(SOFT)))).child(label(b.area.clone())))
+        .child(body(crate::mapwords::takes(b)).flex_none().text_color(c(if done { FAINT } else { SOFT })))
+        .on_click(on(store, move |s, cx| s.set_beaten(b, !done, cx)))
+}
+
 /// One reward: ticked by you, or by what your character shows.
 fn reward_row(r: &'static Reward, s: &Store, store: &Entity<Store>) -> Stateful<Div> {
     let mine = s.st.campaign_done.contains(r.id);
@@ -243,7 +273,7 @@ fn pace(s: &Store, a: Option<&Analysis>) -> Option<Div> {
     let times = crate::extras::act_times(&j.acts, &who, now);
     let xph = crate::extras::xp_per_hour(&j.xp, now, 2 * 3_600_000);
     let lph = j.pace(now, 3 * 3_600_000);
-    let gap = a.zip(s.area_level).and_then(|(a, al)| crate::extras::level_gap(a.level(), al));
+    let gap = a.and_then(|a| super::home::level_gap(s, a));
     let last = j.levels.last().map(|(t, l)| SharedString::from(format!("Level {l} was {}.", ago(*t))));
     if last.is_none() && times.is_empty() && xph.is_none() && lph.is_none() && gap.is_none() {
         return None;

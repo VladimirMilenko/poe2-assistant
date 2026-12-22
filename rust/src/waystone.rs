@@ -4,7 +4,12 @@ use std::sync::LazyLock as Lazy;
 use regex::Regex;
 
 use crate::assess::Tone;
+use crate::maps::{Ready, Risk};
 use crate::model::Stats;
+
+const ELEMENTS: [&str; 3] = ["fire", "cold", "lightning"];
+/// Resistance above the limit that a curse on you can take without it hurting much.
+const SPARE: f64 = 30.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct Waystone {
@@ -87,7 +92,7 @@ fn num(re: &Regex, t: &str) -> Option<(f64, String)> {
 
 /// Rate a waystone for this character. `charms`: equipped charm base names. `through`: the highest area level of a map you came
 /// through alive (0 = none seen). `home_fixes`: the plan on Home closes the resistances that are short (`maps::closes`).
-pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], _through: u32, _home_fixes: bool) -> WayReport {
+pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], through: u32, home_fixes: bool) -> WayReport {
     static EXTRA: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\d+)% of damage as extra (fire|cold|lightning|chaos)").unwrap());
     static PEN: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)penetrates? (\d+)% (elemental )?resistances?").unwrap());
     static MAXRES: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)-?(\d+)% (?:to )?(?:all )?maximum (?:player )?(?:elemental )?resistances|maximum (?:player )?resistances?.*?(\d+)%").unwrap());
@@ -98,19 +103,21 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], _through: u
     let hit = |el: &str| s.g(&format!("{}MaximumHitTaken", cap(el)));
     let life = s.g("Life") + s.g("EnergyShield");
     let squishy = life < 8.0 * level + 100.0;
-    let lowest_ele = ["fire", "cold", "lightning"].into_iter().map(|e| (e, res(e))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
+    let limits = crate::maps::limits(s);
+    let limit = |el: &str| ELEMENTS.iter().position(|e| *e == el).map_or(0.0, |i| limits[i]);
+    let lowest_ele = ELEMENTS.into_iter().map(|e| (e, res(e))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
 
     let mut risks = vec![];
     for m in &w.mods {
         let t = m.to_lowercase();
         let (tone, why): (Tone, String) = if let Some((p, el)) = num(&EXTRA, m) {
             let r = res(&el);
-            let cap_ = if el == "chaos" { 0.0 } else { 75.0 };
+            let cap_ = limit(&el);
             let h = hit(&el);
             if r < cap_ - 30.0 {
                 (Tone::Red, format!("Your {el} resistance is {r:.0}%, so {el} hits already hurt, and every hit gets {p:.0}% more. The biggest you survive is {h:.0}."))
             } else if r < cap_ {
-                (Tone::Orange, format!("Your {el} resistance is {r:.0}%, below the 75% limit. Hits get {p:.0}% extra {el}."))
+                (Tone::Orange, format!("Your {el} resistance is {r:.0}%, below the {cap_:.0}% limit. Hits get {p:.0}% extra {el}."))
             } else {
                 (Tone::Green, format!("Your {el} resistance is at the limit ({r:.0}%). You can take it."))
             }
@@ -125,10 +132,18 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], _through: u
         } else if t.contains("maximum") && t.contains("resistance") && (t.contains("player") || t.contains("less") || t.starts_with('-')) {
             let p = num(&MAXRES, m).map(|x| x.0).unwrap_or(10.0);
             let (e, r) = lowest_ele;
-            if r < 75.0 { (Tone::Orange, format!("Lowers the resistance limit by {p:.0}%, and your {e} is only {r:.0}%.")) } else { (Tone::Orange, format!("Your resistances drop to {:.0}%. Elemental hits hurt more.", 75.0 - p)) }
+            if r < limit(e) { (Tone::Orange, format!("Lowers the resistance limit by {p:.0}%, and your {e} is only {r:.0}%.")) } else { (Tone::Orange, format!("Your resistances drop to {:.0}%. Elemental hits hurt more.", limit(e) - p)) }
         } else if t.contains("cursed with elemental weakness") {
             let (e, r) = lowest_ele;
-            (if r < 60.0 { Tone::Red } else { Tone::Orange }, format!("Lowers your resistances, and your {e} is already {r:.0}%."))
+            // at the limit, what's above it is lost first
+            let (spare_of, spare) = ELEMENTS.into_iter().map(|e| (e, s.g(&format!("{}ResistOverCap", cap(e))))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            if ELEMENTS.iter().any(|e| res(e) < limit(e)) {
+                (if r < 60.0 { Tone::Red } else { Tone::Orange }, format!("Lowers your resistances, and your {e} is already {r:.0}%."))
+            } else if spare >= SPARE {
+                (Tone::Yellow, format!("Lowers your resistances. You have {spare:.0}% to spare above the limit, which softens it."))
+            } else {
+                (Tone::Orange, format!("Lowers your resistances, and your {spare_of} has {} to spare.", if spare < 0.5 { "nothing".into() } else { format!("only {spare:.0}%") }))
+            }
         } else if t.contains("less recovery") || t.contains("reduced recovery") || t.contains("no life regeneration") || t.contains("reduced flask") || t.contains("less flask") {
             (if squishy { Tone::Red } else { Tone::Orange }, "Your flasks and regeneration heal less.".into())
         } else if t.contains("critical") && t.starts_with("monsters") {
@@ -167,10 +182,14 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], _through: u
     let area_level = w.tier.map(|t| 64 + t);
     let reds = risks.iter().filter(|r| r.tone == Tone::Red).count();
     let oranges = risks.iter().filter(|r| r.tone == Tone::Orange).count();
-    let under = area_level.map_or(0.0, |al| al as f64 - level);
-    let (verdict, tone) = if reds > 0 || under >= 8.0 {
+    let been = area_level.map_or(false, |al| through >= al);
+    // (your level against the map's says nothing new once you've come through one like it)
+    let under = area_level.filter(|_| !been).map_or(0.0, |al| al as f64 - level);
+    let risk = area_level.and_then(|al| crate::maps::risk(s, al, through)).unwrap_or(Risk::Good);
+    let you = area_level.and_then(|al| you_there(s, al, been, home_fixes));
+    let (verdict, tone) = if reds > 0 || under >= 8.0 || risk == Risk::Risky {
         ("Risky for you", Tone::Red)
-    } else if oranges >= 2 || under >= 4.0 {
+    } else if oranges >= 2 || under >= 4.0 || risk == Risk::Careful {
         ("Run it carefully", Tone::Orange)
     } else {
         ("Run it", Tone::Green)
@@ -183,12 +202,28 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String], _through: u
             summary.push(format!("Area level {al}."));
         }
     }
+    let all_well = you.is_none();
+    summary.extend(you);
     match reds {
+        0 if oranges == 0 && !all_well => {}
         0 if oranges == 0 => summary.push("Nothing here targets your weak spots.".into()),
         0 => summary.push(format!("{oranges} mod{} to respect.", if oranges == 1 { "" } else { "s" })),
         n => summary.push(format!("{n} of its mods hit{} your weak spots. Fix them first, or skip it.", if n == 1 { "s" } else { "" })),
     }
     WayReport { way: w, verdict: verdict.into(), tone, summary: summary.join(" "), area_level, risks }
+}
+
+/// What maps like this one ask of you and you don't have yet, whatever its mods are.
+fn you_there(s: &Stats, area_level: u32, been: bool, home_fixes: bool) -> Option<String> {
+    let before = format!("You've come through tier {} before", area_level.saturating_sub(64));
+    Some(match crate::maps::ready(s, area_level)? {
+        Ready::Short(gaps) => format!("{}{}", crate::mapwords::short_line(&gaps), if home_fixes { " The plan on Home goes for that." } else { "" }),
+        Ready::Frail { .. } if been => format!("{before}, but one or two hits can kill you."),
+        Ready::Thin { .. } if been => format!("{before}."),
+        Ready::Frail { .. } => "You're too thin for this tier, by the app's estimate.".into(),
+        Ready::Thin { .. } => "You're on the thin side for this tier, by the app's estimate.".into(),
+        Ready::Fine => return None,
+    })
 }
 
 fn cap(s: &str) -> String {
@@ -218,5 +253,50 @@ mod tests {
         assert_eq!(r.risks[0].tone, Tone::Red);
         assert!(r.risks[0].text.contains("Extra Fire"));
         assert_eq!(r.tone, Tone::Red);
+    }
+
+    fn stats(res: [f64; 3], over: f64, hit: f64) -> Stats {
+        let mut s = Stats::default();
+        for (e, r) in ["Fire", "Cold", "Lightning"].into_iter().zip(res) {
+            s.0.insert(format!("{e}Resist"), r);
+            s.0.insert(format!("{e}ResistOverCap"), over);
+        }
+        for t in ["Physical", "Fire", "Cold", "Lightning", "Chaos"] {
+            s.0.insert(format!("{t}MaximumHitTaken"), hit);
+        }
+        s.0.insert("Life".into(), 2500.0);
+        s
+    }
+    fn way(tier: u32, mods: &str) -> Waystone {
+        parse(&format!("Item Class: Waystones\nRarity: Rare\nGloom Paths\nWaystone (Tier {tier})\n--------\nWaystone Tier: {tier}\n--------\nItem Level: 70\n--------\n{mods}"))
+    }
+    #[test]
+    fn a_plain_waystone_is_judged_by_what_its_tier_asks() {
+        let of = |tier, s: &Stats, through, fixes| {
+            let r = assess(way(tier, ""), s, 78.0, &[], through, fixes);
+            (r.verdict, r.summary)
+        };
+        let is = |v: &str, t: &str| (v.to_string(), t.to_string());
+        let short = stats([75.0, 75.0, -6.0], 0.0, 9000.0);
+        assert_eq!(of(1, &short, 0, true), is("Run it carefully", "Area level 65. Your lightning resistance is -6%, and maps ask for 75%. The plan on Home goes for that."));
+        // more damage chosen, or nothing in the plan for it: still said, without the promise
+        assert_eq!(of(6, &short, 0, false), is("Risky for you", "Area level 70. Your lightning resistance is -6%, and maps ask for 75%."));
+        let (thin, frail) = (stats([75.0; 3], 0.0, 1500.0), stats([75.0; 3], 0.0, 900.0));
+        assert_eq!(of(9, &thin, 0, false), is("Run it carefully", "Area level 73. You're on the thin side for this tier, by the app's estimate."));
+        assert_eq!(of(9, &thin, 73, false), is("Run it", "Area level 73. You've come through tier 9 before."));
+        assert_eq!(of(9, &frail, 0, false), is("Risky for you", "Area level 73. You're too thin for this tier, by the app's estimate."));
+        assert_eq!(of(15, &frail, 79, false), is("Run it carefully", "Area level 79. You've come through tier 15 before, but one or two hits can kill you."));
+        assert_eq!(of(9, &stats([75.0; 3], 0.0, 9000.0), 0, false), is("Run it", "Area level 73. Nothing here targets your weak spots."));
+    }
+    #[test]
+    fn a_curse_eats_what_is_above_the_limit_first() {
+        let of = |s: &Stats| {
+            let r = assess(way(1, "Players are periodically Cursed with Elemental Weakness"), s, 78.0, &[], 0, false).risks.remove(0);
+            (r.tone, r.why)
+        };
+        assert_eq!(of(&stats([75.0; 3], 43.0, 9000.0)), (Tone::Yellow, "Lowers your resistances. You have 43% to spare above the limit, which softens it.".into()));
+        assert_eq!(of(&stats([75.0; 3], 6.0, 9000.0)), (Tone::Orange, "Lowers your resistances, and your fire has only 6% to spare.".into()));
+        assert_eq!(of(&stats([75.0; 3], 0.0, 9000.0)), (Tone::Orange, "Lowers your resistances, and your fire has nothing to spare.".into()));
+        assert_eq!(of(&stats([75.0, 50.0, 75.0], 0.0, 9000.0)), (Tone::Red, "Lowers your resistances, and your cold is already 50%.".into()));
     }
 }

@@ -32,6 +32,8 @@ pub struct MainView {
     scroll: std::collections::HashMap<Tab, ScrollHandle>,
     /// the row a click elsewhere leads to: brought to the top of its page the next time it's drawn
     target: Option<(Tab, String)>,
+    /// Home's choice between resistances and damage as it was drawn last (rows, or one line), and since when
+    pub(super) way_shown: (Option<bool>, std::time::Instant),
     /// the check the paste field shows (`Store::check_no`)
     pasted_no: u64,
 }
@@ -62,7 +64,7 @@ impl MainView {
         let chat_input = ta("Your question", "", window, cx);
         let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("A name for it"));
         let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo, or a folder").default_value(crate::selfupdate::source().unwrap_or_default()));
-        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default(), scroll: Default::default(), target: None, pasted_no: 0 }
+        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default(), scroll: Default::default(), target: None, way_shown: (None, std::time::Instant::now()), pasted_no: 0 }
     }
 
     // ───────── what's open ─────────
@@ -102,6 +104,17 @@ impl MainView {
             }
         };
         Some(canvas(to_row, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+    }
+    /// Put this inside something new on a page: when it comes in above what you're looking at, the page follows, so nothing moves.
+    pub fn keep_still(&self, tab: Tab) -> Option<impl IntoElement> {
+        let page = self.scroll.get(&tab)?.clone();
+        let follow = move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            if b.top() < page.bounds().top() {
+                page.set_offset(page.offset() - point(px(0.), b.size.height + px(S32)));
+                window.on_next_frame(|w, _| w.refresh());
+            }
+        };
+        Some(canvas(follow, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
     }
     /// Click handler that opens / closes `key`. `me` is `cx.entity()`.
     pub fn toggler(me: &Entity<Self>, key: &str) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
