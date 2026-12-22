@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::store::Store;
 use super::item::{card_item, card_waystone};
 use super::*;
-use crate::assess::{build_advice, fmt_num, health_checks};
+use crate::assess::{build_advice, cap, fmt_num, health_checks};
 use crate::brain::StepKind;
 use crate::combat::{dps_of, ehp_of};
 
@@ -225,12 +225,12 @@ impl OverlayView {
 fn panel(width: f32) -> Div {
     div().flex().flex_col().w(px(width)).bg(c(BG)).border_1().border_color(c(EDGE))
 }
-/// A number of the HUD, its label next to it.
-fn number(value: String, what: &str, warn: bool) -> Div {
+/// A number of the HUD, its label under it.
+fn number(value: String, what: &str) -> Div {
     col()
         .gap(px(0.))
         .flex_none()
-        .child(div().font_family(display_font()).text_size(px(T_TITLE)).line_height(px(26.)).font_features(tabular()).text_color(c(if warn { WARN } else { INK })).child(value))
+        .child(div().font_family(display_font()).text_size(px(T_TITLE)).line_height(px(26.)).font_features(tabular()).text_color(c(INK)).child(value))
         .child(label(what.to_string()))
 }
 
@@ -322,17 +322,13 @@ fn hud_body(s: &Store) -> Div {
         );
     }
 
-    let res = [("fire", "FireResist"), ("cold", "ColdResist"), ("lightning", "LightningResist")].map(|(n, k)| (n, st.g(k)));
-    let low = res.iter().map(|r| r.1).fold(f64::MAX, f64::min);
     let n = |x: f64| fmt_num(Some(x), 0);
     out = out.child(
         row()
-            .justify_between()
-            .gap(px(S16))
-            .child(number(n(dps_of(st)), "damage", false))
-            .child(number(n(st.g("Life")), "life", false))
-            .child(number(n(ehp_of(st)), "tankiness", false))
-            .child(number(format!("{low:.0}%"), "lowest res.", low < 75.0)),
+            .gap(px(S32))
+            .child(number(n(dps_of(st)), "damage"))
+            .child(number(n(st.g("Life")), "life"))
+            .child(number(n(ehp_of(st)), "tankiness")),
     );
 
     let gems_planned = s.brain.as_ref().map_or(false, |p| p.steps.iter().any(|x| x.kind == StepKind::Gems));
@@ -341,12 +337,12 @@ fn hud_body(s: &Store) -> Div {
         .filter(|h| !h.ok && !(h.key == "gems" && gems_planned))
         .map(|h| {
             // resistances speak for themselves; the others need their name
-            let t = if h.key == "res" { sentences(&h.text) } else { format!("{}: {}", h.label, sentences(&h.text)) };
+            let t = if h.key == "res" { cap(&sentences(&h.text).to_lowercase()).replace(". aim", ". Aim") } else { format!("{}: {}", h.label, sentences(&h.text)) };
             caution(Tone::Orange, small(t))
         })
         .collect();
     out.when(!wrong.is_empty(), |d| d.child(col().gap(px(S4)).children(wrong)))
-        .child(label(if s.busy { "Updating…" } else { "Ctrl+C on an item checks it. Ctrl+Shift+Space hides this." }))
+        .child(if s.busy { label("Updating…") } else { row().justify_between().child(label("Ctrl+C checks an item")).child(label("Ctrl+Shift+Space hides")) })
 }
 
 /// Win32 bits: tool window (no taskbar entry), never takes focus, click-through toggling.

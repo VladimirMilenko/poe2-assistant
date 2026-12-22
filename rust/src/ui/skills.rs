@@ -67,7 +67,7 @@ impl MainView {
             if !missing.is_empty() {
                 out = out.child(section("The build also uses", Some("Add them as you get the gems and enough spirit. Some are meant for later.".into())).child(rows(missing.iter().map(|x| {
                     let with: Vec<String> = x.missing_supports.iter().cloned().chain(x.later_supports.iter().map(|l| format!("{} (level {})", l.name, l.level))).collect();
-                    plain_row().child(art_tile(s.art_for(&[x.skill.as_str()]), Ico::Sparkles, 40.)).child(col().gap(px(0.)).flex_1().child(body(x.skill.clone())).when(!with.is_empty(), |d| d.child(label(format!("With {}", list(&with))))))
+                    plain_row().child(art_tile(s.art_for(&[x.skill.as_str()]), Ico::Sparkles, 44.)).child(col().gap(px(0.)).flex_1().child(body(x.skill.clone())).when(!with.is_empty(), |d| d.child(label(format!("With {}", list(&with))))))
                 }))));
             }
         }
@@ -102,7 +102,8 @@ impl MainView {
         }
         let end = match (free, with.len()) {
             (0, 0) => small("No supports").text_color(c(FAINT)),
-            (0, _) => small(list(&with.iter().map(|x| x.name.clone()).collect::<Vec<_>>())),
+            // each name stays whole
+            (0, _) => div().flex().flex_row().flex_wrap().justify_end().gap_x(px(S12)).children(with.iter().map(|x| small(x.name.clone()).flex_none())),
             (n, _) => small(format!("{} empty", plural(n, "support socket"))).text_color(c(WARN)),
         };
         let details = || {
@@ -143,7 +144,7 @@ impl MainView {
                     .py(px(10.))
                     .child(art_tile(s.art_for(&[gem.name.as_str()]), Ico::Sparkles, 44.))
                     .child(col().gap(px(0.)).flex_1().child(body(gem.name.clone())).child(label(sub)))
-                    .child(end.max_w(px(260.)).text_right())
+                    .child(end.flex_none().max_w(px(280.)))
                     .child(chevron(open))
                     .on_click(Self::toggler(me, &key)),
             )

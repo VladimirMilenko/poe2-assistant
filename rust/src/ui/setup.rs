@@ -1,5 +1,6 @@
 //! Setup: two things to give (a build, a character), then settings as one line each. Every line says what it is now and
 //! opens to change it; nothing optional takes room until it's asked for.
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -10,9 +11,9 @@ use super::view::{ago, MainView};
 use super::*;
 use crate::assess::Tone;
 
-/// A text field with its button. The field takes the room there is.
-fn field(input: &Entity<InputState>, buttons: impl IntoIterator<Item = AnyElement>) -> Div {
-    row().flex_wrap().gap(px(S8)).max_w(px(560.)).child(div().flex_1().min_w(px(240.)).child(Input::new(input).h(px(36.)))).children(buttons)
+/// A text field with its button. The field takes the room there is; both are as high as the library draws a field.
+fn field(input: &Entity<InputState>, buttons: impl IntoIterator<Item = Button>) -> Div {
+    row().flex_wrap().gap(px(S8)).max_w(px(560.)).child(div().flex_1().min_w(px(240.)).child(Input::new(input))).children(buttons.into_iter().map(|b| b.h(px(32.))))
 }
 /// The content of something opened: explanation first.
 fn inside(t: impl IntoElement) -> Div {
@@ -142,7 +143,7 @@ impl MainView {
             })).when(s.st.use_account && !s.st.char_text.is_empty(), |r| r.child(small("Your account's character is in use now."))));
         if !s.st.use_account {
             let (input, st2) = (self.level_input.clone(), store.clone());
-            d = d.child(row().gap(px(S8)).child(small("Your level")).child(div().w(px(72.)).flex_none().child(Input::new(&self.level_input).h(px(36.)))).child(quiet("lvl", "Set").on_click(move |_, _, cx| {
+            d = d.child(row().gap(px(S8)).child(small("Your level")).child(div().w(px(72.)).flex_none().child(Input::new(&self.level_input))).child(quiet("lvl", "Set").h(px(32.)).on_click(move |_, _, cx| {
                 let v: f64 = input.read(cx).value().trim().parse().unwrap_or(1.0);
                 st2.update(cx, |s, cx| {
                     s.st.level = v.clamp(1.0, 100.0);
@@ -193,15 +194,18 @@ impl MainView {
 
     fn filter_part(&self, s: &Store, store: &Entity<Store>) -> Div {
         let f = &s.st.filter;
-        let mut d = inside("Lights up what your build wants on the ground: good bases, the gear you wear, uncut gems, runes and useful currency. It sits on top of the filter you already use and follows your level.").child(
-            switch_row("filter-on", "Keep a filter for my build", None, f.enabled, store, |s, cx| {
-                let v = !s.st.filter.enabled;
-                s.set_filter(move |f| f.enabled = v, cx)
-            }),
-        );
+        let d = inside("Lights up what your build wants on the ground: good bases, the gear you wear, uncut gems, runes and useful currency. It sits on top of the filter you already use and follows your level.");
+        let keep = switch_row("filter-on", "Keep a filter for my build", None, f.enabled, store, |s, cx| {
+            let v = !s.st.filter.enabled;
+            s.set_filter(move |f| f.enabled = v, cx)
+        });
         if !f.enabled {
-            return d;
+            return d.child(keep);
         }
+        let hide = switch_row("filter-hide", "Hide plain and magic gear my build never wears", None, f.hide_clutter, store, |s, cx| {
+            let v = !s.st.filter.hide_clutter;
+            s.set_filter(move |f| f.hide_clutter = v, cx)
+        });
         let pick = |id: String, name: String, value: Option<String>| {
             let on_ = f.base == value;
             press_row(SharedString::from(id)).py(px(S8)).min_h(px(38.)).child(body(name).flex_1().when(!on_, |d| d.text_color(c(SOFT)))).when(on_, |r| r.child(icon(Ico::Check, 16., c(SOFT)))).on_click(on(store, move |s, cx| {
@@ -211,17 +215,12 @@ impl MainView {
         };
         let mut bases = vec![pick("fb-none".into(), "Nothing, show everything else as usual".into(), None)];
         bases.extend(crate::filter::existing_filters().into_iter().take(12).map(|n| pick(format!("fb-{n}"), n.trim_end_matches(".filter").to_string(), Some(n.clone()))));
-        d = d
-            .child(switch_row("filter-hide", "Hide plain and magic gear my build never wears", None, f.hide_clutter, store, |s, cx| {
-                let v = !s.st.filter.hide_clutter;
-                s.set_filter(move |f| f.hide_clutter = v, cx)
-            }))
+        d.child(rows([keep, hide]))
             .child(col().gap(px(S4)).child(label("On top of")).child(rows(bases)))
             .child(small("Pick \"PoE2 Assistant\" once in the game, under Options, Game, Item Filter. After a change, reload the filter there or enter another zone."))
             .child(label(format!("{}\\{}", crate::filter::filter_dir().display(), crate::filter::FILE_NAME)))
             .children(s.filter_error.clone().map(|e| note(Tone::Red, sentences(&e))))
-            .child(row().child(quiet("filter-now", "Write it now").on_click(on(store, |s, cx| s.refresh_filter(true, cx)))));
-        d
+            .child(row().child(quiet("filter-now", "Write it now").on_click(on(store, |s, cx| s.refresh_filter(true, cx)))))
     }
 
     fn mode_part(&self, s: &Store, store: &Entity<Store>) -> Div {
@@ -252,8 +251,8 @@ impl MainView {
                 input.update(cx, |i, cx| i.set_value("", window, cx));
                 st2.update(cx, |s, cx| s.set_api_key(k, cx));
             });
-            let rm = s.key_present.then(|| link("key-rm", "Remove").px(px(S8)).on_click(on(store, |s, cx| s.set_api_key(String::new(), cx))).into_any_element());
-            inside(format!("Answers questions about your character in plain words. It uses your own Anthropic API key ({}), which stays on this PC.", crate::ai::model())).child(field(&self.key_input, [save.into_any_element()].into_iter().chain(rm))).into_any_element()
+            let rm = s.key_present.then(|| link("key-rm", "Remove").px(px(S8)).on_click(on(store, |s, cx| s.set_api_key(String::new(), cx))));
+            inside(format!("Answers questions about your character in plain words. It runs on Claude ({}) with your own Anthropic API key, which stays on this PC.", crate::ai::model())).child(field(&self.key_input, [save].into_iter().chain(rm))).into_any_element()
         };
         let trade = || {
             let (input, st2) = (self.session_input.clone(), store.clone());
@@ -262,7 +261,7 @@ impl MainView {
                 input.update(cx, |i, cx| i.set_value("", window, cx));
                 st2.update(cx, |s, cx| s.set_trade_session(v, cx));
             });
-            let rm = s.session_present.then(|| link("sess-rm", "Remove").px(px(S8)).on_click(on(store, |s, cx| s.set_trade_session(String::new(), cx))).into_any_element());
+            let rm = s.session_present.then(|| link("sess-rm", "Remove").px(px(S8)).on_click(on(store, |s, cx| s.set_trade_session(String::new(), cx))));
             let step = |n: &str, t: &str| row().items_start().gap(px(S12)).child(fact(n.to_string()).w(px(12.)).flex_none().text_color(c(FAINT))).child(fact(t.to_string()).flex_1());
             inside("With your trade site sign-in, a found upgrade is one click away: the game writes to the seller, or takes you to their hideout.")
                 .child(
@@ -273,7 +272,7 @@ impl MainView {
                         .child(step("2", "Press F12. Open Application (Chrome, Edge) or Storage (Firefox), then Cookies, then www.pathofexile.com."))
                         .child(step("3", "Copy the value next to POESESSID and paste it here.")),
                 )
-                .child(field(&self.session_input, [save.into_any_element()].into_iter().chain(rm)))
+                .child(field(&self.session_input, [save].into_iter().chain(rm)))
                 .child(small("Treat it like a password. It's kept in config.local.json on this PC and only sent to pathofexile.com. Logging out on the website ends it.").max_w(px(620.)))
                 .into_any_element()
         };
@@ -296,7 +295,7 @@ impl MainView {
                             .on_click(on(store, move |s, cx| s.switch_profile(&n, cx)))
                     })))
                 })
-                .child(field(&self.profile_input, [save.into_any_element()]))
+                .child(field(&self.profile_input, [save]))
                 .into_any_element()
         };
         let state = |on_: bool| small(if on_ { "On" } else { "Off" });
@@ -368,7 +367,7 @@ impl MainView {
                 .gap(px(S16))
                 .child(rows([app, action_row("Game data", status, b)]))
                 .child(small("Where the app's updates come from: a GitHub project, or a folder."))
-                .child(field(&self.update_input, [save.into_any_element()]))
+                .child(field(&self.update_input, [save]))
                 .into_any_element()
         };
         v.push(self.fold("updates", "Updates", about, updates, me).into_any_element());
@@ -390,7 +389,7 @@ impl MainView {
                     Some(f) => f.display().to_string(),
                     None => "Not found yet. Start the game once, or say where the file is.".into(),
                 }))
-                .child(field(&self.log_input, [b.into_any_element()]))
+                .child(field(&self.log_input, [b]))
                 .into_any_element()
         };
         v.push(self.fold("game-log", "The game's log", if found.is_some() { small("Reading along") } else { small("Not found yet").text_color(c(WARN)) }, logs, me).into_any_element());

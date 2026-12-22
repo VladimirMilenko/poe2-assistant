@@ -291,9 +291,12 @@ impl Render for MainView {
             // the tree goes to the edges of the window; its page places the rest
             div().flex_1().min_w_0().h_full().child(content).into_any_element()
         } else {
+            // two views of one page: plain words, the current one bright
             let views = matches!(tab, Tab::Stats | Tab::Combat).then(|| {
-                let st2 = store.clone();
-                row().child(segmented("stats-view", &[(Tab::Stats, "Your numbers"), (Tab::Combat, "In a fight")], &tab, move |t, _, cx| st2.update(cx, |s, cx| s.set_tab(*t, cx))))
+                row().gap(px(S24)).children([(Tab::Stats, "Your numbers"), (Tab::Combat, "In a fight")].map(|(t, name)| {
+                    let st2 = store.clone();
+                    body(name).id(name).cursor_pointer().text_color(c(if t == tab { INK } else { FAINT })).hover(|d| d.text_color(c(INK))).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.set_tab(t, cx)))
+                }))
             });
             // each page has its own scroll position
             div()

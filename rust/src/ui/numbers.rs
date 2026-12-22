@@ -89,7 +89,7 @@ impl MainView {
             .gap(px(S24))
             .child(page_head(
                 says(&[(n(dps_of(&cb.clear)), INK), (" damage on packs, ".into(), SOFT), (n(dps_of(&cb.boss)), INK), (" on a boss".into(), SOFT)]),
-                "Bosses resist more and don't stay frozen. Pick the fight you want every number in the app to be about.",
+                "Pick a fight. Every number in the app follows it.",
             ))
             .child(row().child(pick));
 
@@ -123,7 +123,7 @@ impl MainView {
         page()
             .child(head)
             .child(skill)
-            .child(section("What counts as true", Some("Things your skills cause are already on. Switch one to see what it's worth.".into())).child(rows(on_.into_iter().map(sit))))
+            .child(section("What's true in the fight", Some("What your skills cause is already on. The number is what it's worth to you.".into())).child(rows(on_.into_iter().map(sit))))
             .when(!more.is_empty(), |d| d.child(section("Details", None).child(rows(more))))
             .into_any_element()
     }
@@ -139,7 +139,7 @@ fn what_it_does(k: &Capabilities) -> String {
         (k.freeze, "freezes"),
         (k.shock, "shocks"),
         (k.electrocute, "electrocutes"),
-        (k.ignite, "sets on fire"),
+        (k.ignite, "ignites"),
         (k.armour_break, "breaks armour"),
         (k.poison, "poisons"),
         (k.bleed, "causes bleeding"),

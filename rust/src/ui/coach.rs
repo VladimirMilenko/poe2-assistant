@@ -15,13 +15,13 @@ impl MainView {
         let store = self.store.clone();
         let s = store.read(cx);
         if !s.key_present {
-            let ask = |t: &'static str| plain_row().child(body(t).text_color(c(SOFT)));
+            let ask = |t: &'static str| title(t).text_color(c(FAINT));
             return page()
                 .child(
                     col()
                         .gap(px(S32))
                         .child(empty("Ask anything about your character", "The coach tries things on your character before it answers, so you get your numbers and not general advice."))
-                        .child(rows([ask("Is this ring better than mine?"), ask("Which support should I drop?"), ask("What should I take next on the tree?")])),
+                        .child(col().gap(px(S8)).child(ask("Is this ring better than mine?")).child(ask("Which support should I drop?")).child(ask("What should I take next on the tree?"))),
                 )
                 .child(
                     col()
@@ -69,16 +69,16 @@ impl MainView {
         // a few questions from what was found, one click each
         let mut qs: Vec<(String, String)> = vec![];
         if let Some(a) = s.analysis.as_ref().filter(|a| a.you.is_some()) {
-            qs.extend(build_advice(a).into_iter().take(3).map(|x| (format!("{}: how?", x.title), format!("Explain this and how to do it step by step: {}", x.title))));
+            qs.extend(build_advice(a).into_iter().take(3).map(|x| (x.title.split(" — ").next().unwrap_or(&x.title).to_string(), format!("Explain this and how to do it step by step: {}", x.title))));
             if let Some((sv, d)) = stat_values(a).into_iter().next() {
-                qs.push(("Where do I get more of my best stat?".into(), format!("My best stat seems to be \"{}\" ({}). Where and how do I get more of it?", sv.roll_text, summary(&d))));
+                qs.push(("Get more of my best stat".into(), format!("My best stat seems to be \"{}\" ({}). Where and how do I get more of it?", sv.roll_text, summary(&d))));
             }
             if chat.is_empty() {
-                qs.push(("What is my biggest weakness right now?".into(), "What's my biggest weakness right now?".into()));
+                qs.push(("Fix my biggest weakness".into(), "What's my biggest weakness right now?".into()));
             }
         }
         if !qs.is_empty() {
-            out = out.child(section("Or start with one of these", None).child(rows(qs.into_iter().enumerate().map(|(i, (t, q))| {
+            out = out.child(section("Ask how to", None).child(rows(qs.into_iter().enumerate().map(|(i, (t, q))| {
                 press_row(("q", i)).child(body(t).flex_1()).child(arrow()).on_click(on(&store, move |s, cx| s.chat_send(q.clone(), cx)))
             }))));
         }
@@ -110,7 +110,7 @@ fn prose(t: &str) -> Div {
         let bullet = line.strip_prefix("- ").or(line.strip_prefix("* ")).or(line.strip_prefix("• "));
         let number = line.split_once(". ").filter(|(n, _)| !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit()));
         let (mark, rest) = match (bullet, number) {
-            (Some(r), _) => (Some("·".to_string()), r),
+            (Some(r), _) => (Some("•".to_string()), r),
             (_, Some((n, r))) => (Some(n.to_string()), r),
             _ => (None, line.trim_start_matches('#').trim_start()),
         };
@@ -128,7 +128,7 @@ fn bold(t: &str) -> StyledText {
     let mut hl = vec![];
     for (i, part) in t.split("**").enumerate() {
         let a = s.len();
-        s.push_str(&part.replace('`', ""));
+        s.push_str(&part.replace(['`', '*'], ""));
         if i % 2 == 1 {
             hl.push((a..s.len(), HighlightStyle { font_weight: Some(FontWeight::MEDIUM), ..Default::default() }));
         }

@@ -28,20 +28,20 @@ impl MainView {
         } else if missed > 0 {
             (lead(format!("{} you may have missed", rewards(missed))), "They last for the whole game. Go back for them, or tick them if you have them.")
         } else if cur <= 6 {
-            (lead(format!("Act {cur} is done")), "You have every lasting reward so far.")
+            (lead("Nothing missed so far"), "You have every lasting reward up to where you are.")
         } else {
             (lead("You have every campaign reward"), "Nothing was left behind.")
         };
 
-        // this act's rewards are in the open, the other acts are one line each
+        // rewards still waiting in this act are in the open, the other acts are one line each
         let mut checklist = col().gap(px(S32)).child(page_head(head, about));
-        if cur <= 6 {
+        if here > 0 {
             checklist = checklist.child(rows(CAMPAIGN.iter().filter(|r| r.act == cur).map(|r| reward_row(r, s, &store))));
         }
-        let acts = (1..=6u32).filter(|act| *act != cur).map(|act| {
+        let acts = (1..=6u32).filter(|act| *act != cur || here == 0).map(|act| {
             let of: Vec<&Reward> = CAMPAIGN.iter().filter(|r| r.act == act).collect();
             let open = of.iter().filter(|r| !done.contains(r.id)).count();
-            let about = match (open, act < cur) {
+            let about = match (open, act <= cur) {
                 (0, _) => small("All picked up"),
                 (n, true) => small(format!("{} may be missing", cap(&count(n)))).text_color(c(WARN)),
                 (n, false) if n == of.len() => small(plural(n, "reward")),
@@ -79,7 +79,15 @@ impl MainView {
                 "boss-fine",
                 "What's fine",
                 small(cap(&names)),
-                || col().gap(px(S8)).children(fine.iter().map(|x| fact(inks(&[(format!("{}  ", x.label), SOFT), (sentences(&x.text), INK)])))).into_any_element(),
+                || {
+                    col()
+                        .gap(px(S8))
+                        .children(fine.iter().map(|x| {
+                            let t = if x.label == "Damage" { x.text.split(" — ").next().unwrap_or(&x.text).to_string() } else { sentences(&x.text) };
+                            row().items_start().gap(px(S16)).child(small(x.label).w(px(200.)).flex_none()).child(fact(t).flex_1())
+                        }))
+                        .into_any_element()
+                },
                 me,
             ));
         }
@@ -130,12 +138,19 @@ impl MainView {
                     None => per_skill.push((what, vec![item])),
                 }
             }
+            // "The build's helmet: Heatshiver" → "Heatshiver (helmet)"
+            let short = |u: &Upcoming| match u.text.split_once(": ").filter(|_| u.kind == "item") {
+                Some((slot, item)) => format!("{} ({})", item.strip_prefix("Plan ").unwrap_or(item), slot.strip_prefix("The build's ").unwrap_or(slot)),
+                None => u.text.split(" — ").next().unwrap_or(&u.text).to_string(),
+            };
             let sup = items.iter().filter(|u| u.kind == "support").count();
-            let mut about = vec![];
+            let mut about: Vec<String> = items.iter().filter(|u| u.kind != "support").map(|u| short(u)).collect();
             if sup > 0 {
                 about.push(plural(sup, "support gem"));
+            } else {
+                // the line says it all: nothing to open
+                return plain_row().child(body(k).w(px(200.)).flex_none()).child(small(cap(&list(&about))).flex_1());
             }
-            about.extend(items.iter().filter(|u| u.kind != "support").take(3).map(|u| u.text.split(" — ").next().unwrap_or(&u.text).to_string()));
             let inside = || {
                 col()
                     .gap(px(S12))
@@ -175,7 +190,7 @@ fn reward_row(r: &'static Reward, s: &Store, store: &Entity<Store>) -> Stateful<
     let row_ = if seen { plain_row().id(SharedString::from(format!("rw-{id}"))) } else { press_row(SharedString::from(format!("rw-{id}"))).on_click(on(store, move |s, cx| s.toggle_reward(id, cx))) };
     row_.child(tick(on_))
         .child(col().gap(px(0.)).flex_1().child(body(r.source.replace(" → ", ", then ")).when(on_, |d| d.text_color(c(SOFT)))).child(label(if seen { format!("{}. Your character shows it.", r.zone) } else { r.zone.to_string() })))
-        .child(body(cap(r.text)).flex_none().max_w(px(220.)).text_right().text_color(c(if on_ { FAINT } else { SOFT })))
+        .child(body(cap(r.text)).flex_none().max_w(px(248.)).text_right().text_color(c(if on_ { FAINT } else { SOFT })))
 }
 
 /// Passive points: where they came from, and whether some are still in your pocket.

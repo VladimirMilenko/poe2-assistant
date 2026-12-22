@@ -85,7 +85,10 @@ fn money(amt: f64, cur: &str) -> String {
 /// The two or three numbers that decide it: (value, what, is it a gain).
 fn numbers(d: &Delta) -> Vec<(String, &'static str, bool)> {
     let pct = |v: f64| format!("{}{:.0}%", if v > 0.0 { "+" } else { "−" }, v.abs().round());
-    let mut v: Vec<(f64, &'static str)> = [(d.dps_pct, "damage"), (d.ehp_pct, "tankiness"), (d.ms_pct, "movement speed")].into_iter().filter(|x| x.0.abs() >= 1.0).collect();
+    // next to a big change, a percent or two is noise
+    let top = d.dps_pct.abs().max(d.ehp_pct.abs());
+    let least = if top >= 10.0 { 2.5 } else { 1.0 };
+    let mut v: Vec<(f64, &'static str)> = [(d.dps_pct, "damage"), (d.ehp_pct, "tankiness"), (d.ms_pct, "movement speed")].into_iter().filter(|x| x.0.abs() >= least).collect();
     let mut res: Vec<(f64, &'static str)> = d.res.iter().copied().zip(["fire resistance", "cold resistance", "lightning resistance", "chaos resistance"]).filter(|x| x.0.abs() >= 3.0).collect();
     res.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
     v.extend(res);
@@ -173,7 +176,7 @@ impl MainView {
                 Shown::Item(ch) => self.item_answer(ch, s, &store, &me),
                 Shown::Waystone(w) => self.waystone_answer(w, &me),
                 Shown::Many(b) => self.many_answer(b, s, &store, &me),
-                Shown::Nothing => page_head(lead("Is it better than what you wear?"), "Point at an item in the game and press Ctrl+C, then paste it here. Paste several and they're ranked."),
+                Shown::Nothing => page_head(lead("Is it better than what you wear?"), "Press Ctrl+C on an item in the game and paste it here. One, or many at once."),
             }
         };
         // an answer steps back while the next item is worked out
@@ -214,14 +217,17 @@ impl MainView {
             out.child(top).child(section("Check something else", None).child(ways))
         };
 
-        if !s.st.history.is_empty() {
-            let n = if self.is_open("all-checks") { s.st.history.len() } else { 6 };
-            let past = rows(s.st.history.iter().take(n).enumerate().map(|(i, e)| {
+        // what's on the page isn't "before"
+        let now = s.check.as_ref().filter(|_| !nothing).map(|ch| ch.raw.as_str());
+        let before: Vec<_> = s.st.history.iter().filter(|h| Some(h.raw.as_str()) != now).collect();
+        if !before.is_empty() {
+            let n = if self.is_open("all-checks") { before.len() } else { 6 };
+            let past = rows(before.iter().take(n).enumerate().map(|(i, e)| {
                 let raw = e.raw.clone();
                 let sub = format!("{}, {}, {}", cap(&slot_name(&e.slot)), short_answer(VerdictKind::from_code(&e.verdict)), ago(e.at));
                 item_row(s, ("hist", i).into(), &e.name, &e.slot, sub, &e.impact).on_click(on(&store, move |s, cx| s.check_item(raw.clone(), false, cx)))
             }));
-            let more = s.st.history.len().saturating_sub(n);
+            let more = before.len().saturating_sub(n);
             out = out.child(section("Checked before", None).child(past).when(more > 0, |d| d.child(row().child(link("all-checks", format!("Show {more} more")).on_click(Self::toggler(&me, "all-checks"))))));
         }
         out.into_any_element()
@@ -250,7 +256,7 @@ impl MainView {
                             .flex_1()
                             .gap(px(S8))
                             .child(body(inks(&[(format!("{name}  "), INK), (format!("{base}{}", slot_name(&v.slot)), FAINT)])))
-                            .child(hero(a.word, T_HERO, a.ink).ml(px(-4.)))
+                            .child(hero(a.word, T_HERO, a.ink).ml(px(-3.)))
                             .child(body(a.line).max_w(px(620.)).text_color(c(SOFT))),
                     )
                     .children(art.map(|p| art_tile(Some(p), slot_icon(&v.slot), 96.))),
@@ -268,10 +274,7 @@ impl MainView {
             rest.push(slim(gain(&v.delta, true)));
         }
         let of = |x: f64| format!("{:.0}%", (x * 100.0).clamp(0.0, 999.0));
-        if let Some(r) = v.vs_realistic {
-            rest.push(fact(format!("{} as good as a typical rare for that slot at your level.", of(r))));
-        }
-        if let Some(p) = v.vs_plan {
+        if let Some(p) = v.vs_plan.filter(|p| *p >= 0.01) {
             rest.push(fact(format!("{} of the way to the item your build wears there.", of(p))));
         }
         for (slot, alt) in &v.alternatives {
@@ -315,7 +318,7 @@ impl MainView {
                 col()
                     .gap(px(S8))
                     .child(body(inks(&[(format!("{}  ", w.way.name), INK), (about, FAINT)])))
-                    .child(hero(w.verdict.clone(), T_HERO, way_ink(w)).ml(px(-4.)))
+                    .child(hero(w.verdict.clone(), T_HERO, way_ink(w)).ml(px(-3.)))
                     .child(body(sentences(&w.summary)).max_w(px(620.)).text_color(c(SOFT))),
             )
             .when(!w.way.rewards.is_empty(), |d| d.child(figures(w.way.rewards.iter().map(|(k, v)| figure(v.clone(), k.to_lowercase(), INK)))))
@@ -374,7 +377,7 @@ fn item_row(s: &Store, id: ElementId, name: &str, slot: &str, sub: String, impac
     let impact = if impact == "no real change" { "" } else { impact };
     press_row(id)
         .py(px(10.))
-        .child(art_tile(s.art_for(&[name]), slot_icon(slot), 40.))
+        .child(art_tile(s.art_for(&[name]), slot_icon(slot), 44.))
         .child(col().gap(px(0.)).flex_1().child(body(name.to_string())).child(label(sub)))
         .when(!impact.is_empty(), |d| d.child(gain_text(impact).flex_none().max_w(px(220.)).justify_end().text_size(px(T_BODY)).line_height(px(22.))))
 }

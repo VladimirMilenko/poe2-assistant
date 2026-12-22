@@ -558,8 +558,7 @@ impl MainView {
             out = out.child(
                 col()
                     .gap(px(S12))
-                    .child(title(st.title.clone()))
-                    .child(gain(&st.gain, false))
+                    .child(col().gap(px(S4)).child(title(st.title.clone())).child(gain(&st.gain, false)))
                     .when(!st.why.is_empty(), |d| d.child(small(st.why.clone())))
                     .child(col().gap(px(S4)).children(st.how.iter().enumerate().map(|(i, h)| row().items_start().gap(px(S12)).child(fact(format!("{}", i + 1)).w(px(12.)).flex_none().text_color(c(FAINT))).child(fact(h.clone()).flex_1()))))
                     .when(!ids.is_empty(), |d| d.child(row().pt(px(S4)).child(primary("tree-show", "Show me").on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx)))))),
@@ -570,8 +569,7 @@ impl MainView {
             out = out.child(
                 col()
                     .gap(px(S12))
-                    .child(title(format!("Go for {name}")))
-                    .child(gain(&d, false))
+                    .child(col().gap(px(S4)).child(title(format!("Go for {name}"))).child(gain(&d, false)))
                     .child(small(format!("{} away. The most you can get for each point from where you are.", points(n))))
                     .child(row().pt(px(S4)).child(primary("tree-show", "Show me").on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx))))),
             );
