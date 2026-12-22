@@ -38,17 +38,22 @@ impl Todo {
             title: sentences(&s.title),
             why: Some(sentences(&s.why)).filter(|w| !w.is_empty()),
             how: s.how.clone(),
-            in_order: matches!(s.kind, StepKind::Points | StepKind::Respec | StepKind::Supports),
+            in_order: matches!(s.kind, StepKind::Points | StepKind::Respec | StepKind::Supports | StepKind::Ascend),
             note: s.note.clone(),
             gain: Some(s.gain.clone()),
             now: None,
             takes: match s.cost {
                 Cost::Free => None,
                 Cost::Gold(g) => Some(format!("Costs {} gold", super::tabs::gold(g))),
-                Cost::Later => Some("With your next level-ups".into()),
+                Cost::Later => Some(match s.kind {
+                    StepKind::Ascend => "With your next trial",
+                    StepKind::Jewel => "With your next level-ups",
+                    _ => "With your next level-ups",
+                }.into()),
                 Cost::Find => Some(match s.kind {
                     StepKind::Gems => "Takes uncut gems, from drops or the vendor",
                     StepKind::Supports => "Takes an uncut support gem",
+                    StepKind::Utility => "Find or buy one",
                     _ => "Find, craft or buy one",
                 }.into()),
             },
@@ -139,10 +144,12 @@ fn headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
         return (vec![("You're in good shape".into(), INK)], "Nothing beats what you have right now. This page looks again when you level up or your gear changes.".into());
     }
     let line = |f: fn(&crate::model::Stats) -> f64, to: &crate::model::Stats, what: &str| format!("{what} goes from {} to {}", n(f(&p.now)), n(f(to)));
-    let (goal, how) = if free > 0 { (&p.free, ", for free") } else { (&p.full, "") };
+    // (a free step may do something that isn't in the numbers)
+    let shows = free > 0 && (dps_of(&p.free) > dps_of(&p.now) * 1.005 || ehp_of(&p.free) > ehp_of(&p.now) * 1.005);
+    let (goal, how) = if shows { (&p.free, ", for free") } else { (&p.full, "") };
     let ratio = |f: fn(&crate::model::Stats) -> f64| f(goal) / f(&p.now).max(1.0);
     // damage or tankiness: with free steps, what they do most; otherwise what the first step is about
-    let damage = if free > 0 { ratio(dps_of) >= ratio(ehp_of) } else { p.steps[0].gain.dps_pct >= p.steps[0].gain.ehp_pct && ratio(dps_of) > 1.0 };
+    let damage = if shows { ratio(dps_of) >= ratio(ehp_of) } else { p.steps[0].gain.dps_pct >= p.steps[0].gain.ehp_pct && ratio(dps_of) > 1.0 };
     let (f, what): (fn(&crate::model::Stats) -> f64, &str) = if damage { (dps_of, "damage") } else { (ehp_of, "tankiness") };
     let says = vec![(format!("{} → ", n(f(&p.now))), SOFT), (format!("{} {what}{how}", n(f(goal))), INK)];
     let mut note = match free {

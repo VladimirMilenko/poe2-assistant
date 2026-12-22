@@ -459,6 +459,20 @@ local function maxGemLevel(gemData, charLevel)
 	return best
 end
 
+-- A weapon set point is one point that is spent twice, once in each set. How many allocated passives came with it for nothing
+-- (nil = none), so that points can be counted.
+local function sharedPoints()
+	local _, _, _, _, one, two, three = build.spec:CountAllocNodes()
+	local n = one + two + (three or 0) - math.max(one, two, three or 0)
+	return n > 0 and n or nil
+end
+-- The way to a passive with ordinary points: PoB's own may start from passives of one weapon set.
+local function normalPath(node)
+	local root = node.pathRoot
+	if root and (root.allocMode or 0) ~= 0 then return build.spec:GetAllocationPath(node, 0) end
+	return node.path
+end
+
 -- Skills, passives and gear of the loaded character in a comparable form.
 function Bridge.details()
 	local groups = {}
@@ -494,6 +508,7 @@ function Bridge.details()
 			end
 		end
 	end
+	counts.shared = sharedPoints()
 	local items = {}
 	for _, slotName in ipairs(MAIN_SLOTS) do
 		local slot = build.itemsTab.slots[slotName]
@@ -522,12 +537,13 @@ function Bridge.nodeImpact(a)
 			local alone = pick(calcFunc({ addNodes = { [node] = true } }))
 			res.add[tostring(id)] = alone
 			-- realistic cost: allocate the whole path from your current tree to this node
-			if node.path and #node.path > 0 then
+			local path = normalPath(node)
+			if path and #path > 0 then
 				local set, ids = {}, {}
-				for _, pn in ipairs(node.path) do set[pn] = true; ids[#ids + 1] = pn.id end
-				res.path[tostring(id)] = #node.path
+				for _, pn in ipairs(path) do set[pn] = true; ids[#ids + 1] = pn.id end
+				res.path[tostring(id)] = #path
 				res.pathIds[tostring(id)] = ids
-				res.pathStats[tostring(id)] = #node.path == 1 and set[node] and alone or pick(calcFunc({ addNodes = set }))
+				res.pathStats[tostring(id)] = #path == 1 and set[node] and alone or pick(calcFunc({ addNodes = set }))
 			end
 		end
 	end
@@ -885,22 +901,23 @@ end
 function Bridge.nearbyNotables(a)
 	local maxDist = a.maxDist or 6
 	local calcFunc, baseOut = miscCalc()
-	local list = {}
+	local list, paths = {}, {}
 	for id, node in pairs(build.spec.nodes) do
 		if not build.spec.allocNodes[id] and (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName
 			and node.pathDist and node.pathDist > 0 and node.pathDist <= maxDist and node.path and #node.path > 0 then
-			list[#list + 1] = node
+			local path = normalPath(node)
+			if path and #path <= maxDist then list[#list + 1], paths[node] = node, path end
 		end
 	end
-	table.sort(list, function(x, y) if x.pathDist ~= y.pathDist then return x.pathDist < y.pathDist end return x.id < y.id end)
+	table.sort(list, function(x, y) if #paths[x] ~= #paths[y] then return #paths[x] < #paths[y] end return x.id < y.id end)
 	local out = {}
 	for i = 1, math.min(#list, a.limit or 40) do
 		local node = list[i]
 		local set, ids = {}, {}
-		for _, pn in ipairs(node.path) do set[pn] = true; ids[#ids + 1] = pn.id end
+		for _, pn in ipairs(paths[node]) do set[pn] = true; ids[#ids + 1] = pn.id end
 		local sd = {}
 		for _, l in ipairs(node.sd or {}) do sd[#sd + 1] = l end
-		out[#out + 1] = { id = node.id, name = node.dn, type = node.type, pathLen = #node.path, pathIds = ids, stats = sd, pathStats = pick(calcFunc({ addNodes = set })) }
+		out[#out + 1] = { id = node.id, name = node.dn, type = node.type, pathLen = #ids, pathIds = ids, stats = sd, pathStats = pick(calcFunc({ addNodes = set })) }
 	end
 	return { base = pick(baseOut), notables = out }
 end
@@ -913,7 +930,10 @@ function Bridge.refundCandidates(a)
 	local calcFunc, baseOut = miscCalc()
 	local out = {}
 	for id, node in pairs(build.spec.allocNodes) do
-		if not inPlan[id] and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
+		-- a passive of one weapon set does nothing for a skill used with the other: that says nothing about its worth
+		local oneSet = false
+		for _, dep in ipairs(node.depends or { node }) do oneSet = oneSet or (dep.allocMode or 0) ~= 0 end
+		if not inPlan[id] and not oneSet and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
 			local branch, keeps = {}, {}
 			for _, dep in ipairs(node.depends or { node }) do
 				if inPlan[dep.id] then keeps[#keeps + 1] = dep else branch[#branch + 1] = dep end
@@ -1099,14 +1119,16 @@ function Bridge.whatIf(a) return Bridge.evalPlan(a) end
 
 -- ───────── the brain: joint hypotheticals, reachable passives, legal supports ─────────
 
--- An attribute passive with the attribute already chosen (unallocated ones have no stats yet). which = "Strength" | "Dexterity" | "Intelligence"
+-- A passive with its choice already made (unallocated ones have no stats yet). which = "Strength" | "Dexterity" | "Intelligence" on an
+-- attribute passive, the name of the choice on an ascendancy passive that has several.
 local function withAttribute(node, which)
 	local tn = build.spec.tree.nodes[node.id]
-	for _, option in ipairs(tn and tn.options or {}) do
+	for i, option in ipairs(tn and tn.options or {}) do
 		if option.dn == which then
-			local n = copyTableSafe(tn, true, true) -- as PassiveSpec:SwitchAttributeNode does
+			local n = copyTableSafe(tn, true, true) -- as PassiveSpec:SwitchAttributeNode and SwitchVariantNode do
 			build.spec:ReplaceNode(n, option)
-			build.spec.tree:ProcessStats(n)
+			if tn.isMultipleChoiceVariant then n.variantEffectId, n.variantIndex = option.effectId, i
+			else build.spec.tree:ProcessStats(n) end
 			n.allocMode = node.allocMode or 0
 			return n
 		end
@@ -1114,9 +1136,35 @@ local function withAttribute(node, which)
 	return node
 end
 
+-- Skills a passive gives that stay on by themselves (a ward, a banner): they count from the moment it's taken. Other skills have to be used,
+-- so nothing is claimed for them.
+local function standing(skillId)
+	local e = data.skills[skillId]
+	local t = e and e.skillTypes
+	return t and t[SkillType.Persistent] and t[SkillType.OngoingSkill] and t[SkillType.Buff] and not t[SkillType.Meta] and data.gems[data.gemForSkill[e]] or nil
+end
+-- The skill groups PoB would make for them (in CalcSetup), for passives that aren't really taken.
+local function groupsOf(n)
+	local out = {}
+	for _, s in ipairs(n.modList and n.modList:List(nil, "ExtraSkill") or {}) do
+		local gem = standing(s.skillId)
+		if gem then
+			local g = { label = "", enabled = true, source = "Tree:" .. n.id, sourceNode = n, noSupports = s.noSupports, gemList = { {
+				skillId = s.skillId, nameSpec = gem.name, fromTree = true, level = maxGemLevel(gem, build.characterLevel) or 1, quality = 0, enabled = true, count = 1,
+				corrupted = false, corruptLevel = 0, enableGlobal1 = true, enableGlobal2 = true, noSupports = s.noSupports,
+			} } }
+			build.skillsTab:ProcessSocketGroup(g)
+			out[#out + 1] = g
+		end
+	end
+	return out
+end
+local function noSpirit(t, base) return (t.SpiritUnreserved or 0) < 0 and (base.SpiritUnreserved or 0) >= 0 end
+
 -- Hypotheticals, each measured on its own on top of `common`; the loaded character is left unchanged.
 -- a = { common = case | nil, cases = { case, ... } }
--- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" }, items = { [slot] = rawText | "" },
+-- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" | choice }, items = { [slot] = rawText | "" },
+--          set = { [id] = 1 | 2 } (passives taken with weapon set points), slots of jewels are called "Jewel <id of the socket>",
 --          group = text (replaces the main skill's gems), groups = { [group index] = text } }
 -- As on PoB's item page, an off-hand that doesn't go with the main hand weapon comes off (a shield next to a two-hander).
 -- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text }, offHandOff = { [case] = true } }.
@@ -1142,6 +1190,12 @@ function Bridge.evalPlan(a)
 	end
 	local function wear(slot, id, undo)
 		local prev = slot.selItemId
+		if slot.nodeId then -- a jewel socket: PoB's own setter rebuilds the whole tree, which the numbers don't need
+			local had = spec.jewels[slot.nodeId]
+			undo[#undo + 1] = function() slot.selItemId, spec.jewels[slot.nodeId] = prev, had end
+			slot.selItemId, spec.jewels[slot.nodeId] = id, id
+			return
+		end
 		undo[#undo + 1] = function() slot:SetSelItemId(prev) end
 		slot:SetSelItemId(id)
 	end
@@ -1173,15 +1227,20 @@ function Bridge.evalPlan(a)
 		return offHandOff
 	end
 	local function nodes(case, add, remove)
-		local attr = case.attr or {}
+		local attr, sets = case.attr or {}, case.set or {}
 		for _, id in ipairs(case.add or {}) do
 			local n = spec.nodes[id]
 			if n and not spec.allocNodes[id] then
 				local which = attr[tostring(id)]
-				if n.isAttribute and which then
+				if (n.isAttribute or n.isMultipleChoiceVariant) and which then
 					local key = id .. which
 					attrs[key] = attrs[key] or withAttribute(n, which)
 					n = attrs[key]
+				end
+				local set = sets[tostring(id)]
+				if set then
+					n = copyTableSafe(n, true, true)
+					n.allocMode = set
 				end
 				add[n] = true
 			end
@@ -1204,8 +1263,19 @@ function Bridge.evalPlan(a)
 				local add, remove = {}, {}
 				nodes(common, add, remove)
 				nodes(case, add, remove)
-				local res = calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil })
+				local list, own = st.socketGroupList, #st.socketGroupList
+				undo[#undo + 1] = function() for k = #list, own + 1, -1 do list[k] = nil end end
+				for n in pairs(add) do
+					if n.ascendancyName then for _, g in ipairs(groupsOf(n)) do list[#list + 1] = g end end
+				end
+				local override = { addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }
+				local res = calcFunc(override)
 				local t = pick(res)
+				if #list > own and noSpirit(t, base) then -- not enough to have it on
+					for k = #list, own + 1, -1 do list[k] = nil end
+					res = calcFunc(override)
+					t = pick(res)
+				end
 				for slotName in pairs(MAIN) do
 					local it = itemsTab.items[itemsTab.slots[slotName].selItemId]
 					if it and worn[it.id] then checkWearable(t, res, slotName, it) end
@@ -1226,6 +1296,7 @@ end
 
 -- Really makes the change that evalPlan only tries (same `case`): the tree, the gear and the gems are changed and everything is
 -- calculated from scratch. A second opinion for the self-test. The character that was loaded is gone afterwards.
+-- Skills that new passives give are off as in evalPlan, unless they stay on by themselves.
 function Bridge.applyPlan(case)
 	local spec, st = build.spec, build.skillsTab
 	for _, id in ipairs(case.remove or {}) do
@@ -1235,18 +1306,40 @@ function Bridge.applyPlan(case)
 	for _, id in ipairs(case.add or {}) do
 		local n, which = spec.nodes[id], (case.attr or {})[tostring(id)]
 		for i, option in ipairs(which and spec.tree.nodes[id].options or {}) do
-			if option.dn == which then spec:SwitchAttributeNode(id, i) end
+			if option.dn ~= which then
+			elseif n.isMultipleChoiceVariant then spec:SwitchVariantNode(id, option.effectId)
+			else spec:SwitchAttributeNode(id, i) end
 		end
-		n.alloc = true
+		n.alloc, n.allocMode = true, (case.set or {})[tostring(id)] or 0
 		spec.allocNodes[id] = n
 	end
 	spec:BuildAllDependsAndPaths()
 	for i, text in pairs(case.groups or {}) do st.socketGroupList[tonumber(i)] = regroup(st.socketGroupList[tonumber(i)], text) end
 	local items = {}
 	for slotName, raw in pairs(case.items or {}) do
-		if raw ~= "" then items[slotName] = raw else build.itemsTab.slots[slotName]:SetSelItemId(0) end
+		local slot = build.itemsTab.slots[slotName]
+		if slot.nodeId and raw ~= "" then
+			local item = newItem(raw)
+			build.itemsTab:AddItem(item, true)
+			slot:SetSelItemId(item.id)
+		elseif raw ~= "" then items[slotName] = raw else build.itemsTab.slots[slotName]:SetSelItemId(0) end
 	end
-	return Bridge.equip({ items = items })
+	local st2 = Bridge.equip({ items = items })
+	local given, off = {}, false
+	for _, id in ipairs(case.add or {}) do
+		for _, g in ipairs(st.socketGroupList) do
+			if g.source == "Tree:" .. id then
+				if standing(g.gemList[1].skillId) then given[#given + 1] = g else g.enabled, off = false, true end
+			end
+		end
+	end
+	if off then recalc() end
+	if #given > 0 and noSpirit(pick(build.calcsTab.mainOutput), {}) then
+		for _, g in ipairs(given) do g.enabled = false end
+		recalc()
+		off = true
+	end
+	return off and Bridge.state() or st2
 end
 
 -- The part of the passive tree the character can reach within `maxDist` points, plus what is allocated (for connectivity).
@@ -1273,6 +1366,94 @@ function Bridge.treeReach(a)
 		end
 	end
 	return { nodes = out }
+end
+
+-- What the plan needs to know beyond the ordinary passives (brain_more.rs):
+-- ascendancies = { { name, own, nodes = { { id, name, type, links, sd, alloc, cost, partial, choices, pick, needs } } } }: the character's, or without
+--   one all of its class. `choices` = what a passive with several choices offers; `pick` = one of the passives of which only one can be
+--   taken together with the passive before it.
+-- set = weapon set of the main skill, sets = passives taken in set 1 and 2, sockets = the jewel sockets the character has.
+function Bridge.coverInfo()
+	local spec = build.spec
+	local function text(sd)
+		local t = {}
+		for _, l in ipairs(sd or {}) do t[#t + 1] = l end
+		return t
+	end
+	-- (a skill that has to be used isn't counted either)
+	local function partial(n)
+		for _, s in ipairs(n.modList and n.modList:List(nil, "ExtraSkill") or {}) do if not standing(s.skillId) then return true end end
+		return (n.unknown or n.extra) and true or false
+	end
+	local out = { ascendancies = {}, sockets = {} }
+	local own = spec.curAscendClassId ~= 0
+	for i, asc in pairs(spec.curClass.classes or {}) do
+		local start = asc.startNodeId and spec.nodes[asc.startNodeId]
+		if start and i ~= 0 and (not own or i == spec.curAscendClassId) then
+			local list = {}
+			for id, n in pairs(spec.nodes) do
+				local hidden = n.variantRequirement and not (n.variantRequirement.effectId and spec:IsNodeVariantVisible(n))
+				if n.ascendancyName == start.ascendancyName and n.type ~= "OnlyImage" and not hidden and not n.isOnlyWeaponSet then
+					local links, choices = {}, nil
+					for _, o in ipairs(n.linked or {}) do links[#links + 1] = o.id end
+					local tn = spec.tree.nodes[id] or n
+					if n.isMultipleChoiceVariant then
+						choices = {}
+						for k, o in ipairs(tn.options or {}) do choices[k] = { name = o.dn, sd = text(o.sd), partial = partial(o) } end
+					end
+					list[#list + 1] = {
+						id = id, name = n.dn, type = n.type, links = links, sd = text(choices and tn.stats or n.sd), alloc = n.alloc and true or false,
+						cost = (n.isMultipleChoiceOption or n.isFreeAllocate) and 0 or 1, partial = not choices and partial(n), choices = choices,
+						pick = n.isMultipleChoiceOption and true or false, needs = n.unlockConstraint and n.unlockConstraint.nodes or nil,
+					}
+				end
+			end
+			table.sort(list, function(x, y) return x.id < y.id end)
+			out.ascendancies[#out.ascendancies + 1] = { name = asc.name, own = own, nodes = list }
+		end
+	end
+	table.sort(out.ascendancies, function(x, y) return x.name < y.name end)
+	local _, _, _, _, one, two = spec:CountAllocNodes()
+	out.sets = { one, two }
+	out.set = build.skillsTab:GetSocketGroupWeaponSet(build.skillsTab.socketGroupList[build.mainSocketGroup])
+	for name, slot in pairs(build.itemsTab.slots) do
+		if slot.nodeId and spec.allocNodes[slot.nodeId] then
+			local item = build.itemsTab.items[slot.selItemId]
+			local n = spec.nodes[slot.nodeId]
+			out.sockets[#out.sockets + 1] = {
+				id = slot.nodeId, item = itemSummary(item), raw = item and item:BuildRaw() or nil,
+				-- some sockets take only some jewels
+				special = (n.sinister or n.containJewelSocket or n.charmSocket) and true or false,
+			}
+		end
+	end
+	table.sort(out.sockets, function(x, y) return x.id < y.id end)
+	return out
+end
+
+-- What a jewel can have: { lines, prefix, group, on = { "Ruby", … } }. Not the ones that change passives around them.
+local jewelMods
+function Bridge.jewelPool()
+	if jewelMods then return { mods = jewelMods } end
+	jewelMods = {}
+	local bases = { { "Ruby", "strjewel" }, { "Emerald", "dexjewel" }, { "Sapphire", "intjewel" } }
+	for id, m in pairs(LoadModule("Data/ModJewel")) do
+		local on, x = {}, {}
+		for _, b in ipairs(bases) do
+			for i, key in ipairs(m.weightKey or {}) do
+				if key == b[2] or key == "jewel" or key == "default" then -- the first that fits decides
+					if (m.weightVal[i] or 0) > 0 then on[#on + 1] = b[1] end
+					break
+				end
+			end
+		end
+		for _, l in ipairs(m) do if type(l) == "string" then x[#x + 1] = l end end
+		if #on > 0 and #x > 0 and (m.type == "Prefix" or m.type == "Suffix") then
+			jewelMods[#jewelMods + 1] = { id = id, lines = x, prefix = m.type == "Prefix", group = m.group or id, on = on }
+		end
+	end
+	table.sort(jewelMods, function(x, y) return x.id < y.id end)
+	return { mods = jewelMods }
 end
 
 -- Supports the main skill (or group a.group) can use, with what they say and what PoB can't calculate about them.

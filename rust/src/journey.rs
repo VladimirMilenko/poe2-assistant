@@ -90,7 +90,7 @@ pub fn inferred(a: &Analysis) -> Vec<(&'static str, bool)> {
         }
     }
     let c = &you.details.counts;
-    let regular = (c.normal + c.notable + c.keystone) as i64 - quest_nodes_on(a);
+    let regular = (c.normal + c.notable + c.keystone - c.shared) as i64 - quest_nodes_on(a);
     let mut proven = (regular - (you.state.level as i64 - 1).max(0)).max(0);
     for r in CAMPAIGN {
         if let Grant::Points(n) = r.grant {
@@ -137,7 +137,7 @@ pub struct PointsCheck {
 pub fn points_check(a: &Analysis, act: &str, done: &BTreeSet<String>) -> Option<PointsCheck> {
     let you = a.you.as_ref()?;
     let c = &you.details.counts;
-    let allocated = (c.normal + c.notable + c.keystone) as i64 - quest_nodes_on(a);
+    let allocated = (c.normal + c.notable + c.keystone - c.shared) as i64 - quest_nodes_on(a);
     let from_level = (you.state.level as i64 - 1).max(0);
     let ticked: i64 = CAMPAIGN.iter().filter(|r| done.contains(r.id)).map(|r| if let Grant::Points(n) = r.grant { n as i64 } else { 0 }).sum();
     let quest_proven = (allocated - from_level).max(0);

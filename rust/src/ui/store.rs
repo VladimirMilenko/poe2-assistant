@@ -847,7 +847,7 @@ impl Store {
             crate::art::ensure_tree_sheets();
             let mut m = std::collections::HashMap::new();
             let mut by_icon: std::collections::HashMap<String, Option<(std::path::PathBuf, Arc<gpui_kit::RenderImage>)>> = Default::default();
-            for n in tree.nodes.iter().filter(|n| n.a.is_none() && !n.ic.is_empty() && !matches!(n.t.as_str(), "mastery" | "classstart" | "ascendstart")) {
+            for n in tree.nodes.iter().filter(|n| !n.ic.is_empty() && !matches!(n.t.as_str(), "mastery" | "classstart" | "ascendstart")) {
                 let e = by_icon.entry(n.ic.clone()).or_insert_with(|| {
                     let p = crate::art::passive_icon(&n.ic)?;
                     let ri = crate::art::render_image(&p)?;
