@@ -1,0 +1,439 @@
+//! Developer tool (`--features shots`): draws every page into PNG files from windows that are never shown, so the UI can
+//! be reviewed without touching the desktop.
+//!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
+//!   --state noplan|loading|error|new|many|ready|full   other situations (full = made-up search results, alerts, a chat and
+//!       saved setups; many = the items checked before, all at once; new = nothing set up)
+//!   --open "Weapon 1,step-points,shop"  rows to show opened
+//!   --item file.txt   the item to check (else the last one copied)
+//!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
+//!   --click 900,455/300,520   click these points (px) on the first tab before its picture is taken
+//!   --time 60   also draw each page that often and say how long a frame takes (CPU only)
+//! Tabs: home item journey coach gear skills tree combat stats setup hud verdict. No trade or update requests are made.
+//!   poe2-helper --shots <dir> --drill   no pictures: a level-up while planning, the engine dying, and a switch to another
+//!       character, checked on the real store. Changes the state folder: only with POE2_STATE_DIR and POE2_CONFIG set.
+use gpui_kit::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::{overlay, view, Store};
+use crate::assess::Tab;
+
+/// Extra scroll applied to the page content while capturing (px).
+pub static SCROLL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn arg(name: &str) -> Option<String> {
+    let a: Vec<String> = std::env::args().collect();
+    a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned())
+}
+
+pub fn tab_of(s: &str) -> Option<Tab> {
+    Some(match s {
+        "home" => Tab::Home,
+        "item" => Tab::Item,
+        "journey" => Tab::Journey,
+        "coach" => Tab::Coach,
+        "gear" => Tab::Gear,
+        "skills" => Tab::Skills,
+        "tree" => Tab::Passives,
+        "combat" => Tab::Combat,
+        "stats" => Tab::Stats,
+        "setup" => Tab::Setup,
+        _ => return None,
+    })
+}
+
+fn hidden(w: f32, h: f32) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(w), px(h))))),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        ..Default::default()
+    }
+}
+
+/// Let time-based state settle, draw twice (layout measured in the first frame is used by the second), save.
+async fn snap(win: AnyWindowHandle, dim: (f32, f32), path: std::path::PathBuf, cx: &mut AsyncApp) {
+    // a window that was never shown ignores the size it was opened with
+    let _ = win.update(cx, |_, w, _| w.resize(size(px(dim.0), px(dim.1))));
+    cx.background_executor().timer(Duration::from_millis(150)).await;
+    for _ in 0..3 {
+        let _ = win.update(cx, |_, w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+    }
+    let img = win.update(cx, |_, w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.render_to_image()
+    });
+    match img {
+        Ok(Ok(i)) => match i.save(&path) {
+            Ok(()) => println!("{} {}x{}", path.display(), i.width(), i.height()),
+            Err(e) => println!("FAIL {}: {e}", path.display()),
+        },
+        Ok(Err(e)) | Err(e) => println!("FAIL {}: {e:#}", path.display()),
+    }
+}
+
+/// Put the store in a situation that's hard to reach offline.
+fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
+    use crate::shop::{Buy, ShopPlan, SlotFind, UniquePick};
+    match state {
+        "noplan" => {
+            s.brain = None;
+            s.brain_busy = true;
+        }
+        "loading" => {
+            (s.analysis, s.brain) = (None, None);
+            s.busy = true;
+        }
+        "error" => {
+            (s.analysis, s.brain) = (None, None);
+            s.error = Some("Path of Building couldn't read this character: the code is incomplete. Copy it again from Path of Building and paste it in Setup.".into());
+        }
+        "full" => {
+            let buy = |slot: &str, name: &str, price: f64, impact: &str| Buy {
+                slot: slot.into(),
+                name: name.into(),
+                raw: String::new(),
+                price,
+                value: 0.1,
+                impact: impact.into(),
+                kind: crate::assess::VerdictKind::Upgrade,
+                whisper: "@seller hi".into(),
+                seller: "Seller".into(),
+                url: "https://example.invalid".into(),
+                seller_url: "https://example.invalid".into(),
+                hideout_token: None,
+                whisper_token: None,
+            };
+            let best = vec![
+                buy("Weapon 1", "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, "damage +64%, tankiness -2%"),
+                buy("Ring 1", "Doom Loop, Two-Stone Ring", 3.0, "damage +12%, tankiness +8%"),
+                buy("Belt", "Corpse Lash, Wide Belt", 9.5, "tankiness +11%"),
+            ];
+            s.slot_finds.insert("Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), url: String::new() }));
+            s.shop = Some(Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }));
+            let uniq = |name: &str, base: &str, slot: &str, impact: &str, price: Option<(f64, String)>| UniquePick { name: name.into(), base: base.into(), slot: slot.into(), req: 28.0, value: 0.1, impact: impact.into(), kind: crate::assess::VerdictKind::Upgrade, price, listed: 12, url: Some("https://example.invalid".into()) };
+            s.uniques = Some(Ok(vec![uniq("Thief's Torment", "Prismatic Ring", "Ring 2", "damage +4%, tankiness +31%", Some((3.0, "exalted".into()))), uniq("Wanderlust", "Wrapped Sandals", "Boots", "tankiness +6%, movement +5%", None)]));
+            s.update.status = Some(Ok(crate::update::Status { current: "fe64d19".into(), latest: "4ca8cb2".into(), available: true }));
+            s.area_level = Some(42);
+            s.st.journal.deaths.insert(0, crate::journey::DeathEntry { at: crate::account::now_ms() - 180_000, area: "The Dreadnought".into(), area_level: Some(42), level: 37.0, cause: vec!["Your fire resistance is 16%: fire hits did three times the damage they should.".into()] });
+            // the plan's points on the real tree, and two passives of yours as if the build didn't have them
+            if let (Some(a), Some(b)) = (s.analysis.as_mut().map(Arc::make_mut), s.brain.as_mut().map(Arc::make_mut)) {
+                let yours = a.you().details.node_ids.clone();
+                if let Some(dv) = a.divergence.as_mut() {
+                    let path = dv.missing_nodes.iter().find(|n| n.node.name == "Full Salvo").and_then(|n| n.path_ids.clone()).unwrap_or_default().into_iter().rev().collect::<Vec<_>>();
+                    for st in b.steps.iter_mut().filter(|x| x.id == "points") {
+                        st.nodes = path.clone();
+                    }
+                    if let Some(r) = dv.refunds.as_mut() {
+                        for (i, (name, connector)) in [("Mana Regeneration", false), ("Heavy Buffer", false), ("Attribute", true)].into_iter().enumerate() {
+                            let id = *yours.iter().filter(|y| !crate::journey::QUEST_NODES.iter().any(|q| q.0 == **y)).nth(6 + i * 3).unwrap_or(&yours[0]);
+                            let mut without = r.base.clone();
+                            if i == 1 {
+                                let e = without.g("TotalEHP");
+                                without.0.insert("TotalEHP".into(), e * 0.95);
+                            }
+                            r.nodes.push(crate::model::RefundNode { id, name: name.into(), ascendancy: None, connector, keeps: vec!["Full Salvo".into()], branch_ids: Some(vec![id]), without: Some(without) });
+                        }
+                    }
+                }
+            }
+            s.death = s.st.journal.deaths.first().cloned().map(|d| (d, Instant::now()));
+            s.key_present = true;
+            let say = |role: &str, text: &str| crate::config::ChatLine { role: role.into(), text: text.into() };
+            s.st.coach_chat = vec![
+                say("user", "Is Double Vision still good for me?"),
+                say("assistant", "Not really. It was fine ten levels ago.\n\n- **Damage:** a rare crossbow at your level gives +92%.\n- **What you'd lose:** nothing that matters for Permafrost Bolts."),
+                say("user", "What's my biggest weakness right now?"),
+                say("assistant", "Your **resistances**. Fire is at 16%, so a fire hit does more than three times what it should.\n\nDo this, in order:\n1. Put on the *Lizardscale Boots* from your backpack.\n2. Look for a ring with fire and cold resistance. Your left ring gives you the least, so replace that one first.\n3. Socket a resistance rune in your body armour."),
+            ];
+            s.coach = Some(Ok(serde_json::from_value(serde_json::json!({
+                "headline": "Fix your resistances, then your weapon",
+                "priorities": [
+                    { "area": "gear", "urgency": "now", "action": "Wear the Lizardscale Boots", "why": "They bring cold resistance to 45% and cost nothing." },
+                    { "area": "gear", "urgency": "soon", "action": "Buy a rare Bombard Crossbow with high physical damage", "why": "Your weapon is the biggest single limit on your damage." },
+                    { "area": "passives", "urgency": "later", "action": "Finish the Full Salvo cluster", "why": "It pays off once the weapon is there." }
+                ],
+                "where_you_diverge": ["You use Herald of Ice instead of Herald of Thunder. That's fine while levelling."],
+                "warnings": ["The act 3 boss deals mostly fire damage."]
+            })).expect("demo coach")));
+            let now = crate::account::now_ms();
+            s.st.journal.acts = vec![(1, 7 * 60, 1), (2, 5 * 60, 14), (3, 2 * 60, 26)].into_iter().map(|(act, min, level)| crate::extras::ActMark { character: "Me".into(), act, at: now - min * 60_000, level }).collect();
+            s.svc.log.status.lock().unwrap().character = Some("Me".into());
+            s.st.journal.levels = vec![(now - 50 * 60_000, 36), (now - 20 * 60_000, 37)];
+            s.st.combat_overrides.insert("conditionEnemyShocked".into(), false);
+            if let Some(ch) = s.check.as_mut() {
+                ch.price = Some(Ok(crate::trade::PriceInfo { total: 41, prices: vec![(3.0, "exalted".into()), (5.0, "exalted".into()), (8.0, "exalted".into())], url: "https://example.invalid".into(), basis: "4 of its 6 mods".into() }));
+                ch.ai = Some(Ok(serde_json::from_value(serde_json::json!({ "verdict": "skip", "confidence": "high", "summary": "The damage rolls are low for its level, and the rest doesn't help a crossbow build.", "pros": ["+2 to projectile skills"], "cons": ["Physical damage is far below what you have"] })).expect("demo opinion")));
+            }
+            for n in ["Witchhunter, FragRound", "Second build with quite a long name"] {
+                s.st.profiles.push(crate::config::Profile { name: n.into(), ..Default::default() });
+            }
+            s.st.active_profile = "Witchhunter, FragRound".into();
+        }
+        // several items at once: the last ones checked
+        "many" => {
+            let raws: Vec<String> = s.st.history.iter().take(14).map(|h| h.raw.clone()).collect();
+            s.check_many(raws, "backpack".into(), cx);
+        }
+        // the very first start
+        "new" => {
+            (s.analysis, s.brain, s.check) = (None, None, None);
+            s.st = crate::config::AppState::default();
+        }
+        "ready" => s.st.filter.enabled = true,
+        _ => {}
+    }
+}
+
+/// Wait until nothing is calculated any more, the plan included.
+async fn settle(store: &Entity<Store>, secs: u64, cx: &mut AsyncApp) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        cx.background_executor().timer(Duration::from_millis(100)).await;
+        if store.read_with(cx, |s, _| !s.busy && !s.brain_busy && !s.checking && !s.bulk_busy) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What goes wrong when things happen at the same time. Returns the number of failures.
+async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
+    use crate::brain::Cost;
+    use crate::config::{store_character, stored_character};
+    use crate::service::Event;
+    if std::env::var_os("POE2_STATE_DIR").is_none() || std::env::var_os("POE2_CONFIG").is_none() {
+        println!("FAIL drill: set POE2_STATE_DIR and POE2_CONFIG to copies");
+        return 1;
+    }
+    let mut fails = 0;
+    let mut check = |ok: bool, what: &str| {
+        println!("{} {what}", if ok { "OK  " } else { "FAIL" });
+        fails += i32::from(!ok);
+    };
+    let wait = |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms));
+    // the plan on screen is for the character on screen
+    let fits = |s: &Store| matches!((&s.brain, &s.analysis), (Some(p), Some(a)) if a.you.as_ref().map_or(false, |y| ["Life", "TotalEHP", "CombinedDPS"].iter().all(|k| (y.state.stats.g(k) - p.now.g(k)).abs() < 0.01)));
+
+    let done = settle(store, 120, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s)), "a plan after the start");
+    check(store.read_with(cx, |s, _| s.brain.iter().flat_map(|p| p.steps.iter()).all(|x| x.cost != Cost::Gold(0.0))), "the first plan knows what a respec costs");
+    let Some(was) = stored_character() else {
+        println!("FAIL drill: needs a synced character");
+        return 1;
+    };
+    let level = store.read_with(cx, |s, _| s.analysis.as_ref().map_or(0.0, |a| a.level()));
+    let own = store.read_with(cx, |s, _| s.analysis.as_ref().and_then(|a| a.you().details.items.get("Weapon 1").map(|i| i.raw.clone()))).unwrap_or_default();
+    // the same character under another name or level
+    let save = |name: &str, level: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&was.json).unwrap_or_default();
+        let ch = if v["character"].is_object() { &mut v["character"] } else { &mut v };
+        ch["level"] = serde_json::json!(level as i64);
+        ch["name"] = serde_json::json!(name);
+        store_character(&crate::config::StoredCharacter { hash: format!("{name}{level}"), at: 0, name: name.into(), json: v.to_string() });
+    };
+    let event = |name: &str| Event::Character { changed: true, level: None, name: name.into() };
+
+    // ── a level-up, and an item checked while the plan for it is being worked out ──
+    let kept = own.lines().map(|l| if l.starts_with("Physical Damage:") { "Physical Damage: 300-500".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+    let kept = regex::Regex::new(r"(?m)^(LevelReq:|Requires:? Level:?|Level:) *\d+").unwrap().replace(&kept, format!("$1 {}", level + 1.0).as_str()).to_string() + "\n100% increased Physical Damage\nAdds 50 to 90 Physical Damage\n";
+    save(&was.name, level + 1.0);
+    store.update(cx, |s, cx| {
+        s.st.level = level;
+        s.st.history.insert(0, crate::config::HistoryEntry { at: 0, name: "Kept".into(), rarity: "RARE".into(), slot: "Weapon 1".into(), verdict: "KEEP FOR LATER".into(), impact: String::new(), raw: kept });
+        s.on_event(event(&was.name), cx);
+    });
+    while store.read_with(cx, |s, _| s.busy) {
+        wait(50, cx).await;
+    }
+    wait(700, cx).await;
+    store.update(cx, |s, cx| s.check_item(own.clone(), true, cx));
+    let done = settle(store, 60, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level + 1.0)), "level-up and item check while planning: the new plan arrives");
+    check(store.read_with(cx, |s, _| s.bulk.iter().any(|b| b.source == "kept" && b.rows.iter().any(|r| r.kind.map_or(false, |k| k.is_upgrade())))), "the level-up: an item kept for this level can be worn now");
+
+    // ── the engine dies: before an item check, and in the middle of a plan ──
+    let answer = |s: &Store| s.check.as_ref().map(|c| (c.compare.base.g("Life"), c.compare.base.g("CombinedDPS"), c.verdict.as_ref().map(|v| v.kind)));
+    let before = store.read_with(cx, |s, _| answer(s));
+    store.update(cx, |s, cx| {
+        s.svc.pob.kill();
+        s.check_item(own.clone(), true, cx);
+    });
+    let done = settle(store, 60, cx).await;
+    let after = store.read_with(cx, |s, _| answer(s));
+    check(done && before.is_some() && before == after, &format!("the engine died: an item check gives the same answer ({before:?}, {after:?})"));
+    store.update(cx, |s, cx| {
+        s.brain = None;
+        s.think(cx);
+    });
+    wait(700, cx).await;
+    store.update(cx, |s, _| s.svc.pob.kill());
+    let done = settle(store, 60, cx).await;
+    check(done && store.read_with(cx, |s, _| fits(s)), "the engine died in the middle of a plan: the plan still arrives");
+
+    // ── another character ──
+    let other = "Someone else";
+    store.update(cx, |s, cx| {
+        s.svc.account.set_poe(serde_json::json!({ "character": other }));
+        s.st.use_account = true;
+        s.analyze(cx);
+        s.check_item(own.clone(), true, cx);
+    });
+    check(store.read_with(cx, |s, _| s.waiting() && s.analysis.is_none() && s.brain.is_none() && s.check.is_none()), "another character is picked: nothing of the first one stays");
+    save(other, level - 5.0);
+    store.update(cx, |s, cx| s.on_event(event(other), cx));
+    let mut mixed = false;
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(60) && store.read_with(cx, |s, _| s.busy || s.brain_busy) {
+        mixed |= store.read_with(cx, |s, _| s.brain.is_some() && !fits(s));
+        wait(50, cx).await;
+    }
+    check(!mixed && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level - 5.0)), "the other character gets its own plan");
+    store.update(cx, |s, cx| s.set_plan_text(if s.st.plan_text.is_empty() { was.json.clone() } else { String::new() }, String::new(), cx));
+    check(store.read_with(cx, |s, _| s.brain.is_none()), "another target build: the old plan goes away");
+    let _ = settle(store, 60, cx).await;
+
+    // ── nobody set up yet, several items pasted ──
+    store.update(cx, |s, cx| {
+        stage(s, "new", cx);
+        s.check_many(vec![own.clone(), own.clone()], "pasted".into(), cx);
+    });
+    check(store.read_with(cx, |s, _| s.check_failed.is_some()), "several items without a character: the page says what's missing");
+
+    store.update(cx, |s, _| s.svc.account.set_poe(serde_json::json!({ "character": null })));
+    store_character(&was);
+    fails
+}
+
+pub fn start(store: Entity<Store>, cx: &mut App) {
+    let dir = std::path::PathBuf::from(arg("--shots").unwrap_or_else(|| "shots".into()));
+    let _ = std::fs::create_dir_all(&dir);
+    let tabs: Vec<String> = arg("--tabs").unwrap_or_else(|| "home,item,journey,coach,gear,skills,tree,combat,stats,setup,hud,verdict".into()).split(',').map(String::from).collect();
+    let dim = arg("--size").unwrap_or_else(|| "1320x880".into());
+    let (dim_w, h) = dim.split_once('x').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))).unwrap_or((1320., 880.));
+    let scrolls: Vec<i32> = arg("--scroll").unwrap_or_else(|| "0".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+    let wait = arg("--wait").and_then(|x| x.parse().ok()).unwrap_or(40u64);
+    cx.spawn(async move |cx| {
+        let s2 = store.clone();
+        let main = match cx.update(|cx| gpui_kit::open_window(hidden(dim_w, h), cx, move |window, cx| cx.new(|cx| {
+            let mut v = view::MainView::new(s2, window, cx);
+            let light: Vec<i64> = arg("--light").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+            if !light.is_empty() {
+                v.tree_view.update(cx, |t, cx| t.show(light, cx));
+            }
+            v.expanded.extend(arg("--open").unwrap_or_default().split(',').map(String::from));
+            v
+        }))).await {
+            Ok(m) => m,
+            Err(e) => {
+                println!("FAIL window: {e:#}");
+                std::process::exit(1);
+            }
+        };
+        // wait for the analysis and the plan
+        let t0 = Instant::now();
+        if std::env::args().any(|a| a == "--drill") {
+            let fails = drill(&store, cx).await;
+            println!("{} in {:.0} s", if fails == 0 { "DRILL OK" } else { "DRILL FAILED" }, t0.elapsed().as_secs_f64());
+            store.update(cx, |s, _| s.svc.pob.kill());
+            std::process::exit(fails);
+        }
+        settle(&store, wait, cx).await;
+        println!("fonts: {} / {}", super::display_font(), super::text_font());
+        println!("ready after {} ms", t0.elapsed().as_millis());
+        store.update(cx, |s, cx| {
+            let raw = arg("--item").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_else(|| if arg("--item").is_some() { String::new() } else { s.st.candidate.clone() });
+            if !raw.is_empty() && s.analysis.is_some() {
+                s.check_item(raw, true, cx);
+            }
+            s.load_tree(cx);
+        });
+        cx.background_executor().timer(Duration::from_millis(2500)).await;
+        store.update(cx, |s, cx| {
+            stage(s, &arg("--state").unwrap_or_default(), cx);
+            if arg("--state").as_deref() == Some("full") {
+                s.toast("Copied. Paste it in the game's chat.", crate::assess::Tone::Green, cx);
+            }
+        });
+        if arg("--state").as_deref() == Some("many") {
+            while store.read_with(cx, |s, _| s.bulk_busy) {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+        }
+        let mut clicks: Vec<Point<Pixels>> = arg("--click").unwrap_or_default().split('/').filter_map(|p| p.split_once(',').and_then(|(x, y)| Some(point(px(x.parse().ok()?), px(y.parse().ok()?))))).collect();
+        for t in &tabs {
+            if t == "hud" || t == "verdict" {
+                // the item card goes away by itself; take its picture as if the item was just copied
+                store.update(cx, |s, _| {
+                    if let Some(ch) = s.check.as_mut() {
+                        ch.at = Instant::now();
+                    }
+                    if let Some(w) = s.way.as_mut() {
+                        w.1 = Instant::now();
+                    }
+                });
+                let s2 = store.clone();
+                let hud = t == "hud";
+                let r = cx.update(|cx| cx.open_window(hidden(380., 640.), move |window, cx| cx.new(|cx| overlay::OverlayView::preview(s2, hud, window, cx)))).await;
+                match r {
+                    Ok(o) => snap(o.into(), (380., 640.), dir.join(format!("{t}.png")), cx).await,
+                    Err(e) => println!("FAIL {t}: {e:#}"),
+                }
+                continue;
+            }
+            let Some(tab) = tab_of(t) else {
+                println!("FAIL unknown tab {t}");
+                continue;
+            };
+            store.update(cx, |s, cx| {
+                s.tab = tab; // not set_tab: that starts trade searches on Gear
+                cx.notify();
+            });
+            for p in clicks.drain(..) {
+                snap(main.0, (dim_w, h), dir.join("click-before.png"), cx).await;
+                let _ = main.0.update(cx, |_, w, cx| {
+                    let m = Modifiers::default();
+                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: None, modifiers: m }), cx);
+                    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1, first_mouse: false }), cx);
+                    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1 }), cx);
+                });
+            }
+            if let Some(n) = arg("--time").and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0) {
+                let _ = main.0.update(cx, |_, w, _| w.resize(size(px(dim_w), px(h))));
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                for moving in [false, true].into_iter().take(if t == "tree" { 2 } else { 1 }) {
+                    let mut ms: Vec<f64> = vec![];
+                    for _ in 0..n {
+                        if moving {
+                            main.1.update(cx, |v, cx| v.tree_view.update(cx, |t, _| t.nudge()));
+                        }
+                        let _ = main.0.update(cx, |_, w, cx| {
+                            w.refresh();
+                            let t = Instant::now();
+                            w.draw(cx).clear(cx);
+                            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        });
+                    }
+                    ms.sort_by(|a, b| a.total_cmp(b));
+                    println!("{t}{}: {:.2} ms a frame in the middle, {:.2} at worst", if moving { ", moving" } else { "" }, ms[ms.len() / 2], ms[ms.len() - 1]);
+                }
+            }
+            for y in &scrolls {
+                SCROLL.store(*y, std::sync::atomic::Ordering::Relaxed);
+                let name = if *y == 0 { format!("{t}.png") } else { format!("{t}-{y}.png") };
+                snap(main.0, (dim_w, h), dir.join(name), cx).await;
+            }
+            SCROLL.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        store.update(cx, |s, _| s.svc.pob.kill());
+        std::process::exit(0);
+    })
+    .detach();
+}

@@ -20,19 +20,19 @@
   },
   "advice": [
     "res",
-    "gear-Weapon 1",
     "planitem-Belt",
+    "gear-Weapon 1",
     "gear-Boots",
-    "gear-Gloves",
-    "gear-Ring 1"
+    "gear-Ring 1",
+    "gear-Gloves"
   ],
   "bases": {
     "Amulet": "Lapis Amulet",
     "Belt": "Invoking Belt",
-    "Body Armour": "Studded Vest",
-    "Boots": "Studded Boots",
+    "Body Armour": "Shrouded Vest",
+    "Boots": "Embossed Boots",
     "Gloves": "Bolstered Mitts",
-    "Helmet": "Swathed Cap",
+    "Helmet": "Lace Hood",
     "Ring 1": "Two-Stone Ring",
     "Ring 2": "Two-Stone Ring",
     "Weapon 1": "Alloy Crossbow"

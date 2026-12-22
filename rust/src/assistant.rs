@@ -14,8 +14,6 @@ use crate::engine::{self, GameData};
 use crate::model::*;
 use crate::pob::PobEngine;
 
-pub const SLOTS: [&str; 10] = engine::SLOTS;
-
 /// Support tiers: "Ice Bite I" and "Ice Bite II" are the same support at different tiers.
 fn family(name: &str) -> &str {
     for t in [" V", " IV", " III", " II", " I"] {
@@ -35,7 +33,7 @@ fn tier_of(name: &str) -> usize {
 }
 
 /// Support sockets per skill gem from the account character JSON (each skill gem lists its sockets).
-fn sockets_from_account(json: Option<&str>) -> HashMap<String, usize> {
+pub fn sockets_from_account(json: Option<&str>) -> HashMap<String, usize> {
     let mut out = HashMap::new();
     let Some(Ok(c)) = json.map(serde_json::from_str::<Value>) else { return out };
     let ch = if c["character"].is_object() { &c["character"] } else { &c };
@@ -74,9 +72,9 @@ pub fn decode_pob(input: &str) -> Result<String> {
     let b64 = b64.trim_end_matches('=').to_string();
     let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(b64.as_bytes())
-        .map_err(|_| anyhow!("Not a valid Path of Building code."))?;
+        .map_err(|_| anyhow!("This isn't a complete Path of Building code. Copy it again and paste it in Setup."))?;
     let mut out = String::new();
-    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut out).map_err(|_| anyhow!("Not a valid Path of Building code."))?;
+    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut out).map_err(|_| anyhow!("This isn't a complete Path of Building code. Copy it again and paste it in Setup."))?;
     Ok(out)
 }
 
@@ -231,6 +229,42 @@ impl Request {
     pub fn is_empty(&self) -> bool {
         self.plan.trim().is_empty() && self.character.trim().is_empty() && self.character_json.is_none()
     }
+    /// Which character with which target build: a plan, a check or a price is only good for the same two. Levels, gear and
+    /// passives may differ.
+    pub fn owner(&self) -> (String, String) {
+        let who = match self.character_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
+            Some(c) => {
+                let ch = if c["character"].is_object() { &c["character"] } else { &c };
+                format!("{}|{}", ch["name"].as_str().unwrap_or(""), ch["class"].as_str().unwrap_or("").trim_end_matches(|c: char| c.is_ascii_digit()))
+            }
+            None => self.character.trim().to_string(),
+        };
+        (who, self.plan.trim().to_string())
+    }
+}
+
+/// The target build as Path of Building calculated it. It only changes with the plan, the kind of fight, PoB itself or this
+/// app, so it is kept (also on disk) and an analysis doesn't import the plan again.
+#[derive(Clone, Serialize, Deserialize)]
+struct PlanEntry {
+    key: String,
+    /// character level this is for, when the plan has stages picked by level
+    level: Option<f64>,
+    spec: Option<i64>,
+    set: Option<i64>,
+    plan: Plan,
+}
+const PLAN_ENTRIES: usize = 8;
+fn plan_cache_file() -> std::path::PathBuf {
+    crate::paths::state_dir().join("plan-cache.json")
+}
+/// Everything that decides the numbers besides the request: PoB's version, our bridge, this app's rules.
+fn engine_id() -> String {
+    use sha1::Digest;
+    let mut h = sha1::Sha1::new();
+    h.update(crate::pob::BOOT_LUA);
+    h.update(crate::pob::BRIDGE_LUA);
+    format!("{}|{}|{}|{}", crate::paths::pob_version().unwrap_or_default(), crate::paths::pob_commit().unwrap_or_default(), hex::encode(&h.finalize()[..8]), env!("CARGO_PKG_VERSION"))
 }
 
 pub struct Assistant {
@@ -239,15 +273,18 @@ pub struct Assistant {
     /// PoB holds ONE build at a time; an analysis loads the plan, then your character, then reads it. The app and the
     /// overlay can ask at once, so whole analyses / item checks run one after another.
     lock: Mutex<()>,
-    you_key: Mutex<Option<String>>,
+    /// the analysis whose character PoB holds, and the run of the engine it was loaded into (`PobEngine::run_id`)
+    you_key: Mutex<Option<(String, u64)>>,
     pub last: Mutex<Option<Arc<Analysis>>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
     misc: Mutex<Option<Arc<crate::extras::Misc>>>,
+    /// calculated target builds, oldest first; None = not read from disk yet
+    plans: Mutex<Option<Vec<PlanEntry>>>,
 }
 
 impl Assistant {
     pub fn new(pob: Arc<PobEngine>) -> Self {
-        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None) }
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), you_key: Mutex::new(None), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
     }
 
     /// Forget everything PoB-derived (after a PoB update/restart).
@@ -256,6 +293,18 @@ impl Assistant {
         *self.you_key.lock().unwrap() = None;
         *self.tree.lock().unwrap() = None;
         *self.misc.lock().unwrap() = None;
+        *self.plans.lock().unwrap() = None; // entries of another PoB version no longer match their key
+    }
+
+    /// Does PoB still hold the character analysed under `key`? Not after another analysis, and not after the engine stopped:
+    /// the next call starts a new one, and that one knows nobody.
+    fn holds(&self, key: &str) -> bool {
+        self.you_key.lock().unwrap().as_ref().map_or(false, |(k, run)| k == key && self.pob.run_id() == Some(*run))
+    }
+    /// Run `f` while no analysis or item check runs, and none can start (Path of Building is being replaced).
+    pub fn alone<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        f()
     }
 
     /// Respec gold prices and charm / flask bases from PoB's game data (read once).
@@ -274,7 +323,7 @@ impl Assistant {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = p.key();
         if let Some(last) = self.last.lock().unwrap().clone() {
-            if self.you_key.lock().unwrap().as_deref() == Some(&key) {
+            if self.holds(&key) {
                 return Ok(last);
             }
         }
@@ -285,10 +334,12 @@ impl Assistant {
     /// Compare a dropped item against the character currently loaded by analyze(). Err "stale" if PoB holds another build.
     pub fn compare(&self, key: &str, raw: &str) -> Result<CompareResult> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.you_key.lock().unwrap().as_deref() != Some(key) {
+        if !self.holds(key) {
             bail!("stale");
         }
-        self.pob.call("compare", json!({ "raw": raw }))
+        // Path of Building's own pick for any flask is the life flask's slot
+        let mana = raw.lines().take(4).any(|l| l.starts_with("Item Class: Mana Flask") || l.contains("Mana Flask"));
+        self.pob.call("compare", if mana { json!({ "raw": raw, "slot": "Flask 2" }) } else { json!({ "raw": raw }) })
     }
 
     /// Uniques wearable at `level` (PoB's unique database).
@@ -337,7 +388,7 @@ impl Assistant {
     /// Run a PoB bridge call on the character analysed under `key` (Err "stale" if PoB holds something else).
     pub fn call_on(&self, key: &str, f: &str, args: Value) -> Result<Value> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.you_key.lock().unwrap().as_deref() != Some(key) {
+        if !self.holds(key) {
             bail!("stale");
         }
         self.pob.call_value(f, args)
@@ -354,7 +405,7 @@ impl Assistant {
         self.pob.call_value("gameData", json!({}))
     }
 
-    fn item_layer(&self, you: &Details, plan: Option<&Details>, level: f64, penalty: f64, weights: &HashMap<String, f64>) -> Option<(ItemLayer, BTreeMap<String, String>)> {
+    fn item_layer(&self, you: &Details, stats: &Stats, plan: Option<&Details>, level: f64, penalty: f64, weights: &HashMap<String, f64>) -> Option<ItemLayer> {
         let gd = self.gd.read().unwrap().clone()?;
         let parse = |items: &BTreeMap<String, DetailItem>| -> BTreeMap<String, engine::Item> {
             items.iter().filter_map(|(s, it)| engine::parse_item(&it.raw, &gd).map(|x| (s.clone(), x))).collect()
@@ -373,12 +424,65 @@ impl Assistant {
                 main_skill: main.and_then(|m| m.active()).map(|g| g.name.clone()).unwrap_or_default(),
                 gem_names,
                 ai_weights: Some(weights),
+                attributes: [stats.g("Str"), stats.g("Dex"), stats.g("Int")],
             },
         ))
     }
 
+    /// The target build in the same kind of fight as the character, from the cache or imported into PoB.
+    fn target_plan(&self, src: &Source, p: &Request, mode: &str) -> Result<PlanEntry> {
+        let key = {
+            use sha1::Digest;
+            let mut h = sha1::Sha1::new();
+            h.update(p.plan.trim());
+            format!("{}|{}|{mode}", hex::encode(h.finalize()), engine_id())
+        };
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let plans = plans.get_or_insert_with(|| std::fs::read(plan_cache_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        if let Some(i) = plans.iter().position(|e| e.key == key && e.level.map_or(true, |l| l == p.level)) {
+            return Ok(plans[i].clone());
+        }
+        let pob = &*self.pob;
+        let l = load_source(pob, src, p.level)?;
+        let spec = pick_stage(&l.st.specs, p.level, l.st.active_spec);
+        let set = pick_stage(&l.st.item_sets, p.level, l.st.active_item_set);
+        let lvl = if matches!(src, Source::Build(_)) { 90.0 } else if l.st.level > 0.0 { l.st.level } else { 90.0 };
+        let st: PobState = pob.call("configure", json!({ "spec": spec, "itemSet": set, "level": lvl }))?;
+        // the plan in the same kind of fight as you (its own skills decide what it applies), endgame resistance penalty
+        let cp: CombatProfile = pob.call("combat", json!({}))?;
+        let mut values = preset_for(&cp, mode, &BTreeMap::new()).values;
+        values.insert("resistancePenalty".into(), json!(-60));
+        let state: PobState = pob.call("setConfig", json!({ "values": values }))?;
+        let details: Details = pob.call("details", json!({}))?;
+        let staged = l.st.specs.len() > 1 || l.st.item_sets.len() > 1;
+        let entry = PlanEntry {
+            key,
+            level: staged.then_some(p.level),
+            spec,
+            set,
+            plan: Plan { name: l.name.unwrap_or_else(|| format!("{} plan", st.who())), state, details, notes: l.notes, extra: l.extra },
+        };
+        plans.push(entry.clone());
+        if plans.len() > PLAN_ENTRIES {
+            plans.remove(0);
+        }
+        // write aside, then swap in: a half-written file must never be read
+        let (file, tmp) = (plan_cache_file(), plan_cache_file().with_extension("tmp"));
+        let _ = std::fs::create_dir_all(crate::paths::state_dir());
+        if let Ok(b) = serde_json::to_vec(&*plans) {
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(&tmp, &file);
+            }
+        }
+        Ok(entry)
+    }
+
     fn run_analysis(&self, p: &Request) -> Result<Analysis> {
         let pob = &*self.pob;
+        // from here on PoB holds something else, also when this fails halfway
+        *self.you_key.lock().unwrap() = None;
+        pob.start()?;
+        let run = pob.run_id();
         let plan_src = detect_source(&p.plan);
         let char_src = p.character_json.clone().map(Source::Account).or_else(|| detect_source(&p.character));
         let penalty = act_penalty(&p.act);
@@ -390,26 +494,10 @@ impl Assistant {
         let mut plan_details: Option<Details> = None;
         let mut plan_stage = (None, None);
         if let Some(ps) = &plan_src {
-            let l = load_source(pob, ps, p.level)?;
-            let spec = pick_stage(&l.st.specs, p.level, l.st.active_spec);
-            let set = pick_stage(&l.st.item_sets, p.level, l.st.active_item_set);
-            plan_stage = (spec, set);
-            let lvl = if matches!(ps, Source::Build(_)) { 90.0 } else if l.st.level > 0.0 { l.st.level } else { 90.0 };
-            let st: PobState = pob.call("configure", json!({ "spec": spec, "itemSet": set, "level": lvl }))?;
-            // the plan in the same kind of fight as you (its own skills decide what it applies), endgame resistance penalty
-            let cp: CombatProfile = pob.call("combat", json!({}))?;
-            let mut values = preset_for(&cp, &mode, &BTreeMap::new()).values;
-            values.insert("resistancePenalty".into(), json!(-60));
-            let st2: PobState = pob.call("setConfig", json!({ "values": values }))?;
-            let d: Details = pob.call("details", json!({}))?;
-            out.plan = Some(Plan {
-                name: l.name.unwrap_or_else(|| format!("{} plan", st.who())),
-                state: st2,
-                details: d.clone(),
-                notes: l.notes,
-                extra: l.extra,
-            });
-            plan_details = Some(d);
+            let e = self.target_plan(ps, p, &mode)?;
+            plan_stage = (e.spec, e.set);
+            plan_details = Some(e.plan.details.clone());
+            out.plan = Some(e.plan);
         }
 
         // ── you ──
@@ -428,7 +516,6 @@ impl Assistant {
             out.mode = "plan+gear".into();
         } else {
             out.mode = "none".into();
-            *self.you_key.lock().unwrap() = None;
             return Ok(out);
         }
 
@@ -472,16 +559,11 @@ impl Assistant {
         out.nearby = if plan_details.is_none() { Some(pob.call("nearbyNotables", json!({ "maxDist": 7, "limit": 45 }))?) } else { None };
 
         // ── per-slot values: current vs empty vs realistic rare (rare built from real mod tiers, valued by PoB) ──
-        let layer = self.item_layer(&you_details, plan_details.as_ref(), level, penalty, &weights);
-        let mut slot_req = serde_json::Map::new();
-        for s in SLOTS {
-            slot_req.insert(s.to_string(), json!({ "ideal": layer.as_ref().and_then(|l| l.1.get(s)) }));
-        }
+        out.items = self.item_layer(&you_details, &you_st.stats, plan_details.as_ref(), level, penalty, &weights);
+        out.slots = Some(engine::choose_rares(pob, gd.as_deref(), out.items.as_mut(), level, &you_details)?);
         if let Some(gd) = &gd {
-            out.stat_values = stat_values(gd, &lines, level, layer.as_ref().map(|l| &l.0));
+            out.stat_values = stat_values(gd, &lines, level, out.items.as_ref());
         }
-        out.items = layer.map(|l| l.0);
-        out.slots = Some(pob.call("evaluateSlots", json!({ "slots": slot_req }))?);
         // what each unique mod you wear is worth (shown as "you'd lose" when replacing it); optional
         out.unique_mods = pob.call("uniqueMods", json!({})).ok();
 
@@ -490,7 +572,11 @@ impl Assistant {
             if main.gems.iter().any(|g| g.can_level()) {
                 let cap = main.gems.iter().filter(|g| !g.support).map(|g| g.max_level.unwrap_or(g.level)).fold(1.0, f64::max);
                 let leveled: Vec<Gem> = main.gems.iter().map(|g| Gem { level: if g.support { g.level } else { g.max_level.unwrap_or(g.level) }, ..g.clone() }).collect();
-                out.gem_level_impact = pob.call("skillImpact", json!({ "text": group_text(&leveled, Some(cap)) })).ok();
+                // both in place of the group you have, so its reservations count once
+                let r: Option<EvalGroups> = pob.call("evalGroups", json!({ "texts": [group_text(&main.gems, None), group_text(&leveled, Some(cap))] })).ok();
+                if let Some([Some(before), Some(after)]) = r.as_ref().map(|r| r.results.as_slice()) {
+                    out.gem_level_impact = Some(BeforeAfter { before: before.clone(), after: after.clone(), error: None });
+                }
             }
         }
 
@@ -499,8 +585,10 @@ impl Assistant {
             out.divergence = Some(self.divergence(p, pd, &you_details, &you_st, out.plan.as_ref().unwrap())?);
         }
         out.you = Some(You { state: you_st, details: you_details });
+        // (some calls above may fail without harm; one that took the engine down leaves the rest measured on nobody)
+        let run = run.filter(|r| pob.run_id() == Some(*r)).ok_or_else(|| anyhow!("Path of Building stopped while calculating. Try again."))?;
         let key = p.key();
-        *self.you_key.lock().unwrap() = Some(key.clone());
+        *self.you_key.lock().unwrap() = Some((key.clone(), run));
         out.key = Some(key);
         out.at = chrono::Utc::now().timestamp_millis();
         let out2 = out.clone();
@@ -696,5 +784,26 @@ impl Assistant {
             ascendancy_match: plan_out.state.ascendancy == you_st.ascendancy,
             class_match: plan_out.state.class_name == you_st.class_name,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_plan_belongs_to_one_character_and_build() {
+        let req = |name: &str, class: &str, level: i64, plan: &str| Request {
+            plan: plan.into(),
+            character_json: Some(json!({ "character": { "name": name, "class": class, "level": level } }).to_string()),
+            level: level as f64,
+            ..Default::default()
+        };
+        let me = req("Ann", "Mercenary", 36, "build");
+        // a level-up or an ascendancy: still the same character
+        assert_eq!(me.owner(), req("Ann", "Mercenary2", 37, "build").owner());
+        assert_ne!(me.owner().0, req("Bob", "Mercenary", 36, "build").owner().0);
+        assert_eq!(me.owner().0, req("Ann", "Mercenary", 36, "other").owner().0);
+        assert_ne!(me.owner(), req("Ann", "Mercenary", 36, "other").owner());
+        assert_ne!(me.owner(), Request { plan: "build".into(), ..Default::default() }.owner());
     }
 }

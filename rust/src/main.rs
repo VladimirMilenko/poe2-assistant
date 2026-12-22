@@ -22,7 +22,9 @@ mod journey;
 mod logfile;
 mod trade;
 mod update;
+mod brain;
 mod engine;
+mod golden;
 mod extras;
 mod shop;
 mod waystone;
@@ -78,6 +80,9 @@ fn main() {
         }
         std::process::exit(0);
     }
+    if args.iter().any(|a| a == "--replay") {
+        std::process::exit(golden::replay());
+    }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest::run());
     }
@@ -123,8 +128,27 @@ mod selftest {
                 return 1;
             }
         };
+        if let Ok(f) = std::env::var("POE2_DUMP") {
+            // the whole analysis as JSON, to compare two versions of the engine layer
+            let _ = std::fs::write(f, serde_json::to_string_pretty(&*a).unwrap_or_default());
+        }
         let you = a.you();
         println!("analysis ok ({} ms): {} level {} — DPS {:.0}, life {:.0}", t0.elapsed().as_millis(), you.state.who(), you.state.level, crate::combat::dps_of(&you.state.stats), you.state.stats.g("Life"));
+        let mut early = 0; // failures before the feature checks below
+        if std::env::args().any(|x| x == "--again") {
+            // the same character under other circumstances, then the first request again: how fast, and is anything left over?
+            let with = |act: &str, mode: &str| Request { act: act.into(), combat: crate::assistant::CombatReq { mode: mode.into(), overrides: Default::default() }, ..req.clone() };
+            for (what, r) in [("boss", with("3", "boss")), ("act 5", with("5", "clear")), ("first", req.clone()), ("boss again", with("3", "boss")), ("first again", req.clone())] {
+                let t = std::time::Instant::now();
+                let b = s.assistant.analyze(&r);
+                let same = b.as_ref().ok().map(|b| {
+                    let j = |a: &crate::model::Analysis| { let mut v = serde_json::to_value(a).unwrap_or_default(); v["at"] = 0.into(); v };
+                    j(b) == j(&a)
+                });
+                early += usize::from(what.starts_with("first") && same != Some(true));
+                println!("re-analysis, {what}: {} ms{}", t.elapsed().as_millis(), if !what.starts_with("first") { "" } else if same == Some(true) { ", same as before" } else { ", FAIL: differs" });
+            }
+        }
         println!("campaign rewards seen on the character: {:?}", crate::journey::inferred(&a));
         if let Some(p) = &a.plan {
             println!("plan: {} ({} nodes)", p.name, p.details.node_ids.len());
@@ -143,6 +167,17 @@ mod selftest {
         for ad in build_advice(&a).iter().take(10) {
             println!("  - {} {}", ad.title, ad.impact.as_ref().map(|d| format!("({})", impact_text(d))).unwrap_or_default());
         }
+        match s.assistant.pob.call_value("selfCheck", serde_json::json!({})) {
+            Ok(c) if c["differ"].as_array().map_or(true, |d| d.is_empty()) => println!("engine self-check: {} stats equal PoB's own full calculation", c["stats"]),
+            Ok(c) => {
+                println!("FAIL engine self-check: {}", c["differ"]);
+                early += 1;
+            }
+            Err(e) => {
+                println!("FAIL engine self-check: {e:#}");
+                early += 1;
+            }
+        }
         // item check with one of the plan's items
         if let Some((slot, it)) = a.plan.as_ref().and_then(|p| p.details.items.iter().next()) {
             match s.assistant.compare(a.key.as_deref().unwrap_or(""), &it.raw) {
@@ -157,7 +192,7 @@ mod selftest {
             Ok(t) => println!("tree: {} nodes, {} edges", t.nodes.len(), t.edges.len()),
             Err(e) => println!("FAIL tree: {e:#}"),
         }
-        let mut fails = 0;
+        let mut fails = early;
         // new features on the real character
         let sv = crate::assess::stat_values(&a);
         println!("stat values: {}", sv.iter().take(5).map(|(v, d)| format!("{} → {}", v.roll_text, impact_text(d))).collect::<Vec<_>>().join(" | "));
@@ -173,7 +208,7 @@ mod selftest {
             }
         }
         let ups = crate::journey::upcoming(&a);
-        println!("upcoming: {}", ups.iter().take(6).map(|u| format!("lv{} {}", u.level, u.text)).collect::<Vec<_>>().join(" | "));
+        println!("upcoming: {}", ups.iter().filter(|u| u.kind != "support").take(8).map(|u| format!("lv{} {}", u.level, u.text)).collect::<Vec<_>>().join(" | "));
         println!("points: {:?}", crate::journey::points_check(&a, "3", &Default::default()).map(|p| (p.allocated, p.from_level, p.unspent, p.maybe_missed.len())));
         println!("max hits: {:?}", ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|k| a.you().state.stats.get(&format!("{k}MaximumHitTaken"))));
         println!("post-mortem: {:?}", crate::journey::post_mortem(&a, Some(36)));
@@ -230,6 +265,10 @@ mod selftest {
                 println!("FAIL misc: {e:#}");
                 fails += 1;
             }
+        }
+        fails += plan_check(&s, &req, &a);
+        if std::env::args().any(|x| x == "--sweep") {
+            fails += points_sweep(&s, &a);
         }
         if let Some(p) = &a.plan {
             let pasted: String = p.details.items.values().take(3).map(|i| i.raw.clone()).collect::<Vec<_>>().join("\n\n");
@@ -310,6 +349,170 @@ mod selftest {
         }
         println!("SELFTEST OK in {} ms", t0.elapsed().as_millis());
         0
+    }
+
+    /// Every number of points to spend: one more point never makes the advice worse, and it never stops short of a passive
+    /// that fits.
+    fn points_sweep(s: &Services, a: &crate::model::Analysis) -> usize {
+        let (mut fails, mut before) = (0, 0.0);
+        let mut named: std::collections::BTreeMap<String, usize> = Default::default();
+        for n in 1..=16 {
+            let t = std::time::Instant::now();
+            match crate::brain::points_step(s, a, n) {
+                Ok(Some((title, v))) => {
+                    println!("  {n:>2} points: worth {v:.3}, {title} ({} ms)", t.elapsed().as_millis());
+                    if v < before - 0.005 {
+                        println!("FAIL points: {n} points are worth less than {}", n - 1);
+                        fails += 1;
+                    }
+                    before = v;
+                    match title.split_once(" toward ") {
+                        Some((_, goal)) if named.contains_key(goal) => {
+                            println!("FAIL points: {n} points only go toward {goal}, which {} can buy", named[goal]);
+                            fails += 1;
+                        }
+                        None => {
+                            for g in title.split(" on ").nth(1).unwrap_or("").split(" and ") {
+                                named.entry(g.to_string()).or_insert(n);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None) => println!("  {n:>2} points: nothing useful"),
+                Err(e) => {
+                    println!("FAIL points: {e:#}");
+                    fails += 1;
+                }
+            }
+        }
+        fails
+    }
+
+    /// The brain's plan: print it, then check that its numbers hold up. POE2_UNSPENT / POE2_OWNED (file of pasted items)
+    /// stand in for what the app knows about the player; POE2_PLAN_OUT writes the engine cases of the final sequence.
+    fn plan_check(s: &Services, req: &Request, a: &crate::model::Analysis) -> usize {
+        use crate::assess::delta;
+        let act = req.act.clone();
+        let owned = std::env::var("POE2_OWNED").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| crate::extras::split_items(&t)).unwrap_or_else(|| if req.character_json.is_some() { crate::extras::backpack_items() } else { vec![] });
+        let ctx = crate::brain::Context {
+            unspent: std::env::var("POE2_UNSPENT").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| crate::journey::points_check(a, &act, &Default::default()).map_or(0, |p| p.unspent)),
+            owned,
+            ssf: false,
+            gold_per_point: s.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
+        };
+        // an item check now and then while it thinks, as when you play: how long does it wait?
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let checks = a.you().details.items.values().next().map(|it| {
+            let (raw, asst, key, done) = (it.raw.clone(), s.assistant.clone(), a.key.clone().unwrap_or_default(), done.clone());
+            std::thread::spawn(move || {
+                let mut ms: Vec<f64> = vec![];
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let t = std::time::Instant::now();
+                    let _ = asst.compare(&key, &raw);
+                    ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                ms.sort_by(|a, b| a.total_cmp(b));
+                ms
+            })
+        });
+        let r = crate::brain::think_cases(s, req, a, &ctx);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ms) = checks.and_then(|c| c.join().ok()).filter(|m| !m.is_empty()) {
+            println!("item checks during the plan: {} done, waited {:.0} ms in the middle, {:.0} ms at worst", ms.len(), ms[ms.len() / 2], ms[ms.len() - 1]);
+        }
+        let (p, cases) = match r {
+            Ok(p) => p,
+            Err(e) => {
+                println!("FAIL plan: {e:#}");
+                return 1;
+            }
+        };
+        let dps = crate::combat::dps_of;
+        let ehp = crate::combat::ehp_of;
+        println!("PLAN ({} evals, {} ms; {} points to spend, {} owned items): now {:.0} dps {:.0} ehp → free {:.0} / {:.0} → all {:.0} / {:.0}", p.evals, p.ms, ctx.unspent, ctx.owned.len(), dps(&p.now), ehp(&p.now), dps(&p.free), ehp(&p.free), dps(&p.full), ehp(&p.full));
+        for (i, x) in p.steps.iter().enumerate() {
+            println!("  {}. [{:?}] {} — {} (value {:+.3})\n       {}", i + 1, x.cost, x.title, crate::assess::summary(&x.gain), x.gain.value, x.why);
+            for h in &x.how {
+                println!("       · {h}");
+            }
+            if let Some(n) = &x.note {
+                println!("       ({n})");
+            }
+        }
+        for i in &p.insights {
+            println!("  ! {}: {}", i.title, i.text);
+        }
+        let mut fails = 0;
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                println!("FAIL plan: {what}");
+                fails += 1;
+            }
+        };
+        let same = |x: &crate::model::Stats, y: &crate::model::Stats| x.0.keys().chain(y.0.keys()).all(|k| (x.g(k) - y.g(k)).abs() <= 1e-6 * x.g(k).abs().max(1.0));
+        // (without a main skill, the plan leaves the damage of the bare default attack out)
+        let idle = crate::brain::main_group(&a.you().details).is_none();
+        let clean = |x: crate::model::Stats| if idle { crate::brain::without_damage(x) } else { x };
+        let you = &clean(a.you().state.stats.clone());
+        check(same(&p.now, you), "'now' isn't the analysed character");
+        // a focus goes in the off-hand (Path of Building calls its slot "Focus")
+        let focus = s.assistant.compare(a.key.as_deref().unwrap_or(""), "Rarity: RARE\nTest Charge\nTwig Focus\n+20 to maximum Mana");
+        check(focus.map_or(false, |c| c.results.iter().all(|r| r.slot == "Weapon 2")), "a focus isn't compared with the off-hand");
+        // each step's gain is the difference to the step before, and the ends match
+        let mut before = &p.now;
+        for x in &p.steps {
+            let d = delta(&x.after, before);
+            check((d.value - x.gain.value).abs() < 1e-9 && (d.dps_pct - x.gain.dps_pct).abs() < 1e-9, &format!("gain of {}", x.id));
+            check(d.attr_problems.is_empty() && d.spirit_problem.is_none(), &format!("{} breaks a requirement", x.id));
+            before = &x.after;
+        }
+        check(same(before, &p.full), "'full' isn't the last step");
+        check(same(&p.free, p.steps.iter().filter(|x| x.cost == crate::brain::Cost::Free).last().map_or(&p.now, |x| &x.after)), "'free' isn't the last free step");
+        // the whole plan in a fresh call, and the character is as it was
+        let key = a.key.as_deref().unwrap_or("");
+        let ask = |c: Vec<serde_json::Value>| s.assistant.call_on(key, "evalPlan", serde_json::json!({ "cases": c })).ok().and_then(|v| serde_json::from_value::<crate::model::EvalGroups>(v).ok()).and_then(|e| e.results.into_iter().next().flatten()).map(clean).unwrap_or_default();
+        check(same(&ask(vec![cases.last().cloned().unwrap_or_default()]), &p.full), "the full plan measured in one go differs");
+        check(same(&ask(vec![serde_json::json!({})]), you), "the character changed");
+        // the rare a step tells you to look for is the one it measured, stat for stat, and the one the item page counts with
+        for (x, c) in p.steps.iter().zip(cases.iter().skip(1)).filter(|(x, _)| x.kind == crate::brain::StepKind::Gear && x.how[0].starts_with("Look for")) {
+            let slot = x.slot.clone().unwrap_or_default();
+            let raw = c["items"][&slot].as_str().unwrap_or_default();
+            let mut measured: Vec<String> = raw.lines().filter_map(|l| l.strip_prefix("{range:0.7}")).map(crate::assess::tidy).collect();
+            let mut told: Vec<String> = x.how[1..].iter().filter(|h| !h.starts_with("Take off")).flat_map(|h| h.split(" and ").map(String::from).collect::<Vec<_>>()).collect();
+            // (" and " also joins two resistances in one line)
+            let words = |v: &mut Vec<String>| { let mut w: Vec<String> = v.iter().flat_map(|l| l.split(' ').filter(|w| *w != "and").map(String::from).collect::<Vec<_>>()).collect(); w.sort(); w };
+            check(words(&mut measured) == words(&mut told), &format!("{} doesn't say what it measured", x.id));
+            check(x.how.len() <= 6 && a.items.as_ref().and_then(|i| i.slots.get(&slot)?.ideal.as_ref()).map_or(false, |i| crate::engine::ideal_text(i, a.level()) == raw), &format!("{}: the rare isn't the one the rest of the app shows", x.id));
+        }
+        // the coach's tools: the plan, and the plan's own points and an item measured through names
+        let t = crate::coach::run_tool(s, req, "current_plan", &serde_json::json!({}));
+        println!("tool current_plan: {} lines", t.lines().count());
+        check(t.lines().count() > p.steps.len() && !t.starts_with("Error"), "current_plan tool");
+        let tree = s.assistant.tree_layout().ok();
+        let notable = p.steps.iter().flat_map(|x| &x.nodes).rev().find_map(|i| tree.as_ref()?.nodes.iter().find(|n| n.id == *i && n.t == "notable").map(|n| n.name.clone())).or_else(|| a.nearby.as_ref().and_then(|n| n.notables.first().map(|n| n.name.clone())));
+        let item = a.you().details.items.iter().next().map(|x| serde_json::json!({ "slot": x.0, "item_text": x.1.raw }));
+        let t = crate::coach::run_tool(s, req, "what_if", &serde_json::json!({ "passives": notable.into_iter().collect::<Vec<_>>(), "items": item.into_iter().collect::<Vec<_>>() }));
+        println!("tool what_if: {}", t.replace('\n', "\n    "));
+        check(!t.starts_with("Error"), "what_if tool");
+        check(same(&ask(vec![serde_json::json!({})]), you), "the character changed after the tools");
+        // a second opinion: the last case really put on, taken and socketed, and calculated from scratch
+        match s.assistant.pob.call::<crate::model::PobState>("applyPlan", cases.last().cloned().unwrap_or_default()) {
+            Ok(st) => {
+                let real = clean(st.stats);
+                let off: Vec<String> = real.0.keys().filter(|k| (real.g(k) - p.full.g(k)).abs() > 1e-6 * real.g(k).abs().max(1.0)).map(|k| format!("{k} {:.1} / {:.1}", p.full.g(k), real.g(k))).collect();
+                check(off.is_empty(), &format!("the plan carried out for real gives other numbers (plan / real): {}", off.join(", ")));
+            }
+            Err(e) => check(false, &format!("the plan can't be carried out: {e:#}")),
+        }
+        s.assistant.reset();
+        check(s.assistant.analyze(req).map_or(false, |b| same(&clean(b.you().state.stats.clone()), you)), "the character isn't loaded again");
+        if let Ok(f) = std::env::var("POE2_PLAN_OUT") {
+            let _ = std::fs::write(f, serde_json::json!({ "cases": cases, "full": p.full.0 }).to_string());
+        }
+        println!("plan checks: {}", if fails == 0 { "ok" } else { "FAILED" });
+        fails
     }
 
     /// Network checks (public endpoints only): trade searches accepted by the trade API; coach request shape

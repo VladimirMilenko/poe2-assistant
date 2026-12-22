@@ -28,6 +28,8 @@ pub fn run_tool(svc: &Services, req: &Request, name: &str, input: &Value) -> Str
         "try_supports" => try_supports(svc, req, &input["supports"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>()).unwrap_or_default()),
         "try_passive" => try_passive(svc, req, input["notable"].as_str().unwrap_or("")),
         "stat_values" => stat_values(svc, req),
+        "current_plan" => current_plan(svc, req),
+        "what_if" => what_if(svc, req, input),
         _ => Err(anyhow::anyhow!("unknown tool")),
     };
     match r {
@@ -106,4 +108,32 @@ fn try_passive(svc: &Services, req: &Request, notable: &str) -> anyhow::Result<S
 fn stat_values(svc: &Services, req: &Request) -> anyhow::Result<String> {
     let a = svc.assistant.analyze(req)?;
     Ok(crate::assess::stat_values(&a).iter().map(|(sv, d)| format!("{} → {} (rolls on: {})", sv.roll_text, summary(d), sv.slots.join(", "))).collect::<Vec<_>>().join("\n"))
+}
+
+/// The assistant's ordered plan (the one on the Home page); worked out now if it isn't ready.
+fn current_plan(svc: &Services, req: &Request) -> anyhow::Result<String> {
+    with_character(svc, req, |a| {
+        if let Some(p) = crate::brain::latest(a.key.as_deref()) {
+            return Ok(crate::brain::plan_text(&p));
+        }
+        let ctx = crate::brain::Context {
+            unspent: crate::journey::points_check(a, &req.act, &Default::default()).map_or(0, |p| p.unspent),
+            gold_per_point: svc.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level())),
+            ..Default::default()
+        };
+        Ok(crate::brain::plan_text(&crate::brain::think(svc, req, a, &ctx)?))
+    })
+}
+
+fn what_if(svc: &Services, req: &Request, input: &Value) -> anyhow::Result<String> {
+    let texts = |k: &str| -> Vec<String> { input[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() };
+    let items: Vec<(String, String)> = input["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| Some((x["slot"].as_str().unwrap_or("").to_string(), x["item_text"].as_str().or(x.as_str())?.to_string())))
+        .filter(|x| !x.1.trim().is_empty())
+        .collect();
+    let supports = input["supports"].is_array().then(|| texts("supports")).filter(|s| !s.is_empty());
+    with_character(svc, req, |a| crate::brain::what_if(svc, a, &texts("passives"), &texts("refund"), &items, supports.as_deref()))
 }

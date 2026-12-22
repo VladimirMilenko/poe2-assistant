@@ -8,12 +8,13 @@
 //!    universals (life, movement speed), blended with PoB-measured weights for this character.
 //!  - Resistances use a capped utility: only resistance below the cap counts.
 //!  - Slot priority = U(realistic rare at your level) − U(current).
+//!  - Path of Building has the last word on the rare to look for: `choose_rares` keeps the few stats it measures as useful.
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
-use crate::model::{Affix, BaseInfo, EngineSlot, IdealItem, ItemLayer, RuneOpt};
+use crate::model::{Affix, BaseInfo, EngineSlot, IdealItem, ItemLayer, RuneOpt, SlotEvals, Stats};
 
 macro_rules! re {
     ($s:expr) => {{
@@ -1053,7 +1054,7 @@ fn res_points(rv: &Res, need: &Res, lvl: f64) -> f64 {
     pts
 }
 
-/// Best realistic rare for this slot at your level: top 3 prefixes + top 3 suffixes from the real mod pool.
+/// The stats worth trying on a rare for this slot: the best prefixes and suffixes from the real mod pool at your level.
 fn ideal_rare(ctx: &Ctx, slot: &str, base: usize, need: Res) -> (f64, Vec<(usize, f64)>) {
     let gd = ctx.gd;
     let lvl = ctx.level;
@@ -1113,7 +1114,7 @@ fn ideal_rare(ctx: &Ctx, slot: &str, base: usize, need: Res) -> (f64, Vec<(usize
     for t in ["P", "S"] {
         let mut local_need = need;
         let mut pool: Vec<&mut Cand> = cands.iter_mut().filter(|c| gd.mods[c.mi].raw.t == t).collect();
-        for _ in 0..3 {
+        for _ in 0..SHORTLIST {
             if pool.is_empty() {
                 break;
             }
@@ -1306,24 +1307,132 @@ fn profile_sub_type(p: &Profile) -> Option<String> {
     }
 }
 
+/// Prefixes and suffixes to try, each.
+const SHORTLIST: usize = 6;
+/// A good rare found while levelling has about this many stats that count.
+const USEFUL: usize = 4;
+/// An item has at most this many prefixes, and as many suffixes.
+const PER_KIND: usize = 3;
+/// A stat worth less than this (about 0.4% damage) doesn't count.
+const COUNTS: f64 = 0.004;
+
+/// Path of Building item text of a rare: rolls at 70% of their range.
+pub fn rare_text(base: &BaseInfo, affixes: &[&Affix], level: f64) -> String {
+    let mut l = vec!["Rarity: RARE".to_string(), "Realistic Rare".into(), base.n.clone(), format!("Item Level: {}", level.max(1.0) as i64)];
+    if !base.imp.is_empty() {
+        l.push("Implicits: 1".into());
+        l.push(format!("{{range:0.5}}{}", base.imp));
+    }
+    for a in affixes {
+        l.extend(a.text.split(" / ").map(|t| format!("{{range:0.7}}{t}")));
+    }
+    l.join("\n")
+}
+pub fn ideal_text(i: &IdealItem, level: f64) -> String {
+    rare_text(&i.base, &i.affixes.iter().collect::<Vec<_>>(), level)
+}
+/// The rare without each of its stats in turn.
+pub fn without_each(i: &IdealItem, level: f64) -> Vec<String> {
+    (0..i.affixes.len()).map(|k| rare_text(&i.base, &i.affixes.iter().enumerate().filter(|x| x.0 != k).map(|x| x.1).collect::<Vec<_>>(), level)).collect()
+}
+/// The stats of a rare: the ones worth most, as far as they count and fit on one item, best first. And the best one left over.
+fn best_stats(worth: &[f64], prefix: &[bool]) -> (Vec<usize>, Option<usize>) {
+    let mut by: Vec<usize> = (0..worth.len()).collect();
+    by.sort_by(|a, b| worth[*b].total_cmp(&worth[*a]));
+    let mut keep: Vec<usize> = vec![];
+    for i in by.iter().copied() {
+        let kind = keep.iter().filter(|k| prefix[**k] == prefix[i]).count();
+        if keep.len() < USEFUL && kind < PER_KIND && (keep.is_empty() || worth[i] > COUNTS) {
+            keep.push(i);
+        }
+    }
+    let next = by.into_iter().find(|i| !keep.contains(i) && worth[*i] > COUNTS);
+    (keep, next)
+}
+
+/// Settle the rare to look for in every slot, and measure what you wear, nothing, and that rare. Of the item engine's shortlist
+/// it gets the few stats Path of Building says help this character most, the most useful first: what the app tells you to
+/// look for is exactly what it measured.
+pub fn choose_rares(pob: &crate::pob::PobEngine, gd: Option<&GameData>, mut layer: Option<&mut ItemLayer>, level: f64, you: &crate::model::Details) -> anyhow::Result<SlotEvals> {
+    use crate::brain::worth;
+    // (what a bare default attack does is no reason to pick a stat)
+    let idle = crate::brain::main_group(you).is_none();
+    let clean = |s: Stats| if idle { crate::brain::without_damage(s) } else { s };
+    let ask = |slots: serde_json::Map<String, serde_json::Value>| -> anyhow::Result<SlotEvals> {
+        let mut r: SlotEvals = pob.call("evaluateSlots", serde_json::json!({ "slots": slots }))?;
+        r.base = clean(r.base);
+        for e in r.slots.values_mut() {
+            (e.empty, e.ideal) = (clean(std::mem::take(&mut e.empty)), e.ideal.take().map(clean));
+            e.tries = std::mem::take(&mut e.tries).into_iter().map(|t| t.map(clean)).collect();
+        }
+        Ok(r)
+    };
+    let mut ideals: Vec<(&str, &mut IdealItem)> = layer.as_mut().map(|l| l.slots.iter_mut().filter_map(|(s, e)| Some((s.as_str(), e.ideal.as_mut()?))).collect()).unwrap_or_default();
+    // each stat by itself on the bare base
+    let alone = ask(ideals.iter().map(|(s, i)| (s.to_string(), serde_json::json!({ "ideal": rare_text(&i.base, &[], level), "tries": i.affixes.iter().map(|a| rare_text(&i.base, &[a], level)).collect::<Vec<_>>() }))).collect())?;
+    let mut sums = BTreeMap::new();
+    for (slot, i) in ideals.iter_mut() {
+        let Some((bare, tries)) = alone.slots.get(*slot).and_then(|e| Some((e.ideal.as_ref()?, &e.tries))) else { continue };
+        let w: Vec<f64> = (0..i.affixes.len()).map(|k| tries.get(k).and_then(|s| s.as_ref()).map_or(0.0, |s| worth(s, bare))).collect();
+        let (keep, next) = best_stats(&w, &i.affixes.iter().map(|a| a.ty == "Prefix").collect::<Vec<_>>());
+        let next = next.map(|k| i.affixes[k].clone());
+        i.affixes = keep.iter().map(|k| i.affixes[*k].clone()).collect();
+        sums.insert(slot.to_string(), (bare.clone(), keep.iter().map(|k| w[*k]).sum::<f64>(), next));
+    }
+    // all of them together
+    let mut out = ask(SLOTS.iter().map(|s| (s.to_string(), ideals.iter().find(|x| x.0 == *s).map_or(serde_json::json!({}), |x| serde_json::json!({ "ideal": ideal_text(x.1, level) })))).collect())?;
+    // worth clearly less together (resistances past the cap): try the best one left over in place of each, or do with one less
+    let mut swaps: BTreeMap<String, Vec<IdealItem>> = BTreeMap::new();
+    for (slot, i) in ideals.iter().filter(|x| x.1.affixes.len() > 1) {
+        let (Some((bare, sum, next)), Some(all)) = (sums.get(*slot), out.slots.get(*slot).and_then(|e| e.ideal.as_ref())) else { continue };
+        if worth(all, bare) < 0.9 * sum {
+            let without = |k: usize| i.affixes.iter().enumerate().filter(move |x| x.0 != k).map(|x| x.1).chain(next).cloned().collect::<Vec<_>>();
+            let fits = |a: &Vec<Affix>| a.iter().filter(|x| x.ty == "Prefix").count() <= PER_KIND && a.iter().filter(|x| x.ty != "Prefix").count() <= PER_KIND;
+            swaps.insert(slot.to_string(), (0..i.affixes.len()).map(without).filter(fits).map(|affixes| IdealItem { base: i.base.clone(), affixes }).collect());
+        }
+    }
+    if !swaps.is_empty() {
+        let r = ask(swaps.iter().map(|(s, v)| (s.clone(), serde_json::json!({ "tries": v.iter().map(|i| ideal_text(i, level)).collect::<Vec<_>>() }))).collect())?;
+        for (slot, i) in ideals.iter_mut() {
+            let (Some(v), Some(e), Some(t)) = (swaps.get(*slot), out.slots.get_mut(*slot), r.slots.get(*slot)) else { continue };
+            let Some(now) = e.ideal.clone() else { continue };
+            let best = v.iter().zip(&t.tries).filter_map(|(x, s)| Some((x, s.as_ref()?))).max_by(|x, y| worth(x.1, &now).total_cmp(&worth(y.1, &now)));
+            // one stat less may cost a little: it hardly counted
+            if let Some((x, s)) = best.filter(|b| worth(b.1, &now) > if b.0.affixes.len() < i.affixes.len() { -COUNTS } else { COUNTS }) {
+                **i = x.clone();
+                e.ideal = Some(s.clone());
+            }
+        }
+    }
+    if let (Some(gd), Some(l)) = (gd, layer) {
+        for (slot, e) in l.slots.iter_mut() {
+            // nothing to look for where PoB says it can't be worn
+            e.ideal = e.ideal.take().filter(|_| out.slots.get(slot).map_or(false, |x| x.ideal.is_some()));
+            let keys: Vec<String> = e.ideal.iter().flat_map(|i| &i.affixes).flat_map(|a| a.text.split(" / ").map(|t| templ(t).key)).collect();
+            e.regex = vendor_regex(gd, &keys, 250);
+        }
+    }
+    Ok(out)
+}
+
 pub struct Options<'a> {
     pub level: f64,
     pub res_penalty: f64,
     pub main_skill: String,
     pub gem_names: Vec<String>,
     pub ai_weights: Option<&'a HashMap<String, f64>>,
+    /// strength, dexterity, intelligence
+    pub attributes: [f64; 3],
 }
 
-/// Item layer: per slot the realistic rare (+ its PoB item text), best bases, runes and vendor search.
-/// Returns (layer for the UI, ideal item text per slot for PoB to evaluate).
-pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<String, Item>, o: &Options) -> (ItemLayer, BTreeMap<String, String>) {
+/// Item layer: per slot the shortlist for the rare to look for (see `choose_rares`), best bases, runes.
+pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<String, Item>, o: &Options) -> ItemLayer {
     let level = o.level.max(1.0);
     let p = derive_profile(gd, targets, &o.main_skill, &o.gem_names, gear.get("Weapon 1"));
     let ctx = Ctx { gd, p, level, ai: o.ai_weights, cache: Default::default() };
     let res_all = res_totals(gear.values(), o.res_penalty);
     let res_u = res_utility(&res_all, level);
     let mut slots = BTreeMap::new();
-    let mut ideal_text = BTreeMap::new();
 
     for slot in SLOTS {
         let cur = gear.get(slot);
@@ -1349,7 +1458,20 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
         } else {
             None
         };
-        let bases = best_bases(&ctx, slot, &ty, sub.as_deref());
+        let mut bases = best_bases(&ctx, slot, &ty, sub.as_deref());
+        // something you can put on, of another kind if need be
+        let own = |attr: &str| cur.map_or(0.0, |c| c.stats.iter().filter(|(k, _)| k.starts_with("+# to ") && !k.contains('%') && (k.contains(attr) || k.contains("all attributes"))).map(|x| x.1).sum::<f64>());
+        let have = [o.attributes[0] - own("strength"), o.attributes[1] - own("dexterity"), o.attributes[2] - own("intelligence")];
+        let fits = |i: &usize| { let r = &gd.bases[*i].req; r.s <= have[0] && r.d <= have[1] && r.i <= have[2] };
+        if bases.first().map_or(false, |b| !fits(b)) {
+            let mut ok: Vec<usize> = bases.iter().copied().filter(fits).collect();
+            if ok.is_empty() {
+                ok = best_bases(&ctx, slot, &ty, None).into_iter().filter(fits).collect();
+            }
+            if !ok.is_empty() {
+                bases = ok;
+            }
+        }
         let best_base = bases.first().copied().or(tgt.and_then(|t| t.base_data)).or(cur.and_then(|c| c.base_data));
         // resistance need if this slot were empty
         let res_without = res_totals(gear.iter().filter(|(s, _)| s.as_str() != slot).map(|x| x.1), o.res_penalty);
@@ -1375,7 +1497,7 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
         if let Some(c) = cur {
             if let Some(rl) = c.req_level {
                 if level - rl >= 10.0 {
-                    notes.push(format!("Item requirement is level {rl} — {} levels behind you.", level - rl));
+                    notes.push(format!("Made for level {rl}, {} levels behind you.", level - rl));
                 }
             }
             if slot == "Boots" && !c.has("#% increased movement speed") {
@@ -1386,12 +1508,12 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
                 if ctx.p.archetype == "spell" && is_caster(&b.ty) {
                     let blocked: Vec<&String> = ctx.p.elements.iter().filter(|e| b.tag_set.contains(&format!("no_{e}_spell_mods"))).collect();
                     if !blocked.is_empty() {
-                        notes.push(format!("{} can never roll +{} spell skill levels — switch base.", b.n, blocked.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("/")));
+                        notes.push(format!("{} can never have levels to {} spells. Another kind would.", b.n, blocked.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" or ")));
                     }
                 }
                 if let Some(bb) = best_base {
                     if bb != cb && gd.bases[bb].req.l > b.req.l + 8.0 {
-                        notes.push(format!("Better base available: {} (level {}).", gd.bases[bb].n, gd.bases[bb].req.l));
+                        notes.push(format!("You can already use a better kind: {} (level {}).", gd.bases[bb].n, gd.bases[bb].req.l));
                     }
                 }
             }
@@ -1401,14 +1523,13 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
             _ => vec![],
         };
         if let (Some(c), Some(r)) = (cur, runes.first()) {
-            notes.push(format!("{} empty socket(s) — best rune for you: {} ({}).", c.sockets as i64 - c.rune_count as i64, r.name, r.text));
+            let free = c.sockets as i64 - c.rune_count as i64;
+            notes.push(format!("{} empty socket{}. Best rune: {}, {}.", free, if free == 1 { "" } else { "s" }, r.name, r.text));
         }
-        let mut look_keys: Vec<String> = vec![];
         let mut affixes = vec![];
         if let Some((b, (_, chosen))) = &ideal {
             for (mi, _) in chosen {
                 let m = &gd.mods[*mi];
-                look_keys.extend(m.lines.iter().map(|l| l.key.clone()));
                 let weights = m
                     .lines
                     .iter()
@@ -1426,19 +1547,6 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
                     .collect();
                 affixes.push(Affix { ty: if m.raw.t == "P" { "Prefix".into() } else { "Suffix".into() }, affix: m.raw.a.clone(), tier_level: m.raw.l, text: m.raw.x.join(" / "), weights });
             }
-            // PoB item text of the realistic rare (rolls at ~70% of the tier range)
-            let base = &gd.bases[*b];
-            let mut lines = vec!["Rarity: RARE".to_string(), "Realistic Rare".into(), base.n.clone(), format!("Item Level: {}", level as i64)];
-            if !base.imp.is_empty() {
-                lines.push("Implicits: 1".into());
-                lines.push(format!("{{range:0.5}}{}", base.imp));
-            }
-            for a in &affixes {
-                for t in a.text.split(" / ") {
-                    lines.push(format!("{{range:0.7}}{t}"));
-                }
-            }
-            ideal_text.insert(slot.to_string(), lines.join("\n"));
         }
         slots.insert(
             slot.to_string(),
@@ -1446,7 +1554,7 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
                 slot: slot.into(),
                 notes,
                 runes,
-                regex: vendor_regex(gd, &look_keys, 250),
+                regex: String::new(),
                 efficiency,
                 priority,
                 ideal: ideal.as_ref().map(|(b, _)| IdealItem { base: gd.bases[*b].info(), affixes: affixes.clone() }),
@@ -1456,12 +1564,21 @@ pub fn analyze(gd: &GameData, gear: &BTreeMap<String, Item>, targets: &BTreeMap<
             },
         );
     }
-    (ItemLayer { slots, archetype: ctx.p.archetype.clone(), elements: ctx.p.elements.clone() }, ideal_text)
+    ItemLayer { slots, archetype: ctx.p.archetype.clone(), elements: ctx.p.elements.clone() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_rare_has_the_few_stats_that_count() {
+        assert_eq!(best_stats(&[0.1, 0.2, 0.3, 0.05, 0.4, 0.01], &[true, false, true, false, false, true]), (vec![4, 2, 1, 0], Some(3)));
+        // no more than three prefixes fit on an item
+        assert_eq!(best_stats(&[0.5, 0.2, 0.3, 0.4, 0.1, 0.05], &[true, true, true, true, false, false]), (vec![0, 3, 2, 4], Some(1)));
+        // what does nothing is left out, but something is always asked for
+        assert_eq!(best_stats(&[0.1, 0.0, 0.3, 0.001], &[true, false, false, false]), (vec![2, 0], None));
+        assert_eq!(best_stats(&[0.0, 0.0], &[true, false]), (vec![0], None));
+    }
     #[test]
     fn templates() {
         let t = templ("+(40-59) to maximum Life");

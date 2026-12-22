@@ -37,7 +37,7 @@ pub const CAMPAIGN: &[Reward] = &[
     r("a2-sisters", 2, "The Spires of Deshar", "Sisters of Garukhan shrine", Grant::Other, "+10% lightning resistance"),
     r("a3-silverfist", 3, "Jungle Ruins", "Mighty Silverfist", Grant::Points(2), "+2 passive points"),
     r("a3-ignagduk", 3, "The Azak Bog", "Ignagduk, the Bog Witch", Grant::Spirit(30), "+30 spirit"),
-    r("a3-venom", 3, "The Venom Crypts", "Venom Vial → Servi", Grant::Other, "choice: stun / ailment threshold or mana regen"),
+    r("a3-venom", 3, "The Venom Crypts", "Venom Vial → Servi", Grant::Other, "harder to stun, or more mana regeneration"),
     r("a3-blackjaw", 3, "Jiquani's Machinarium", "Blackjaw, the Remnant", Grant::Other, "+10% fire resistance"),
     r("a3-heart", 3, "Aggorat", "Sacrificial Heart at the altar", Grant::Points(2), "+2 passive points"),
     r("a4-mists", 4, "Journey's End", "Omniphobia, Fear Manifest", Grant::Points(2), "+2 passive points"),
@@ -45,7 +45,7 @@ pub const CAMPAIGN: &[Reward] = &[
     r("a4-tattoos", 4, "Halls of the Dead", "The three trials (tattoos)", Grant::Other, "+5 attribute or resistance each"),
     r("a4-yama", 4, "Trial of the Ancestors", "Yama the White → Hinekora", Grant::Points(2), "+2 passive points"),
     r("a4-justice", 4, "Abandoned Prison", "Goddess of Justice", Grant::Other, "+30% flask life or mana recovery"),
-    r("a4-shark", 4, "Whakapanu Island", "Great White One (fin → Kaimana)", Grant::Other, "defence bonus (choice)"),
+    r("a4-shark", 4, "Whakapanu Island", "Great White One (fin → Kaimana)", Grant::Other, "a defence bonus of your choice"),
     r("a5-supply", 5, "The Cisterns", "Restoring the Supply", Grant::Other, "+5% maximum life"),
     r("a5-veronica", 5, "The Grand Arena", "Thrax, Cyclops of Thrarthus", Grant::Points(2), "+2 passive points"),
     r("a5-blight", 5, "Blighted Crypt", "The Blighted (Gemcrust Skull)", Grant::Spirit(40), "+40 spirit"),
@@ -105,6 +105,11 @@ pub fn inferred(a: &Analysis) -> Vec<(&'static str, bool)> {
 /// How many reward passives are on the tree (they are free and don't use passive points).
 fn quest_nodes_on(a: &Analysis) -> i64 {
     a.you.as_ref().map_or(0, |y| y.details.node_ids.iter().filter(|n| QUEST_NODES.iter().any(|q| q.0 == **n)).count() as i64)
+}
+
+/// The act the character has at least reached, going by the campaign rewards it shows (0 = no sign).
+pub fn proven_act(a: &Analysis) -> u32 {
+    inferred(a).iter().filter_map(|(id, _)| CAMPAIGN.iter().find(|r| r.id == *id)).map(|r| r.act).max().unwrap_or(0)
 }
 
 pub fn act_num(act: &str) -> u32 {
@@ -174,7 +179,8 @@ pub fn upcoming(a: &Analysis) -> Vec<Upcoming> {
             if gem.name.is_empty() || have.contains(&gem.name) || !seen.insert(gem.name.clone()) {
                 continue;
             }
-            let need = gem.req_level.unwrap_or(0.0);
+            // a skill from when its gem can be had, not at the level the finished build has it
+            let need = if gem.support { gem.req_level } else { gem.min_level.or(gem.req_level) }.unwrap_or(0.0);
             let text = if gem.support { format!("{} — support for {}", gem.name, active) } else { format!("{} — {}skill", gem.name, if g.main { "the build's main " } else { "" }) };
             out.push(Upcoming { level: need.max(1.0), kind: if gem.support { "support" } else { "skill" }, text });
         }
@@ -285,15 +291,15 @@ pub fn post_mortem(a: &Analysis, area_level: Option<u32>) -> Vec<String> {
     }
     let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().filter(|e| s.g(&format!("{e}Resist")) < 75.0).map(|e| format!("{} {:.0}%", e.to_lowercase(), s.g(&format!("{e}Resist")))).collect();
     if !low.is_empty() {
-        out.push(format!("Uncapped resistances: {} (cap is 75%).", list(&low)));
+        out.push(format!("Resistances below 75%: {}.", list(&low)));
     }
     if s.g("ChaosResist") < 0.0 {
-        out.push(format!("Chaos resistance is {:.0}% — chaos and poison hit harder than their numbers suggest.", s.g("ChaosResist")));
+        out.push(format!("Chaos resistance is {:.0}%. Chaos and poison hit harder than their numbers suggest.", s.g("ChaosResist")));
     }
     if let Some(al) = area_level {
         let gap = al as f64 - you.state.level;
         if gap >= 3.0 {
-            out.push(format!("The area is level {al} and you're {} — monsters out-level you by {gap:.0}. Over-levelling a bit makes the campaign much safer.", you.state.level));
+            out.push(format!("The area is level {al} and you're {}, {gap:.0} below it. A few extra levels make the campaign much safer.", you.state.level));
         }
     }
     if let Some(su) = s.get("SpiritUnreserved").filter(|v| *v < 0.0) {

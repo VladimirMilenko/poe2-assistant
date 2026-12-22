@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use crate::paths;
 
 pub const BRIDGE_LUA: &str = include_str!("../../pob-bridge/bridge.lua");
+/// Runs before PoB itself, to leave out loading only its window needs.
+pub const BOOT_LUA: &str = include_str!("../../pob-bridge/boot.lua");
 const MARK: u8 = 0x1e;
 
 // ───────────────────────── child side ─────────────────────────
@@ -37,6 +39,7 @@ mod lua {
         settop: unsafe extern "C" fn(L, c_int),
         pushlstring: unsafe extern "C" fn(L, *const c_char, usize),
         getfield: unsafe extern "C" fn(L, c_int, *const c_char),
+        gc: unsafe extern "C" fn(L, c_int, c_int) -> c_int,
     }
 
     impl Lua {
@@ -57,6 +60,7 @@ mod lua {
                     settop: *lib.get(b"lua_settop\0")?,
                     pushlstring: *lib.get(b"lua_pushlstring\0")?,
                     getfield: *lib.get(b"lua_getfield\0")?,
+                    gc: *lib.get(b"lua_gc\0")?,
                     l,
                     _lib: lib,
                 })
@@ -85,6 +89,14 @@ mod lua {
                 }
                 Ok(s)
             }
+        }
+        /// Lua heap in MB.
+        pub fn heap_mb(&self) -> i32 {
+            unsafe { (self.gc)(self.l, 3, 0) / 1024 } // LUA_GCCOUNT
+        }
+        /// A slice of garbage collection (about a millisecond); true when a whole cycle has finished.
+        pub fn gc_slice(&self) -> bool {
+            unsafe { (self.gc)(self.l, 5, 1024) != 0 } // LUA_GCSTEP
         }
         /// Bridge.call(fn, json) with both passed as real Lua strings.
         pub fn call_bridge(&self, f: &str, args: &str) -> anyhow::Result<String> {
@@ -131,11 +143,30 @@ pub fn host_main() -> ! {
     std::process::exit(code)
 }
 
+/// Garbage that may pile up before it is worth tidying while nobody is waiting for the engine.
+const IDLE_GARBAGE_MB: i32 = 24;
+
+/// Clean up while the engine has nothing to do, so calculations don't stop for it and the memory goes back down.
+/// Stops as soon as a request arrives and returns it.
+fn idle_gc(lua: &lua::Lua, rx: &mpsc::Receiver<String>, clean: &mut i32) -> Option<String> {
+    // twice: the first cycle may have been under way already and miss what was thrown away since
+    for _ in 0..2 {
+        while !lua.gc_slice() {
+            if let Ok(l) = rx.try_recv() {
+                return Some(l);
+            }
+        }
+        *clean = lua.heap_mb();
+    }
+    None
+}
+
 fn host_loop() -> Result<()> {
     let t0 = Instant::now();
     let lua = lua::Lua::open(&paths::lua_dll()).context("loading lua51.dll")?;
     let rt = paths::fwd(&paths::runtime_dir());
     let lua_dir = paths::fwd(&paths::pob_dir().join("runtime").join("lua"));
+    lua.run(BOOT_LUA, "boot.lua")?;
     lua.run(
         &format!(
             "package.path = \"{lua_dir}/?.lua;{lua_dir}/?/init.lua;\" .. package.path\npackage.cpath = \"{rt}/?.dll;\" .. package.cpath\narg = {{}}\ndofile(\"HeadlessWrapper.lua\")\nreturn \"ok\""
@@ -145,9 +176,33 @@ fn host_loop() -> Result<()> {
     lua.run(BRIDGE_LUA, "bridge")?;
     let mut out = std::io::stdout().lock();
     host_write(&mut out, "READY", &t0.elapsed().as_millis().to_string());
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut clean = 0; // heap after the last cleanup
+    let mut next = None;
+    loop {
+        let line = match next.take() {
+            Some(l) => l,
+            None if lua.heap_mb() > clean + IDLE_GARBAGE_MB => match rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(l) => l,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    next = idle_gc(&lua, &rx, &mut clean);
+                    continue;
+                }
+                Err(_) => break,
+            },
+            None => match rx.recv() {
+                Ok(l) => l,
+                Err(_) => break, // the app closed
+            },
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -182,6 +237,8 @@ pub struct PobEngine {
     call_lock: Mutex<()>,
     pending: Pending,
     seq: AtomicU64,
+    /// which start of the engine is up; it holds a character only until it dies
+    runs: AtomicU64,
     ready: Mutex<Option<mpsc::Receiver<Result<u64>>>>,
     pub boot_ms: Mutex<Option<u64>>,
     pub last_error: Arc<Mutex<Option<String>>>,
@@ -201,6 +258,7 @@ impl PobEngine {
             call_lock: Mutex::new(()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
             ready: Mutex::new(None),
             boot_ms: Mutex::new(None),
             last_error: Arc::new(Mutex::new(None)),
@@ -210,6 +268,14 @@ impl PobEngine {
 
     pub fn running(&self) -> bool {
         self.boot_ms.lock().unwrap().is_some() && self.proc_.lock().unwrap().is_some()
+    }
+
+    /// The engine that is up now: another number after a restart, None when it isn't running. What was loaded into one run
+    /// is gone in the next.
+    pub fn run_id(&self) -> Option<u64> {
+        let mut p = self.proc_.lock().unwrap();
+        let up = p.as_mut().map_or(false, |p| matches!(p.child.try_wait(), Ok(None)));
+        up.then(|| self.runs.load(Ordering::SeqCst))
     }
 
     fn spawn(&self) -> Result<()> {
@@ -301,6 +367,7 @@ impl PobEngine {
                 let _ = tx.send(Err(anyhow!(msg.clone())));
             }
         });
+        self.runs.fetch_add(1, Ordering::SeqCst);
         *self.proc_.lock().unwrap() = Some(Proc { child, stdin });
         *self.ready.lock().unwrap() = Some(ready_rx);
         *self.boot_ms.lock().unwrap() = None;
@@ -325,7 +392,7 @@ impl PobEngine {
             if p.is_none() {
                 drop(p);
                 if !paths::pob_installed() {
-                    bail!("Path of Building engine is not installed. Restart the app to download it (needs git: https://git-scm.com).");
+                    bail!("Path of Building isn't installed. Restart the app to download it (needs git: https://git-scm.com).");
                 }
                 self.spawn()?;
             }
@@ -356,8 +423,21 @@ impl PobEngine {
         *self.ready.lock().unwrap() = None;
     }
 
-    /// Call a Bridge function and get its raw JSON result.
+    /// Call a Bridge function and get its raw JSON result. POE2_TRACE=1 prints how long each call took.
     pub fn call_value(&self, f: &str, args: Value) -> Result<Value> {
+        let t = Instant::now();
+        let rec = std::env::var_os("POE2_RECORD").is_some().then(|| args.clone());
+        let r = self.call_inner(f, args);
+        if let (Some(a), Ok(v)) = (rec, &r) {
+            crate::golden::record(f, &a, v);
+        }
+        if std::env::var_os("POE2_TRACE").is_some() {
+            eprintln!("[pob] {f:<18} {:>8.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        r
+    }
+
+    fn call_inner(&self, f: &str, args: Value) -> Result<Value> {
         let _g = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure()?;
         let id = self.seq.fetch_add(1, Ordering::SeqCst) + 1;

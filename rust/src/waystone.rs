@@ -107,11 +107,11 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String]) -> WayRepor
             let cap_ = if el == "chaos" { 0.0 } else { 75.0 };
             let h = hit(&el);
             if r < cap_ - 30.0 {
-                (Tone::Red, format!("Your {el} resistance is {r:.0}% — {el} hits already hurt; +{p:.0}% extra {el} on every hit. Biggest {el} hit you survive: {h:.0}."))
+                (Tone::Red, format!("Your {el} resistance is {r:.0}%, so {el} hits already hurt, and every hit gets {p:.0}% more. The biggest you survive is {h:.0}."))
             } else if r < cap_ {
-                (Tone::Orange, format!("Your {el} resistance is {r:.0}%, not capped — hits get {p:.0}% extra {el}."))
+                (Tone::Orange, format!("Your {el} resistance is {r:.0}%, below the 75% limit. Hits get {p:.0}% extra {el}."))
             } else {
-                (Tone::Green, format!("Your {el} resistance is capped ({r:.0}%) — manageable."))
+                (Tone::Green, format!("Your {el} resistance is at the limit ({r:.0}%). You can take it."))
             }
         } else if let Some((p, _)) = num(&PEN, m) {
             let (e, r) = lowest_ele;
@@ -124,34 +124,34 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String]) -> WayRepor
         } else if t.contains("maximum") && t.contains("resistance") && (t.contains("player") || t.contains("less") || t.starts_with('-')) {
             let p = num(&MAXRES, m).map(|x| x.0).unwrap_or(10.0);
             let (e, r) = lowest_ele;
-            if r < 75.0 { (Tone::Orange, format!("Lower resistance cap (−{p:.0}%) on top of your uncapped {e} ({r:.0}%).")) } else { (Tone::Orange, format!("Your resistances drop to {:.0}% — elemental hits hurt more.", 75.0 - p)) }
+            if r < 75.0 { (Tone::Orange, format!("Lowers the resistance limit by {p:.0}%, and your {e} is only {r:.0}%.")) } else { (Tone::Orange, format!("Your resistances drop to {:.0}%. Elemental hits hurt more.", 75.0 - p)) }
         } else if t.contains("cursed with elemental weakness") {
             let (e, r) = lowest_ele;
-            (if r < 60.0 { Tone::Red } else { Tone::Orange }, format!("Elemental Weakness lowers your resistances — your {e} is already {r:.0}%."))
+            (if r < 60.0 { Tone::Red } else { Tone::Orange }, format!("Lowers your resistances, and your {e} is already {r:.0}%."))
         } else if t.contains("less recovery") || t.contains("reduced recovery") || t.contains("no life regeneration") || t.contains("reduced flask") || t.contains("less flask") {
-            (if squishy { Tone::Red } else { Tone::Orange }, "Weaker healing — your flasks and regeneration recover less.".into())
+            (if squishy { Tone::Red } else { Tone::Orange }, "Your flasks and regeneration heal less.".into())
         } else if t.contains("critical") && t.starts_with("monsters") {
-            (if squishy { Tone::Orange } else { Tone::Yellow }, if squishy { format!("Big crits with your {life:.0} life — one-shot risk.") } else { "Bigger spikes from crits.".into() })
+            (if squishy { Tone::Orange } else { Tone::Yellow }, if squishy { format!("Big critical hits against your {life:.0} life. One can kill you.") } else { "Critical hits hurt more.".into() })
         } else if (t.contains("monsters deal") && (t.contains("increased damage") || t.contains("more damage"))) || t.contains("monster damage") {
             (if squishy { Tone::Orange } else { Tone::Yellow }, "Monsters hit harder.".into())
         } else if let Some(c) = GROUND.captures(m) {
             let g = c[1].to_lowercase();
             let el = match g.as_str() { "ignited" | "burning" => "fire", "chilled" => "cold", "shocked" => "lightning", _ => "chaos" };
             let r = res(el);
-            (if r < 50.0 { Tone::Orange } else { Tone::Yellow }, format!("{} ground — keep moving (your {el} resistance: {r:.0}%).", cap(&g)))
+            (if r < 50.0 { Tone::Orange } else { Tone::Yellow }, format!("{} ground. Keep moving, your {el} resistance is {r:.0}%.", cap(&g)))
         } else if t.contains("freeze") || t.contains("chill") {
-            if has_charm("Thawing Charm") { (Tone::Green, "Your Thawing Charm breaks freezes.".into()) } else { (Tone::Orange, "Freezes lock you in place — a Thawing Charm helps.".into()) }
+            if has_charm("Thawing Charm") { (Tone::Green, "Your Thawing Charm breaks freezes.".into()) } else { (Tone::Orange, "Freezes lock you in place. A Thawing Charm helps.".into()) }
         } else if t.contains("stun") || t.contains("heavy stun") {
-            if has_charm("Stone Charm") { (Tone::Green, "Your Stone Charm covers stuns.".into()) } else { (Tone::Yellow, "More stuns — a Stone Charm helps.".into()) }
+            if has_charm("Stone Charm") { (Tone::Green, "Your Stone Charm covers stuns.".into()) } else { (Tone::Yellow, "More stuns. A Stone Charm helps.".into()) }
         } else if t.contains("poison") || (t.contains("chaos") && t.starts_with("monsters")) {
             let r = res("chaos");
-            (if r < 0.0 { Tone::Orange } else { Tone::Yellow }, format!("Chaos / poison damage — your chaos resistance is {r:.0}%."))
+            (if r < 0.0 { Tone::Orange } else { Tone::Yellow }, format!("Chaos and poison damage. Your chaos resistance is {r:.0}%."))
         } else if AILMENT.is_match(m) && t.starts_with("monsters") {
             (Tone::Yellow, "More ailments on you.".into())
         } else if t.contains("additional projectile") || t.contains("attack speed") || t.contains("cast speed") || t.contains("movement speed") && t.starts_with("monsters") {
-            (Tone::Yellow, "Faster, denser attacks — harder to dodge.".into())
+            (Tone::Yellow, "Faster attacks, harder to dodge.".into())
         } else if t.contains("armour") || t.contains("evasion") || t.contains("energy shield") || t.contains("life") && t.starts_with("monsters") || t.contains("resistance") && t.starts_with("monsters") {
-            (Tone::Gray, "Tankier monsters — slower clears.".into())
+            (Tone::Gray, "Tougher monsters, so it takes longer.".into())
         } else if t.contains("players") && (t.contains("less") || t.contains("reduced")) {
             (Tone::Yellow, "Weakens you a bit.".into())
         } else {
@@ -185,7 +185,7 @@ pub fn assess(w: Waystone, s: &Stats, level: f64, charms: &[String]) -> WayRepor
     match reds {
         0 if oranges == 0 => summary.push("Nothing here targets your weak spots.".into()),
         0 => summary.push(format!("{oranges} mod{} to respect.", if oranges == 1 { "" } else { "s" })),
-        n => summary.push(format!("{n} mod{} hit{} your weak spots — fix them first or skip it.", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" })),
+        n => summary.push(format!("{n} of its mods hit{} your weak spots. Fix them first, or skip it.", if n == 1 { "s" } else { "" })),
     }
     WayReport { way: w, verdict: verdict.into(), tone, summary: summary.join(" "), area_level, risks }
 }

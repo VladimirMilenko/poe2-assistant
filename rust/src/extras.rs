@@ -88,7 +88,7 @@ pub fn respec_plan(a: &Analysis, misc: &Misc) -> Option<RespecPlan> {
     let (branches, _) = refund_plan(a);
     let steps: Vec<RespecStep> = branches
         .into_iter()
-        .filter(|b| b.loss.value < 0.02)
+        .filter(|b| b.give_back())
         .map(|b| {
             let na = b.ids.iter().filter(|i| asc.contains(i)).count();
             let n = b.points - na;
@@ -121,10 +121,19 @@ pub fn respec_plan(a: &Analysis, misc: &Misc) -> Option<RespecPlan> {
 
 // ───────── synced character (account JSON) ─────────
 
-pub fn character_json() -> Option<Value> {
-    let c = crate::config::stored_character()?;
-    let v: Value = serde_json::from_str(&c.json).ok()?;
-    Some(if v["character"].is_object() { v["character"].clone() } else { v })
+/// The synced character. Read again only when the file changes: pages ask for it in every frame.
+pub fn character_json() -> Option<std::sync::Arc<Value>> {
+    type Read = (std::time::SystemTime, u64, Option<std::sync::Arc<Value>>);
+    static LAST: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
+    let m = std::fs::metadata(crate::paths::state_dir().join("character.json")).ok()?;
+    let is = (m.modified().ok()?, m.len());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, v)) = last.as_ref().filter(|l| (l.0, l.1) == is) {
+        return v.clone();
+    }
+    let v = crate::config::stored_character().and_then(|c| serde_json::from_str::<Value>(&c.json).ok()).map(|mut v| std::sync::Arc::new(if v["character"].is_object() { v["character"].take() } else { v }));
+    *last = Some((is.0, is.1, v.clone()));
+    v
 }
 
 fn clean(s: &str) -> String {
@@ -206,6 +215,14 @@ pub fn backpack_items() -> Vec<String> {
     ["inventory", "rucksack"].iter().flat_map(|k| ch[*k].as_array().cloned().unwrap_or_default()).filter(|it| it["inventoryId"].as_str().map_or(true, |i| i == "MainInventory" || i == "Rucksack" || i.is_empty())).filter_map(|it| api_item_text(&it)).collect()
 }
 
+/// What the seller asks, when the text was copied from a trade listing ("Note: ~b/o 30 divine" → "30 divine"). Such an item
+/// isn't yours. (Or it's in your own shop, and then you don't mean to wear it either.)
+pub fn asking_price(raw: &str) -> Option<String> {
+    let note = raw.lines().find_map(|l| l.trim().strip_prefix("Note:"))?.trim();
+    let p = ["~b/o", "~price"].iter().find_map(|k| note.strip_prefix(k))?.trim();
+    (!p.is_empty()).then(|| p.to_string())
+}
+
 /// Several pasted items → one text each (each Ctrl+C copy starts with "Item Class:" or "Rarity:").
 pub fn split_items(text: &str) -> Vec<String> {
     let text = text.replace('\r', "");
@@ -226,6 +243,29 @@ pub fn split_items(text: &str) -> Vec<String> {
     }
     out.retain(|t| crate::service::looks_like_item(t));
     out
+}
+
+/// What's on an item you wear, as rolled (Path of Building only knows the range of each stat): (kind, text).
+pub fn worn_lines(name: &str) -> Option<Vec<(String, String)>> {
+    let ch = character_json()?;
+    let it = ch["equipment"].as_array()?.iter().find(|i| [&i["name"], &i["typeLine"]].iter().any(|n| n.as_str().map_or(false, |n| !n.is_empty() && clean(n) == name)))?.clone();
+    let mut out = vec![];
+    for (kind, keys) in [("explicit", &["fracturedMods", "explicitMods", "desecratedMods"][..]), ("implicit", &["implicitMods"][..]), ("enchant", &["enchantMods"][..]), ("rune", &["runeMods"][..])] {
+        out.extend(keys.iter().flat_map(|k| mods(&it, k)).map(|t| (kind.to_string(), t.replace('\n', " "))));
+    }
+    (!out.is_empty()).then_some(out)
+}
+/// `text` with a range, as it was rolled on the item you wear.
+pub fn rolled(text: &str, worn: &[(String, String)]) -> Option<String> {
+    let bare = |t: &str| t.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect::<String>();
+    worn.iter().find(|w| bare(&w.1) == bare(text)).map(|w| w.1.clone())
+}
+
+/// The name line of a copied item, for when nothing else could be read.
+pub fn item_title(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let after = lines.iter().position(|l| l.starts_with("Rarity:")).map_or(0, |i| i + 1);
+    lines.iter().skip(after).find(|l| !l.starts_with("---") && !l.starts_with("Item Class:")).map(|l| l.chars().take(80).collect()).unwrap_or_else(|| "This item".into())
 }
 
 // ───────── charms and flasks ─────────
@@ -295,7 +335,7 @@ pub fn utility_advice(a: &Analysis, misc: &Misc, campaign_slots: usize) -> Optio
         .filter(|(n, _)| !have.contains(n))
         .filter_map(|(n, why)| {
             let b = misc.base(n)?;
-            (b.req <= level).then(|| (n.to_string(), format!("{} — {}", b.buff_text(), b.implicit.clone().unwrap_or_default().to_lowercase()), why))
+            (b.req <= level).then(|| (n.to_string(), format!("{}, {}", b.buff_text(), b.implicit.clone().unwrap_or_default().to_lowercase()), why))
         })
         .take(3)
         .collect();
@@ -317,6 +357,52 @@ pub fn utility_advice(a: &Analysis, misc: &Misc, campaign_slots: usize) -> Optio
         }
     }
     Some(UtilityAdvice { flasks, charms, charm_slots, belt_slots, suggest, flask_upgrades })
+}
+
+/// A flask or charm that was checked. Damage and tankiness don't change with them, so flasks are compared by how much they
+/// give back; charms can't be measured (`kind` None). None when it's neither.
+pub struct FlaskCheck {
+    pub kind: Option<crate::assess::VerdictKind>,
+    pub line: String,
+    /// how much more (or less) it gives back: (83.0, "mana")
+    pub change: Option<(f64, &'static str)>,
+}
+impl FlaskCheck {
+    /// As stored for the lists: "mana +83%"
+    pub fn impact(&self) -> String {
+        self.change.map(|(p, what)| format!("{what} {}%", crate::assess::signed(p, 0))).unwrap_or_else(|| "no real change".into())
+    }
+}
+pub fn flask_check(item: &crate::model::ItemSummary, level: f64, misc: Option<&Misc>) -> Option<FlaskCheck> {
+    use crate::assess::VerdictKind as V;
+    let base = item.base_name.as_str();
+    if item.ty == "Charm" || base.ends_with("Charm") {
+        let does = misc.and_then(|m| m.base(base)).map(|b| b.buff_text()).filter(|t| !t.is_empty());
+        let line = does.map(|t| format!("It works by itself: {t}. The app can't measure charms, so go by what you need.")).unwrap_or_else(|| "Charms work by themselves. The app can't measure them, so go by what you need.".into());
+        return Some(FlaskCheck { kind: None, line, change: None });
+    }
+    if item.ty != "Flask" && !base.ends_with("Flask") {
+        return None;
+    }
+    let kind = if base.contains("Mana") { "mana" } else { "life" };
+    let amount = |b: &str| misc.and_then(|m| m.base(b)).and_then(|b| if kind == "mana" { b.mana } else { b.life });
+    let worn = character_json().and_then(|ch| {
+        ch["equipment"].as_array()?.iter().filter(|i| i["inventoryId"] == "Flask").filter_map(|i| i["baseType"].as_str()).find(|b| b.to_lowercase().contains(&format!("{kind} flask"))).map(String::from)
+    });
+    let (Some(new), Some(have)) = (amount(base), worn.as_deref().and_then(amount)) else {
+        return Some(FlaskCheck { kind: None, line: "Flasks can't be compared yet. Connect your account in Setup and the app knows which ones you carry.".into(), change: None });
+    };
+    let worn = worn.unwrap_or_default();
+    let both = format!("A {base} gives back {} {kind}, your {worn} {}.", new.round(), have.round());
+    let what = kind;
+    let (kind, line) = if new > have * 1.05 {
+        if item.req.level > level { (V::KeepForLater, format!("{both} You need level {} for it.", item.req.level)) } else { (V::Upgrade, both) }
+    } else if new < have * 0.95 {
+        (V::Downgrade, both)
+    } else {
+        (V::Sidegrade, format!("It gives back as much {kind} as yours. Only the extra stats differ."))
+    };
+    Some(FlaskCheck { kind: Some(kind), line, change: (kind != V::Sidegrade).then(|| ((new / have - 1.0) * 100.0, what)) })
 }
 
 // ───────── weapon swap ─────────
@@ -421,9 +507,9 @@ pub fn xp_per_hour(samples: &[(i64, f64)], now: i64, window_ms: i64) -> Option<f
 pub fn level_gap(level: f64, area_level: u32) -> Option<(String, crate::assess::Tone)> {
     let gap = area_level as f64 - level;
     if gap >= 3.0 {
-        Some((format!("You're {} levels under this area — monsters hit harder and are harder to hit. Level up a little before pushing on.", gap.round()), crate::assess::Tone::Orange))
+        Some((format!("You're {} levels under this area. Monsters hit harder here. Level up a little before you go on.", gap.round()), crate::assess::Tone::Orange))
     } else if gap <= -(3.0 + (level / 16.0).floor()) {
-        Some((format!("You're {} levels over this area — experience drops off; move on to the next zone.", (-gap).round()), crate::assess::Tone::Yellow))
+        Some((format!("You're {} levels over this area, so it gives little experience. Move on to the next zone.", (-gap).round()), crate::assess::Tone::Yellow))
     } else {
         None
     }
@@ -442,7 +528,7 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
     let mut out = vec![];
     let s = &a.you().state.stats;
     let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().filter(|e| s.g(&format!("{e}Resist")) < 75.0).map(|e| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
-    out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { "Capped at 75% for this act.".into() } else { format!("Below 75%: {} — boss hits of that element hurt most.", low.join(", ")) } });
+    out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { "At the 75% limit for this act.".into() } else { format!("Below 75%: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
     let hits: Vec<(&str, f64)> = [("physical", "PhysicalMaximumHitTaken"), ("fire", "FireMaximumHitTaken"), ("cold", "ColdMaximumHitTaken"), ("lightning", "LightningMaximumHitTaken"), ("chaos", "ChaosMaximumHitTaken")]
         .iter()
         .map(|(n, k)| (*n, s.g(k)))
@@ -451,26 +537,35 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
     if let Some(min) = hits.iter().min_by(|x, y| x.1.partial_cmp(&y.1).unwrap()) {
         let max = hits.iter().map(|x| x.1).fold(0.0, f64::max);
         let ok = min.1 >= max * 0.6;
-        out.push(PrepCheck { ok, label: "Biggest hit", text: format!("You survive a {} hit of up to {}{}.", min.0, min.1.round(), if ok { "" } else { " — your weak spot; dodge-roll the big telegraphed slams" }) });
+        out.push(PrepCheck { ok, label: "Biggest hit", text: format!("You survive a {} hit of up to {}{}.", min.0, min.1.round(), if ok { "" } else { ", your weak spot. Roll away from the big slams" }) });
     }
     let life = s.g("Life");
-    out.push(PrepCheck { ok: life >= 8.0 * a.level() + 100.0, label: "Life", text: format!("{} life{}", life.round(), if life < 8.0 * a.level() + 100.0 { " — low for your level; life on gear and the tree first" } else { "" }) });
+    out.push(PrepCheck { ok: life >= 8.0 * a.level() + 100.0, label: "Life", text: format!("{} life{}.", life.round(), if life < 8.0 * a.level() + 100.0 { ", low for your level. Look for life on gear and on the tree" } else { "" }) });
     if let Some(u) = util {
         let has = |n: &str| u.charms.iter().any(|c| c.base == n);
         let life_flask = u.flasks.iter().any(|f| f.base.contains("Life"));
-        out.push(PrepCheck { ok: life_flask, label: "Life flask", text: if life_flask { "Equipped — refill at a checkpoint before the fight.".into() } else { "No life flask equipped.".into() } });
+        out.push(PrepCheck { ok: life_flask, label: "Life flask", text: if life_flask { "You have one. Refill it at a checkpoint before the fight.".into() } else { "No life flask equipped.".into() } });
         let guards: Vec<&str> = ["Stone Charm", "Thawing Charm"].into_iter().filter(|n| !has(n)).collect();
-        out.push(PrepCheck { ok: guards.is_empty(), label: "Stun / freeze", text: if guards.is_empty() { "Protected by charms.".into() } else { format!("Consider {} — bosses stun and freeze.", crate::assess::list(&guards.iter().map(|g| g.to_string()).collect::<Vec<_>>())) } });
+        out.push(PrepCheck { ok: guards.is_empty(), label: "Stun and freeze", text: if guards.is_empty() { "Protected by charms.".into() } else { format!("Bosses stun and freeze. Worth carrying: {}.", crate::assess::list(&guards.iter().map(|g| g.to_string()).collect::<Vec<_>>())) } });
     }
-    let dps = crate::combat::dps_of(s);
-    if dps > 0.0 {
-        out.push(PrepCheck { ok: true, label: "Damage", text: format!("{} DPS on your main skill — the Combat tab shows boss damage.", crate::assess::fmt_num(Some(dps), 0)) });
+    let n = |x: f64| crate::assess::fmt_num(Some(x), 0);
+    let boss = a.combat.as_ref().map_or(0.0, |c| crate::combat::dps_of(&c.boss));
+    match a.combat.as_ref().and_then(crate::combat::boss_drop) {
+        Some((packs, boss)) => out.push(PrepCheck { ok: false, label: "Damage", text: format!("{} damage a second on a boss, against {} on packs. Expect a long fight.", n(boss), n(packs)) }),
+        None if boss > 0.0 => out.push(PrepCheck { ok: true, label: "Damage", text: format!("{} damage a second on a boss.", n(boss)) }),
+        None => {}
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asking_prices() {
+        assert_eq!(super::asking_price("Rarity: Rare\nGale Core\n--------\nNote: ~b/o 30 divine\n").as_deref(), Some("30 divine"));
+        assert_eq!(super::asking_price("Rarity: Rare\nGale Core\nNote: for my alt"), None);
+        assert_eq!(super::asking_price("Rarity: Rare\nGale Core"), None);
+    }
     use super::*;
     #[test]
     fn act_from_area_code() {
@@ -498,6 +593,17 @@ mod tests {
         assert_eq!(t[1].minutes, 30.0);
         let xp = xp_per_hour(&[(0, 1000.0), (10 * 60_000, 2000.0), (60 * 60_000, 2500.0)], 60 * 60_000, 2 * 3_600_000).unwrap();
         assert_eq!(xp.round(), 6000.0); // the 50-minute gap is a break
+    }
+    #[test]
+    fn names_an_unreadable_item() {
+        assert_eq!(item_title("Item Class: Crossbows\nRarity: Rare\nCatastrophe Thunderbringer\nBase\n--------\n"), "Catastrophe Thunderbringer");
+        assert_eq!(item_title("--------"), "This item");
+    }
+    #[test]
+    fn worn_rolls_replace_ranges() {
+        let worn = vec![("explicit".to_string(), "16% increased Reload speed".to_string())];
+        assert_eq!(rolled("(15-25)% increased Reload speed", &worn).as_deref(), Some("16% increased Reload speed"));
+        assert_eq!(rolled("+5% to Critical Hit Chance", &worn), None);
     }
     #[test]
     fn api_item_to_text() {

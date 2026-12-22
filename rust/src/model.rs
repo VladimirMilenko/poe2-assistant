@@ -187,6 +187,9 @@ pub struct Gem {
     pub max_level: Option<f64>,
     #[serde(default, deserialize_with = "de_opt_num")]
     pub req_level: Option<f64>,
+    /// character level from which the skill can be had at all (a finished build has its gems at level 20)
+    #[serde(default, deserialize_with = "de_opt_num")]
+    pub min_level: Option<f64>,
 }
 impl Gem {
     pub fn can_level(&self) -> bool {
@@ -214,6 +217,10 @@ pub struct Group {
 impl Group {
     pub fn active(&self) -> Option<&Gem> {
         self.gems.iter().find(|g| !g.support && !g.name.is_empty())
+    }
+    /// Skill gems that can be higher now. A skill that comes with an item has no gem to level.
+    pub fn to_level(&self) -> impl Iterator<Item = &Gem> {
+        self.gems.iter().filter(|x| !self.from_item && x.can_level())
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -264,6 +271,9 @@ pub struct Details {
     pub counts: Counts,
     #[serde(default, deserialize_with = "de_map")]
     pub items: BTreeMap<String, DetailItem>,
+    /// what asks for the most of an attribute: "Int" → "Spark"
+    #[serde(default, deserialize_with = "de_map")]
+    pub needs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -338,6 +348,9 @@ pub struct SlotEval {
     pub empty: Stats,
     #[serde(default, deserialize_with = "de_opt_stats")]
     pub ideal: Option<Stats>,
+    /// with each of the other items asked for (`false` = PoB can't read it)
+    #[serde(default, skip_serializing, deserialize_with = "de_eval_results")]
+    pub tries: Vec<Option<Stats>>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SlotEvals {

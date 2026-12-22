@@ -25,16 +25,234 @@ local function pick(out)
 	local t = {}
 	if not out then return t end
 	for _, k in ipairs(OUT_KEYS) do if finite(out[k]) then t[k] = out[k] end end
+	-- A minion skill: PoB keeps what the minion does apart (for one minion), and the player's own damage is zero or little.
+	local m = out.Minion
+	if m and finite(m.CombinedDPS) and m.CombinedDPS > (t.CombinedDPS or 0) then
+		for _, k in ipairs({ "CombinedDPS", "TotalDPS", "TotalDot" }) do t[k] = finite(m[k]) and m[k] or nil end
+		t.MinionDPS = m.CombinedDPS -- (these numbers are a minion's)
+	end
 	return t
 end
 
--- Same steps as BuildClass:OnFrame when buildFlag is set, without depending on UI frames/popups.
+-- ───────── speed ─────────
+-- PoB recalculates everything its window could show: a cost check of every other skill (~85% of the time), a second pass
+-- for the breakdown page, a calculator for tooltips. The numbers this file reports come from the first pass alone, so the
+-- rest is left out here. Nothing in PoB's files changes; Bridge.selfCheck compares against PoB's untouched calculation.
+local plain = false -- true: PoB's own code runs untouched (selfCheck)
+
+-- PoB compiles its calculation modules again for every new build. Same file, same code: keep the compiled chunk, which
+-- also keeps LuaJIT's machine code for it.
+local loadModule, chunks = LoadModule, {}
+local hookCalcs
+function LoadModule(name, ...)
+	if not name:match("^Modules/") then return loadModule(name, ...) end
+	local f = chunks[name]
+	if not f then
+		local err
+		f, err = loadfile(name:match("%.lua") and name or name .. ".lua")
+		if not f then error("LoadModule() error loading '" .. name .. "': " .. err) end
+		chunks[name] = f
+	end
+	if name == "Modules/Calcs" then return hookCalcs(f(...)) end
+	return f(...)
+end
+
+local function anyFullDPS()
+	for _, g in ipairs(build.skillsTab.socketGroupList) do if g.includeInFullDPS then return true end end
+	return false
+end
+
+local hooked = setmetatable({}, { __mode = "k" })
+local pobMisc -- PoB's getMiscCalculator, unhooked
+function hookCalcs(calcs)
+	if hooked[calcs.buildOutput] then return calcs end
+	local buildOutput, buildActiveSkill, calcFullDPS = calcs.buildOutput, calcs.buildActiveSkill, calcs.calcFullDPS
+	local perform = calcs.perform
+	pobMisc = calcs.getMiscCalculator
+	local costPass = false
+	function calcs.buildOutput(b, mode)
+		if plain or b ~= build then return buildOutput(b, mode) end
+		if mode == "CALCS" then return b.calcsTab.mainEnv end -- breakdown page
+		costPass = mode == "MAIN"
+		local ok, env = pcall(buildOutput, b, mode)
+		costPass = false
+		if not ok then error(env, 0) end
+		return env
+	end
+	hooked[calcs.buildOutput] = true
+	-- calls without `limited` come from the cost check of every skill; triggers pass it and are needed
+	function calcs.buildActiveSkill(env, mode, skill, uuid, limited)
+		if costPass and mode == "MAIN" and limited == nil then return end
+		return buildActiveSkill(env, mode, skill, uuid, limited)
+	end
+	function calcs.calcFullDPS(b, mode, override, specEnv)
+		if plain or b ~= build or anyFullDPS() then return calcFullDPS(b, mode, override, specEnv) end
+		return { combinedDPS = 0, TotalDotDPS = 0, skills = {} } -- no skill is marked for it: always zero
+	end
+	if not hooked[perform] then
+		function calcs.perform(env, skipEHP)
+			if not plain and env.build == build then env.buildBreakdown = false end
+			return perform(env, skipEHP)
+		end
+		hooked[calcs.perform] = true
+	end
+	-- the hypothetical calculator is made when something asks for it (miscCalc)
+	function calcs.getMiscCalculator(b)
+		if plain or b ~= build then return pobMisc(b) end
+	end
+	return calcs
+end
+hookCalcs(build.calcsTab.calcs)
+
+-- PoB saves every build it closes to a temporary file when it runs from its source folder.
+main.disableDevAutoSave = true
+
+-- PoB shows an error in its window and carries on with the previous build; here the call has to fail instead.
+local function orFail(open)
+	return function(...)
+		launch.promptMsg = nil
+		open(...)
+		local msg = launch.promptMsg
+		launch.promptMsg = nil
+		if msg then error("Path of Building could not open this build: " .. (msg:gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", ""):match("Error:%s*([^\n]+)") or msg), 0) end
+	end
+end
+newBuild, loadBuildFromXML = orFail(newBuild), orFail(loadBuildFromXML)
+
+-- The unique item database, read name by name when PoB looks one up (boot.lua skips loading all of it at start).
+if main.uniqueDB and not next(main.uniqueDB.list) then
+	local byTitle
+	setmetatable(main.uniqueDB.list, { __index = function(list, name)
+		if type(name) ~= "string" then return nil end
+		if not byTitle then
+			byTitle = {}
+			for _, group in pairs(data.uniques) do
+				for _, raw in pairs(group) do
+					local title = raw:match("^%s*([^\r\n]+)")
+					if title then
+						byTitle[title] = byTitle[title] or {}
+						table.insert(byTitle[title], raw)
+					end
+				end
+			end
+		end
+		local from = 1
+		while true do
+			local cut = name:find(", ", from, true)
+			if not cut then return nil end
+			local raws = byTitle[name:sub(1, cut - 1)]
+			if raws then
+				byTitle[name:sub(1, cut - 1)] = nil -- once; also stops the item from looking itself up
+				for _, raw in ipairs(raws) do
+					local item = new("Item"):Item(raw, "UNIQUE", true)
+					if item.base then
+						itemLib.addRuneforgingBaseVariants(item)
+						rawset(list, item.name, item)
+					end
+				end
+				return rawget(list, name)
+			end
+			from = cut + 1
+		end
+	end })
+end
+
+-- Undo history and gem edit boxes belong to PoB's window; both cost time on every pasted skill group.
+local quietTab
+local gemByName = {}
+local function quietUI()
+	local st = build.skillsTab
+	if quietTab == st then return end
+	quietTab = st
+	local function nothing() end
+	st.AddUndoState, build.itemsTab.AddUndoState, build.configTab.AddUndoState = nothing, nothing, nothing
+	function st:SetDisplayGroup(group)
+		self.displayGroup = group
+		if group then self:ProcessSocketGroup(group) end
+	end
+	local find = st.FindSkillGem
+	function st:FindSkillGem(name) -- tries five patterns on every gem in the game
+		local hit = gemByName[name]
+		if hit then return nil, hit end
+		local err, gem = find(self, name)
+		gemByName[name] = gem
+		return err, gem
+	end
+end
+
+-- PoB's calculator for hypotheticals on the current character: calcFunc(override) → stats, and the stats as they are.
+-- Call it before changing anything temporarily: it is built from the state at that moment.
+local function miscCalc()
+	local ct = build.calcsTab
+	if not ct.miscCalculator[1] then ct.miscCalculator = { pobMisc(build) } end
+	return ct.miscCalculator[1], ct.miscCalculator[2]
+end
+
+-- true: a temporary change left its marks on the skill groups (PoB notes there what each gem does). Bridge.call brings them up to date for whoever needs
+-- them, so a row of measurements pays for that once.
+local stale = false
+
+-- Everything PoB derives from the build (mainEnv, mainOutput, skills granted by items and passives, …), brought up to date.
 local function recalc()
 	wipeGlobalCache()
 	build.outputRevision = build.outputRevision + 1
 	build.buildFlag = false
 	build.calcsTab:BuildOutput()
-	build.configTab.calcFunc, build.configTab.calcBase = build.calcsTab:GetMiscCalculator()
+	build.configTab.calcFunc, build.configTab.calcBase = nil, nil
+	stale = false
+end
+
+-- Just the numbers, for the build as it is now (same calculation as recalc). mainEnv / mainOutput stay as they were.
+local function quick()
+	local ct = build.calcsTab
+	local prevEnv, prevOut = ct.mainEnv, ct.mainOutput
+	local ok, out = pcall(function()
+		wipeGlobalCache()
+		build.outputRevision = build.outputRevision + 1
+		local env, playerDB, enemyDB, minionDB = ct.calcs.initEnv(build, "MAIN")
+		ct.calcs.perform(env)
+		local full = ct.calcs.calcFullDPS(build, "CALCULATOR", {}, { cachedPlayerDB = playerDB, cachedEnemyDB = enemyDB, cachedMinionDB = minionDB })
+		local o = env.player.output
+		o.SkillDPS, o.FullDPS, o.FullDotDPS = full.skills, full.combinedDPS, full.TotalDotDPS
+		ct.mainEnv, ct.mainOutput = env, o
+		local charms = build.itemsTab:ReconcileCharmSlots(o.CharmLimit)
+		if build.skillsTab:ReconcileSocketGroupWeaponSets(env) or charms then return nil end
+		return pick(o)
+	end)
+	if not ok or not out then -- a skill had to change weapon sets, or this PoB version works differently: the long way
+		recalc()
+		out = pick(ct.mainOutput)
+	end
+	ct.mainEnv, ct.mainOutput = prevEnv, prevOut
+	stale = true
+	return out
+end
+
+local ATTRS = { "Str", "Dex", "Int" }
+-- An item's own attributes don't help to put it on, but PoB counts them. If the rest of the character has too little for the item
+-- put into `slotName`, its stats `t` say so: Needs<attribute> and Without<attribute> (what there is without the item).
+local function checkWearable(t, out, slotName, item)
+	local modDB = build.calcsTab.mainEnv.modDB
+	for _, attr in ipairs(ATTRS) do
+		local need = out[attr .. "RequirementsOn" .. slotName] or 0
+		if need > 0 and (out["Req" .. attr] or 0) > 0 then -- (0: something lets the character ignore requirements)
+			local own = 0
+			for _, m in ipairs(item.modList or item.slotModList and item.slotModList[1] or {}) do
+				if m.name == attr and m.type == "BASE" and type(m.value) == "number" then own = own + m.value end
+			end
+			local have = (out[attr] or 0) - math.floor(own * (1 + modDB:Sum("INC", nil, attr) / 100) + 0.5)
+			if need - have > (t["Needs" .. attr] or 0) - (t["Without" .. attr] or 0) then
+				t["Needs" .. attr], t["Without" .. attr] = need, have
+			end
+		end
+	end
+	return t
+end
+
+-- PoB says "Focus" for a focus, which isn't a slot.
+local function primarySlot(item)
+	local slotName = item:GetPrimarySlot()
+	return slotName == "Focus" and "Weapon 2" or slotName
 end
 
 local function itemSummary(item)
@@ -46,7 +264,7 @@ local function itemSummary(item)
 	local req = item.requirements or {}
 	return {
 		name = item.name, title = item.title, baseName = item.baseName, type = item.type, rarity = item.rarity,
-		primarySlot = item.GetPrimarySlot and item:GetPrimarySlot() or nil,
+		primarySlot = item.GetPrimarySlot and primarySlot(item) or nil,
 		req = { level = req.level or 0, str = req.strMod or req.str or 0, dex = req.dexMod or req.dex or 0, int = req.intMod or req.int or 0 },
 		lines = lines,
 	}
@@ -55,6 +273,20 @@ end
 local function newItem(raw)
 	local item = new("Item"):Item((raw:gsub("\r", "")))
 	if not item.base then return nil, "Path of Building could not recognise this item's base type." end
+	return item
+end
+
+-- Items that are only tried on, never put into the build: reading one takes as long as calculating with it, and the same
+-- ones are tried again and again. `use` keeps apart copies that may be worn at the same time (one per slot).
+local triedOn, triedCount = {}, 0
+local function tryItem(raw, use, make)
+	local key = (use or "") .. "\0" .. raw
+	local hit = triedOn[key]
+	if hit then return hit end
+	local item, err = (make or newItem)(raw)
+	if not item then return nil, err end
+	if triedCount >= 400 then triedOn, triedCount = {}, 0 end
+	triedOn[key], triedCount = item, triedCount + 1
 	return item
 end
 
@@ -110,8 +342,9 @@ function Bridge.equip(a)
 			if slot and slot.selItemId ~= 0 and not a.items[slotName] then slot:SetSelItemId(0) end
 		end
 	end
-	for slotName, raw in pairs(a.items or {}) do
-		if MAIN[slotName] then
+	for _, slotName in ipairs(MAIN_SLOTS) do
+		local raw = (a.items or {})[slotName]
+		if raw then
 			local item, err = newItem(raw)
 			if item then
 				itemsTab:AddItem(item, true)
@@ -130,22 +363,22 @@ end
 
 -- PoB's own item comparison: stats of the whole character with the item swapped in.
 function Bridge.compare(a)
-	local item, err = newItem(a.raw)
+	local item, err = tryItem(a.raw)
 	if not item then return { error = err } end
 	local itemsTab = build.itemsTab
 	local slots = {}
 	if a.slot then slots = { a.slot }
 	else
-		local primary = item:GetPrimarySlot()
+		local primary = primarySlot(item)
 		if primary == "Ring 1" then slots = { "Ring 1", "Ring 2" } else slots = { primary } end
 	end
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local results = {}
 	for _, slotName in ipairs(slots) do
 		local valid = itemsTab:IsItemValidForSlot(item, slotName)
 		local out = calcFunc({ repSlotName = slotName, repItem = item })
 		local cur = itemsTab.slots[slotName] and itemsTab.items[itemsTab.slots[slotName].selItemId]
-		results[#results + 1] = { slot = slotName, valid = valid, stats = pick(out), current = itemSummary(cur) }
+		results[#results + 1] = { slot = slotName, valid = valid, stats = checkWearable(pick(out), out, slotName, item), current = itemSummary(cur) }
 	end
 	return { item = itemSummary(item), base = pick(baseOut), results = results }
 end
@@ -162,7 +395,7 @@ local function skillNames(item)
 end
 function Bridge.uniqueMods()
 	local itemsTab = build.itemsTab
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), slots = {} }
 	for _, slotName in ipairs(MAIN_SLOTS) do
 		local slot = itemsTab.slots[slotName]
@@ -171,8 +404,8 @@ function Bridge.uniqueMods()
 			local had = skillNames(cur)
 			local mods = {}
 			for i, l in ipairs(cur.explicitModLines or {}) do
-				local ok, copy = pcall(function()
-					local c = new("Item"):Item(cur:BuildRaw())
+				local ok, copy = pcall(tryItem, cur:BuildRaw(), "without" .. i, function(raw)
+					local c = new("Item"):Item(raw)
 					table.remove(c.explicitModLines, i)
 					c:BuildAndParseRaw()
 					return c
@@ -192,17 +425,22 @@ function Bridge.uniqueMods()
 end
 
 -- For each slot: stats with the current item, with the slot empty, and with an "ideal" item (optional).
--- a.slots = { [slotName] = { ideal = rawText|nil } }
+-- a.slots = { [slotName] = { ideal = rawText|nil, tries = { rawText, ... }|nil } }; tries: other items for the slot, stats in the same order
 function Bridge.evaluateSlots(a)
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), slots = {} }
 	for slotName, spec in pairs(a.slots or {}) do
 		if MAIN[slotName] then
-			local entry = { empty = pick(calcFunc({ repSlotName = slotName })) }
-			if spec.ideal then
-				local item = newItem(spec.ideal)
-				if item then entry.ideal = pick(calcFunc({ repSlotName = slotName, repItem = item })) end
+			local entry = { empty = pick(calcFunc({ repSlotName = slotName })), tries = spec.tries and {} or nil }
+			local function with(raw)
+				local item = tryItem(raw)
+				-- (no off-hand next to a two-hander)
+				if not item or not build.itemsTab:IsItemValidForSlot(item, slotName) then return false end
+				local out = calcFunc({ repSlotName = slotName, repItem = item })
+				return checkWearable(pick(out), out, slotName, item)
 			end
+			if spec.ideal then entry.ideal = with(spec.ideal) end
+			for i, raw in ipairs(spec.tries or {}) do entry.tries[i] = with(raw) end
 			res.slots[slotName] = entry
 		end
 	end
@@ -234,6 +472,8 @@ function Bridge.details()
 				support = (ge and ge.support) and true or false,
 				maxLevel = maxGemLevel(gi.gemData, build.characterLevel),
 				reqLevel = lvlInfo and lvlInfo.levelRequirement or 0, -- character level needed for this gem at this level/tier
+				-- character level the skill exists from: it is cut from an uncut gem of at least its tier
+				minLevel = ge and not ge.support and ge.levels and (ge.levels[math.max(gi.gemData.Tier or 1, 1)] or {}).levelRequirement or 0,
 			}
 		end
 		groups[#groups + 1] = { index = i, label = g.label, enabled = g.enabled ~= false, slot = g.slot, gems = gems, main = (i == build.mainSocketGroup),
@@ -260,25 +500,34 @@ function Bridge.details()
 		local item = slot and build.itemsTab.items[slot.selItemId]
 		if item then items[slotName] = { raw = item:BuildRaw(), summary = itemSummary(item) } end
 	end
-	return { level = build.characterLevel, groups = groups, mainSocketGroup = build.mainSocketGroup, nodes = nodes, nodeIds = ids, counts = counts, items = items }
+	-- what asks for the most of each attribute
+	local needs = {}
+	for _, attr in ipairs(ATTRS) do
+		local by = build.calcsTab.mainOutput["Req" .. attr .. "Item"]
+		if by then needs[attr] = by.sourceItem and (by.sourceItem.title or by.sourceItem.name) or by.sourceGem and by.sourceGem.nameSpec or "Your support gems" end
+	end
+	table.sort(ids)
+	table.sort(nodes, function(x, y) return x.id < y.id end)
+	return { needs = needs, level = build.characterLevel, groups = groups, mainSocketGroup = build.mainSocketGroup, nodes = nodes, nodeIds = ids, counts = counts, items = items }
 end
 
 -- Stats if the given passive nodes were added (or removed), one calculation per node.
 -- a = { add = {ids...}, remove = {ids...} }
 function Bridge.nodeImpact(a)
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), add = {}, remove = {}, path = {}, pathStats = {}, pathIds = {} }
 	for _, id in ipairs(a.add or {}) do
 		local node = build.spec.nodes[tonumber(id)] or build.spec.nodes[id]
 		if node then
-			res.add[tostring(id)] = pick(calcFunc({ addNodes = { [node] = true } }))
+			local alone = pick(calcFunc({ addNodes = { [node] = true } }))
+			res.add[tostring(id)] = alone
 			-- realistic cost: allocate the whole path from your current tree to this node
 			if node.path and #node.path > 0 then
 				local set, ids = {}, {}
 				for _, pn in ipairs(node.path) do set[pn] = true; ids[#ids + 1] = pn.id end
 				res.path[tostring(id)] = #node.path
 				res.pathIds[tostring(id)] = ids
-				res.pathStats[tostring(id)] = pick(calcFunc({ addNodes = set }))
+				res.pathStats[tostring(id)] = #node.path == 1 and set[node] and alone or pick(calcFunc({ addNodes = set }))
 			end
 		end
 	end
@@ -287,26 +536,6 @@ function Bridge.nodeImpact(a)
 		if node then res.remove[tostring(id)] = pick(calcFunc({ removeNodes = { [node] = true } })) end
 	end
 	return res
-end
-
--- What-if: socket a skill group (PoB paste format), make it the main skill, measure, then revert.
-function Bridge.skillImpact(a)
-	local st = build.skillsTab
-	local before = pick(build.calcsTab.mainOutput)
-	local prevMain = build.mainSocketGroup
-	local prevCount = #st.socketGroupList
-	st:PasteSocketGroup(a.text)
-	local newIndex = #st.socketGroupList
-	if newIndex == prevCount then return { error = "PoB did not accept the skill group." } end
-	build.mainSocketGroup = newIndex
-	build.calcsTab.input.skill_number = newIndex
-	recalc()
-	local after = pick(build.calcsTab.mainOutput)
-	table.remove(st.socketGroupList, newIndex)
-	build.mainSocketGroup = prevMain
-	build.calcsTab.input.skill_number = prevMain
-	recalc()
-	return { before = before, after = after }
 end
 
 -- Import PoE2's in-game build planner format (.build JSON) with PoB's own importers (tree + skills),
@@ -346,9 +575,42 @@ function Bridge.importBuildFile(a)
 	return equip
 end
 
+-- Config changes can set hidden defaults ("placeholders", e.g. boss presets set enemy stats), so snapshot/restore the whole set
+-- and let PoB settle with two passes (apply functions run during BuildModList and may change placeholders).
+local function activeConfigSet() return build.configTab.configSets[build.configTab.activeConfigSetId] end
+local function snapshotConfig()
+	local cs = activeConfigSet()
+	return { input = copyTable(cs.input), placeholder = copyTable(cs.placeholder or {}), custom = copyTable(cs.customModsList or {}) }
+end
+local function restoreConfig(s)
+	local cs = activeConfigSet()
+	wipeTable(cs.input); for k, v in pairs(s.input) do cs.input[k] = v end
+	cs.placeholder = cs.placeholder or {}
+	wipeTable(cs.placeholder); for k, v in pairs(s.placeholder) do cs.placeholder[k] = v end
+	cs.customModsList = copyTable(s.custom)
+end
+local function settleConfig()
+	build.configTab:BuildModList()
+	build.configTab:BuildModList()
+end
+local function settle()
+	settleConfig()
+	recalc()
+end
+
 -- Import a character from the PoE API JSON (what PoB's "Import from account" downloads) using PoB's own importer.
 -- Then pick the main skill as the socket group with the highest DPS (PoB does not choose one on import).
+local loaded -- the character PoB holds: { json, config as it was after the import, answer }; nil once something else changed it
 function Bridge.loadCharacter(a)
+	if loaded and loaded.json == a.json then
+		-- same character again (another act, another kind of fight): only the configuration has to go back
+		restoreConfig(loaded.config)
+		settle()
+		local st = Bridge.state()
+		st.characterName, st.league = loaded.name, loaded.league
+		return st
+	end
+	loaded = nil
 	local data, _, err = dkjson.decode(a.json)
 	if type(data) ~= "table" then error("Invalid character JSON: " .. tostring(err)) end
 	local char = data.character or data
@@ -362,16 +624,24 @@ function Bridge.loadCharacter(a)
 	if char.level then build.characterLevel = char.level; build.characterLevelAutoMode = false end
 	recalc()
 	-- choose main skill by DPS
-	local best, bestDps = build.mainSocketGroup, -1
+	local dps, minions, skills = {}, 0, 0
 	for i, g in ipairs(build.skillsTab.socketGroupList) do
 		if g.enabled ~= false and not g.source and g.gemList and g.gemList[1] then
 			build.mainSocketGroup = i
 			build.calcsTab.input.skill_number = i
-			recalc()
-			local o = build.calcsTab.mainOutput
+			local o = quick()
 			local d = (o.FullDPS and o.FullDPS > 0 and o.FullDPS) or o.CombinedDPS or o.TotalDPS or 0
-			if d == d and d > bestDps then best, bestDps = i, d end
+			dps[#dps + 1] = { i = i, dps = d, minion = o.MinionDPS }
+			if d > 0 then skills, minions = skills + 1, minions + (o.MinionDPS and 1 or 0) end
 		end
+	end
+	-- One minion's damage says little next to an attack's, and helpers can have long cooldowns. A character whose damaging skills
+	-- are mostly minions plays with those; for anyone else a minion is something on the side.
+	local weight = minions * 2 >= skills and 10 or 0.1
+	local best, bestDps = build.mainSocketGroup, -1
+	for _, s in ipairs(dps) do
+		local d = s.dps * (s.minion and weight or 1)
+		if d == d and d > bestDps then best, bestDps = s.i, d end
 	end
 	build.mainSocketGroup = best
 	build.calcsTab.input.skill_number = best
@@ -379,6 +649,7 @@ function Bridge.loadCharacter(a)
 	local st = Bridge.state()
 	st.characterName = char.name
 	st.league = char.league
+	loaded = { json = a.json, config = snapshotConfig(), name = char.name, league = char.league }
 	return st
 end
 
@@ -412,7 +683,10 @@ function Bridge.combat()
 					if mods then
 						used = true
 						for _, m in ipairs(mods) do
-							if #sources < 4 and m.source and m.source ~= "" then sources[#sources + 1] = m.source end
+							if m.source and m.source ~= "" and not sources[m.source] then
+								sources[m.source] = true
+								sources[#sources + 1] = m.source
+							end
 						end
 					end
 				end
@@ -426,6 +700,14 @@ function Bridge.combat()
 				end
 			end
 			if used then
+				-- PoB collects them in no fixed order; what you wear or picked says more than "Config"
+				local list = {}
+				table.sort(sources, function(x, y)
+					if (x == "Config") ~= (y == "Config") then return y == "Config" end
+					return x < y
+				end)
+				for i = 1, math.min(4, #sources) do list[i] = sources[i] end
+				sources = list
 				relevant[#relevant + 1] = { var = v.var, label = stripColor(v.label), enemy = (v.ifEnemyCond ~= nil) or (v.var:match("^conditionEnemy") ~= nil), on = configInput()[v.var] == true, sources = sources }
 			end
 		end
@@ -446,24 +728,6 @@ function Bridge.combat()
 	}
 end
 
--- Config changes can set hidden defaults ("placeholders", e.g. boss presets set enemy stats), so snapshot/restore the whole set
--- and let PoB settle with two passes (apply functions run during BuildModList and may change placeholders).
-local function activeConfigSet() return build.configTab.configSets[build.configTab.activeConfigSetId] end
-local function snapshotConfig()
-	local cs = activeConfigSet()
-	return { input = copyTable(cs.input), placeholder = copyTable(cs.placeholder or {}), custom = copyTable(cs.customModsList or {}) }
-end
-local function restoreConfig(s)
-	local cs = activeConfigSet()
-	wipeTable(cs.input); for k, v in pairs(s.input) do cs.input[k] = v end
-	cs.placeholder = cs.placeholder or {}
-	wipeTable(cs.placeholder); for k, v in pairs(s.placeholder) do cs.placeholder[k] = v end
-	cs.customModsList = copyTable(s.custom)
-end
-local function settle()
-	build.configTab:BuildModList(); recalc()
-	build.configTab:BuildModList(); recalc()
-end
 local function applyValues(values)
 	local input = activeConfigSet().input
 	for k, v in pairs(values or {}) do if v == false then input[k] = nil else input[k] = v end end
@@ -476,29 +740,29 @@ function Bridge.scenarios(a)
 	local res = {}
 	for _, set in ipairs(a.sets or {}) do
 		applyValues(set.values)
-		settle()
-		res[#res + 1] = { name = set.name, stats = pick(build.calcsTab.mainOutput) }
+		settleConfig()
+		res[#res + 1] = { name = set.name, stats = quick() }
 		restoreConfig(snap)
 	end
-	settle()
-	return { base = pick(build.calcsTab.mainOutput), sets = res }
+	settleConfig()
+	return { base = quick(), sets = res }
 end
 
 -- Measure stat lines by adding each one as a temporary PoB custom modifier. a = { lines = { "25% increased Cold Damage", ... } }
 function Bridge.probeStats(a)
 	local snap = snapshotConfig()
 	local cs = activeConfigSet()
-	settle()
-	local res = { base = pick(build.calcsTab.mainOutput), lines = {} }
+	settleConfig()
+	local res = { base = quick(), lines = {} }
 	for i, line in ipairs(a.lines or {}) do
 		cs.customModsList = copyTable(snap.custom)
 		table.insert(cs.customModsList, { title = "__probe", enabled = true, text = line })
 		build.configTab:BuildModList()
-		recalc()
-		res.lines[i] = pick(build.calcsTab.mainOutput)
+		res.lines[i] = quick()
 	end
 	restoreConfig(snap)
-	settle()
+	settleConfig()
+	stale = true
 	return res
 end
 
@@ -511,29 +775,69 @@ function Bridge.outputKeys(a)
 	return t
 end
 
+-- A copy of socket group `old` holding the gems written in `text` (PoB paste format). Gems the group already has keep their
+-- own settings (chosen stat set, minion, corruption…), only level and quality change.
+local function regroup(old, text)
+	local g = copyTable(old, true)
+	g.gemList = {}
+	local used = {}
+	for line in text:gmatch("[^\r\n]+") do
+		local name, level, quality = line:match("^%s*(.-)%s+(%d+)/(%d+)")
+		if name and name ~= "" then
+			local gi
+			for _, x in ipairs(old.gemList) do
+				if x.nameSpec == name and not used[x] then used[x] = true; gi = copyTable(x, true); break end
+			end
+			gi = gi or { asked = name, nameSpec = name, enabled = true, count = 1, enableGlobal1 = true, enableGlobal2 = true, corrupted = false, corruptLevel = 0 }
+			gi.level, gi.quality = tonumber(level), tonumber(quality)
+			g.gemList[#g.gemList + 1] = gi
+		end
+	end
+	build.skillsTab:ProcessSocketGroup(g)
+	local active = false
+	for _, gi in ipairs(g.gemList) do
+		local ge = gi.gemData and gi.gemData.grantedEffect or gi.grantedEffect
+		if gi.asked and not ge then error("no gem called " .. gi.asked) end -- (one PoB doesn't know that was there before is fine)
+		-- PoB counts support gems for the attribute requirement (+5 each) from this field, which only its main pass sets
+		if not ge then
+		elseif ge.support then gi.supportEffect = { grantedEffect = ge } else active = true end
+	end
+	if not active then error("no skill gem in the group") end
+	return g
+end
+
 -- Stats with each of several skill setups as the main skill (PoB paste format), measured one by one and reverted.
 -- a = { texts = { "Permafrost Bolts 9/0  1\nIce Bite II 1/0  1", ... } }
 function Bridge.evalGroups(a)
 	local st = build.skillsTab
+	local groups = st.socketGroupList
 	local prevMain = build.mainSocketGroup
+	-- the group the character already has this skill in, the main one first
+	local function own(name)
+		local function has(g)
+			for _, gi in ipairs(g and g.gemList or {}) do if gi.nameSpec == name then return true end end
+		end
+		if has(groups[prevMain]) then return prevMain end
+		for i, g in ipairs(groups) do if has(g) then return i end end
+	end
 	local out = {}
 	for i, text in ipairs(a.texts or {}) do
-		local before = #st.socketGroupList
-		st:PasteSocketGroup(text)
-		if #st.socketGroupList > before then
-			local idx = #st.socketGroupList
-			build.mainSocketGroup = idx
-			build.calcsTab.input.skill_number = idx
-			recalc()
-			out[i] = pick(build.calcsTab.mainOutput)
-			table.remove(st.socketGroupList, idx)
+		local at = own(text:match("^%s*(.-)%s+%d+/%d+") or "")
+		local old = at and groups[at]
+		local ok, new = pcall(regroup, old or { enabled = true, gemList = {}, mainActiveSkill = 1, mainActiveSkillCalcs = 1 }, text)
+		if ok then
+			at = at or #groups + 1
+			groups[at] = new
+			build.mainSocketGroup, build.calcsTab.input.skill_number = at, at
+			out[i] = quick()
+			groups[at] = old
 		else
 			out[i] = false
 		end
 	end
 	build.mainSocketGroup = prevMain
 	build.calcsTab.input.skill_number = prevMain
-	recalc()
+	stale = true
 	return { results = out }
 end
 
@@ -544,7 +848,11 @@ local TYPE_CODE = { Notable = "N", Keystone = "K", Mastery = "M", ClassStart = "
 function Bridge.treeLayout()
 	local nodes, edges, seen = {}, {}, {}
 	local eo = {}
-	for id, node in pairs(build.spec.nodes) do
+	local order = {}
+	for id in pairs(build.spec.nodes) do order[#order + 1] = id end
+	table.sort(order)
+	for _, id in ipairs(order) do
+		local node = build.spec.nodes[id]
 		if node.x and node.y and node.type ~= "OnlyImage" then
 			local sd = {}
 			for _, l in ipairs(node.sd or {}) do sd[#sd + 1] = l end
@@ -576,7 +884,7 @@ end
 -- Every unallocated notable/keystone within maxDist points of your tree, valued with its whole path (PoB calculation).
 function Bridge.nearbyNotables(a)
 	local maxDist = a.maxDist or 6
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local list = {}
 	for id, node in pairs(build.spec.nodes) do
 		if not build.spec.allocNodes[id] and (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName
@@ -584,7 +892,7 @@ function Bridge.nearbyNotables(a)
 			list[#list + 1] = node
 		end
 	end
-	table.sort(list, function(x, y) return x.pathDist < y.pathDist end)
+	table.sort(list, function(x, y) if x.pathDist ~= y.pathDist then return x.pathDist < y.pathDist end return x.id < y.id end)
 	local out = {}
 	for i = 1, math.min(#list, a.limit or 40) do
 		local node = list[i]
@@ -602,7 +910,7 @@ end
 function Bridge.refundCandidates(a)
 	local inPlan = {}
 	for _, id in ipairs(a.planIds or {}) do inPlan[tonumber(id)] = true end
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local out = {}
 	for id, node in pairs(build.spec.allocNodes) do
 		if not inPlan[id] and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
@@ -625,6 +933,7 @@ function Bridge.refundCandidates(a)
 			out[#out + 1] = entry
 		end
 	end
+	table.sort(out, function(x, y) return x.id < y.id end)
 	return { base = pick(baseOut), nodes = out }
 end
 
@@ -670,6 +979,9 @@ function Bridge.setConfig(a)
 end
 
 function Bridge.exportXML()
+	plain = true -- the file lists what PoB's breakdown pass finds
+	pcall(recalc)
+	plain = false
 	return { xml = build:SaveDB("code") }
 end
 
@@ -690,7 +1002,7 @@ function Bridge.uniques(a)
 			end
 		end
 	end
-	table.sort(out, function(x, y) return x.req > y.req end)
+	table.sort(out, function(x, y) if x.req ~= y.req then return x.req > y.req end return x.name .. x.base < y.name .. y.base end)
 	return out
 end
 
@@ -776,18 +1088,273 @@ function Bridge.misc()
 			}
 		end
 	end
-	table.sort(utility, function(x, y) return x.req < y.req end)
+	table.sort(utility, function(x, y) if x.req ~= y.req then return x.req < y.req end return x.name < y.name end)
 	return { respec = data.goldRespecPrices, utility = utility }
 end
+
+-- Hypotheticals, each measured on its own against the loaded character, which is left unchanged: see evalPlan.
+-- (On its own this appended `group` as an extra main skill: the replaced group's supports and buffs still counted, and the
+-- new supports were missing from the attribute requirements.)
+function Bridge.whatIf(a) return Bridge.evalPlan(a) end
+
+-- ───────── the brain: joint hypotheticals, reachable passives, legal supports ─────────
+
+-- An attribute passive with the attribute already chosen (unallocated ones have no stats yet). which = "Strength" | "Dexterity" | "Intelligence"
+local function withAttribute(node, which)
+	local tn = build.spec.tree.nodes[node.id]
+	for _, option in ipairs(tn and tn.options or {}) do
+		if option.dn == which then
+			local n = copyTableSafe(tn, true, true) -- as PassiveSpec:SwitchAttributeNode does
+			build.spec:ReplaceNode(n, option)
+			build.spec.tree:ProcessStats(n)
+			n.allocMode = node.allocMode or 0
+			return n
+		end
+	end
+	return node
+end
+
+-- Hypotheticals, each measured on its own on top of `common`; the loaded character is left unchanged.
+-- a = { common = case | nil, cases = { case, ... } }
+-- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" }, items = { [slot] = rawText | "" },
+--          group = text (replaces the main skill's gems), groups = { [group index] = text } }
+-- As on PoB's item page, an off-hand that doesn't go with the main hand weapon comes off (a shield next to a two-hander).
+-- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text }, offHandOff = { [case] = true } }.
+local trialId = 1000000 -- item ids far above the ones PoB hands out
+function Bridge.evalPlan(a)
+	local itemsTab, st, spec = build.itemsTab, build.skillsTab, build.spec
+	local calcFunc, baseOut = miscCalc()
+	local base = pick(baseOut)
+	local flag = build.buildFlag
+	local worn, attrs = {}, {} -- items put in place, attribute passives built once per call
+	local function item(slotName, raw)
+		local it, err = tryItem(raw, "plan " .. slotName, function(text)
+			local new, e = newItem(text)
+			if not new then return nil, e end
+			trialId = trialId + 1
+			new.id = trialId
+			new:BuildModList()
+			return new
+		end)
+		if not it then error(err) end
+		itemsTab.items[it.id], worn[it.id] = it, true
+		return it.id
+	end
+	local function wear(slot, id, undo)
+		local prev = slot.selItemId
+		undo[#undo + 1] = function() slot:SetSelItemId(prev) end
+		slot:SetSelItemId(id)
+	end
+	local function apply(case, undo)
+		local items, offHandOff = case.items or {}, false
+		for slotName, raw in pairs(items) do
+			local slot = itemsTab.slots[slotName]
+			if not slot then error("no slot " .. tostring(slotName)) end
+			wear(slot, raw ~= "" and item(slotName, raw) or 0, undo)
+		end
+		if items["Weapon 1"] or items["Weapon 2"] then
+			local off = itemsTab.slots["Weapon 2"]
+			local it = itemsTab.items[off.selItemId]
+			if it and not itemsTab:IsItemValidForSlot(it, "Weapon 2") then
+				wear(off, 0, undo)
+				offHandOff = true
+			end
+		end
+		local groups = {}
+		for i, text in pairs(case.groups or {}) do groups[tonumber(i)] = text end
+		if case.group then groups[build.mainSocketGroup] = case.group end
+		for i, text in pairs(groups) do
+			local old = st.socketGroupList[i]
+			if not old then error("no skill group " .. i) end
+			local new = regroup(old, text)
+			undo[#undo + 1] = function() st.socketGroupList[i] = old end
+			st.socketGroupList[i] = new
+		end
+		return offHandOff
+	end
+	local function nodes(case, add, remove)
+		local attr = case.attr or {}
+		for _, id in ipairs(case.add or {}) do
+			local n = spec.nodes[id]
+			if n and not spec.allocNodes[id] then
+				local which = attr[tostring(id)]
+				if n.isAttribute and which then
+					local key = id .. which
+					attrs[key] = attrs[key] or withAttribute(n, which)
+					n = attrs[key]
+				end
+				add[n] = true
+			end
+		end
+		for _, id in ipairs(case.remove or {}) do
+			local n = spec.allocNodes[id]
+			if n then remove[n] = true end
+		end
+	end
+	local function rollback(undo) for j = #undo, 1, -1 do undo[j]() end end
+
+	local out, errors, offHandOff, common = {}, {}, {}, a.common or {}
+	local cundo = {}
+	local ok, err = pcall(apply, common, cundo)
+	if ok then
+		for i, case in ipairs(a.cases or {}) do
+			local undo = {}
+			local ok2, res = pcall(function()
+				if apply(case, undo) then offHandOff[tostring(i)] = true end
+				local add, remove = {}, {}
+				nodes(common, add, remove)
+				nodes(case, add, remove)
+				local res = calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil })
+				local t = pick(res)
+				for slotName in pairs(MAIN) do
+					local it = itemsTab.items[itemsTab.slots[slotName].selItemId]
+					if it and worn[it.id] then checkWearable(t, res, slotName, it) end
+				end
+				return t
+			end)
+			rollback(undo)
+			out[i] = ok2 and res or false
+			if not ok2 then errors[tostring(i)] = tostring(res) end
+		end
+	end
+	rollback(cundo)
+	for id in pairs(worn) do itemsTab.items[id] = nil end
+	build.buildFlag = flag
+	if not ok then error(err) end
+	return { base = base, results = out, errors = next(errors) and errors or nil, offHandOff = next(offHandOff) and offHandOff or nil }
+end
+
+-- Really makes the change that evalPlan only tries (same `case`): the tree, the gear and the gems are changed and everything is
+-- calculated from scratch. A second opinion for the self-test. The character that was loaded is gone afterwards.
+function Bridge.applyPlan(case)
+	local spec, st = build.spec, build.skillsTab
+	for _, id in ipairs(case.remove or {}) do
+		local n = spec.allocNodes[id]
+		if n then spec:DeallocSingleNode(n) end
+	end
+	for _, id in ipairs(case.add or {}) do
+		local n, which = spec.nodes[id], (case.attr or {})[tostring(id)]
+		for i, option in ipairs(which and spec.tree.nodes[id].options or {}) do
+			if option.dn == which then spec:SwitchAttributeNode(id, i) end
+		end
+		n.alloc = true
+		spec.allocNodes[id] = n
+	end
+	spec:BuildAllDependsAndPaths()
+	for i, text in pairs(case.groups or {}) do st.socketGroupList[tonumber(i)] = regroup(st.socketGroupList[tonumber(i)], text) end
+	local items = {}
+	for slotName, raw in pairs(case.items or {}) do
+		if raw ~= "" then items[slotName] = raw else build.itemsTab.slots[slotName]:SetSelItemId(0) end
+	end
+	return Bridge.equip({ items = items })
+end
+
+-- The part of the passive tree the character can reach within `maxDist` points, plus what is allocated (for connectivity).
+-- Left out: ascendancy passives, campaign reward passives, passives whose unlock condition isn't met.
+function Bridge.treeReach(a)
+	local spec, maxDist = build.spec, a.maxDist or 8
+	local function usable(n)
+		if n.ascendancyName or n.type == "OnlyImage" or n.type == "Mastery" or n.type == "AscendClassStart" then return false end
+		if n.alloc then return true end
+		return not n.isQuestReward and n.type ~= "ClassStart" and n.path and n.pathDist and n.pathDist > 0 and n.pathDist <= maxDist
+			and not n.isOnlyWeaponSet and not n.isMultipleChoiceOption
+	end
+	local out = {}
+	for id, n in pairs(spec.nodes) do
+		if usable(n) then
+			local links, sd = {}, {}
+			for _, o in ipairs(n.linked or {}) do if usable(o) then links[#links + 1] = o.id end end
+			for _, l in ipairs(n.sd or {}) do sd[#sd + 1] = l end
+			out[#out + 1] = {
+				id = id, name = n.dn, type = n.type, links = links, sd = sd, attr = n.isAttribute and true or false, alloc = n.alloc and true or false,
+				free = (n.isQuestReward or n.isFreeAllocate) and true or false, set = n.allocMode or 0,
+				dist = n.pathDist or 0, partial = (n.unknown or n.extra) and true or false,
+			}
+		end
+	end
+	return { nodes = out }
+end
+
+-- Supports the main skill (or group a.group) can use, with what they say and what PoB can't calculate about them.
+-- `tier` is the uncut support gem level they are cut from (0 = not cut from uncut gems: old or drop-only).
+function Bridge.supportCandidates(a)
+	local group = build.skillsTab.socketGroupList[a.group or build.mainSocketGroup]
+	local active
+	for _, s in ipairs(build.calcsTab.mainEnv.player.activeSkillList) do
+		if s.socketGroup == group and not (s.activeEffect.srcInstance and s.activeEffect.srcInstance.fromItem) then active = s; break end
+	end
+	active = active or build.calcsTab.mainEnv.player.mainSkill
+	local ATTR = { "Str", "Dex", "Int" }
+	local out = {}
+	for _, g in pairs(data.gems) do
+		local ge = g.grantedEffect
+		if ge.support and not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hidden and calcLib.canGrantedEffectSupportActiveSkill(ge, active) then
+			local lv = ge.levels[1] or {}
+			local lines, unknown = {}, {}
+			for _, set in ipairs(ge.statSets or {}) do
+				pcall(function()
+					local stats = calcLib.buildSkillInstanceStats({ level = 1, quality = 0 }, ge, set)
+					local text, map = data.describeStats(stats, set.statDescriptionScope)
+					for _, l in ipairs(text) do
+						local stat = map[l]
+						lines[#lines + 1] = stripColor(l)
+						if stat and not ((set.statMap and set.statMap[stat]) or data.skillStatMap[stat]) then unknown[#unknown + 1] = stripColor(l) end
+					end
+				end)
+			end
+			local fam = {}
+			for _, f in ipairs(ge.gemFamily or {}) do fam[#fam + 1] = f end
+			out[#out + 1] = {
+				name = g.name, tier = g.Tier or 0, lineage = ge.isLineage and true or false, attr = ATTR[ge.color or 0], family = fam,
+				reqLevel = lv.levelRequirement or 0, cost = lv.manaMultiplier or 0, spirit = lv.spiritReservationFlat or 0,
+				text = stripColor(ge.description), lines = lines, unknown = unknown,
+			}
+		end
+	end
+	table.sort(out, function(x, y) return x.name < y.name end)
+	return { skill = active.activeEffect.grantedEffect.name, supports = out }
+end
+
+-- Is what this file leaves out really without effect? The loaded character calculated by PoB's untouched code, compared
+-- with every shorter way used here. Returns the stats that differ (none, unless a new PoB version changed something).
+function Bridge.selfCheck()
+	local short = quick()
+	recalc()
+	local ways = { quick = short, full = pick(build.calcsTab.mainOutput), after = quick() }
+	plain = true
+	local ok, err = pcall(recalc)
+	local want = pick(build.calcsTab.mainOutput)
+	plain = false
+	recalc()
+	if not ok then error(err, 0) end
+	local differ, n = {}, 0
+	for _, k in ipairs(OUT_KEYS) do
+		if want[k] then n = n + 1 end
+		for way, got in pairs(ways) do
+			if want[k] ~= got[k] then differ[#differ + 1] = { stat = k, way = way, want = want[k], got = got[k] } end
+		end
+	end
+	return { stats = n, differ = differ }
+end
+
+-- These calculate for themselves and need nothing from the last full calculation.
+local MEASURES = { scenarios = true, probeStats = true, evalGroups = true }
+-- These put another build (or other gear) in place.
+local REPLACES = { load = true, configure = true, equip = true, applyPlan = true, importBuildFile = true, newBuild = true }
 
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
 function Bridge.call(name, json)
 	local args = dkjson.decode(json) or {}
 	local fn = Bridge[name]
 	if not fn then return dkjson.encode({ ok = false, error = "unknown function " .. tostring(name) }) end
+	quietUI()
+	if stale and not MEASURES[name] and not REPLACES[name] then recalc() end
+	if REPLACES[name] then loaded = nil end
 	local ok, res = pcall(fn, args)
 	if not ok then return dkjson.encode({ ok = false, error = tostring(res) }) end
 	return dkjson.encode({ ok = true, result = res })
 end
 
+-- Memory may double before a cleanup interrupts a calculation (PoB: quadruple); the host also cleans up while idle.
+collectgarbage("setpause", 220)
 return "bridge ready"

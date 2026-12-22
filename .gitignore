@@ -6,3 +6,4 @@ test/fixtures/target.build
 dist-native/
 rust/target/
 *.log
+rust/target-*/

@@ -21,6 +21,11 @@ pub fn dps_of(s: &Stats) -> f64 {
     }
     s.g("TotalDPS") + s.g("TotalDot")
 }
+/// Damage against packs and against a boss, when a boss takes a lot less of it.
+pub fn boss_drop(c: &crate::model::Combat) -> Option<(f64, f64)> {
+    let (packs, boss) = (dps_of(&c.clear), dps_of(&c.boss));
+    (packs > 0.0 && boss > 0.0 && boss < packs * 0.65).then_some((packs, boss))
+}
 pub fn ehp_of(s: &Stats) -> f64 {
     let t = s.g("TotalEHP");
     if t != 0.0 {

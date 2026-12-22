@@ -1,8 +1,18 @@
 //! Native UI (GPUI + gpui-component): main window, in-game overlay, tray icon and global hotkeys.
+mod coach;
+mod gear;
+mod home;
+mod item;
+mod journey;
+mod kit;
+mod numbers;
 mod overlay;
+mod setup;
+#[cfg(feature = "shots")]
+mod shots;
+mod skills;
 mod store;
 mod tabs;
-mod tabs2;
 mod tree;
 mod view;
 
@@ -13,31 +23,8 @@ use gpui_kit::component::{Disableable, Selectable, Sizable};
 use std::time::Duration;
 
 use crate::assess::Tone;
+pub use kit::*;
 pub use store::Store;
-
-// ───────── design tokens ─────────
-// A calm, warm-neutral dark theme. Gold is the only accent and is used sparingly (active nav, key numbers).
-// Elevation goes BG (canvas) → SIDEBAR → PANEL (cards) → PANEL2 (insets, hover).
-pub const BG: u32 = 0x0d0c0b;
-pub const SIDEBAR: u32 = 0x121110;
-pub const PANEL: u32 = 0x181614;
-pub const PANEL2: u32 = 0x211e1b;
-pub const BORDER: u32 = 0x2b2723;
-pub const BORDER_STRONG: u32 = 0x3d3731;
-pub const TEXT: u32 = 0xeee7dc;
-pub const MUTED: u32 = 0x9c9285;
-pub const FAINT: u32 = 0x6e665c;
-pub const GOLD: u32 = 0xd6b068;
-/// Corner radii.
-pub const R_CARD: f32 = 10.;
-pub const R_CTRL: f32 = 6.;
-
-gpui_kit::assets::icon_assets!(pub AppIcons, [
-    House, ScanSearch, Shield, Gem, Waypoints, Swords, Map, MessageCircle, ChartColumn, Settings, Skull, Heart, Zap, RefreshCw,
-    Eye, EyeOff, Gauge, Sparkles, Crosshair, Footprints, TrendingUp, CircleAlert, CircleCheck, ArrowRight, Hammer, ShoppingCart, Flame,
-    HardHat, Shirt, Hand, Ribbon, CircleDot, FlaskConical, Crown, Star, Hexagon, Diamond, Backpack, Clock, Coins, ExternalLink,
-    Timer, Trophy, ArrowLeftRight, Download, Power, Monitor, ClipboardCopy, FolderOpen, Users, RotateCcw, Send, DoorOpen
-]);
 
 /// Our icons first, then the component library's own.
 pub struct AppAssets;
@@ -57,140 +44,6 @@ impl AssetSource for AppAssets {
     }
 }
 
-pub use gpui_kit::assets::IconName as Ico;
-/// A Lucide icon at `size` px in `color`.
-pub fn icon(name: Ico, size: f32, color: Hsla) -> gpui_kit::component::Icon {
-    gpui_kit::component::Icon::new(name).size(px(size)).text_color(color)
-}
-
-pub fn c(hex: u32) -> Hsla {
-    rgb(hex).into()
-}
-pub fn ca(hex: u32, alpha: f32) -> Hsla {
-    let mut h: Hsla = rgb(hex).into();
-    h.a = alpha;
-    h
-}
-pub fn tone_hex(t: Tone) -> u32 {
-    match t {
-        Tone::Red => 0xe5735f,
-        Tone::Orange => 0xe39a52,
-        Tone::Yellow => 0xdcc566,
-        Tone::Gray => 0x8d857b,
-        Tone::Teal => 0x58c4b2,
-        Tone::Green => 0x74c27a,
-        Tone::Blue => 0x72a6e3,
-        Tone::Gold => GOLD,
-        Tone::Violet => 0xab8fe3,
-    }
-}
-pub fn tone(t: Tone) -> Hsla {
-    c(tone_hex(t))
-}
-
-/// Surface: rounded, hairline border, generous padding.
-pub fn card() -> Div {
-    div().flex().flex_col().gap_3().p_4().bg(c(PANEL)).border_1().border_color(c(BORDER)).rounded(px(R_CARD))
-}
-/// Card with a coloured left accent (alerts, verdicts).
-pub fn accent_card(tn: Tone) -> Div {
-    card().border_color(ca(tone_hex(tn), 0.35)).bg(ca(tone_hex(tn), 0.06))
-}
-pub fn row() -> Div {
-    div().flex().flex_row().items_center().gap_2().min_w_0()
-}
-pub fn col() -> Div {
-    div().flex().flex_col().gap_2().min_w_0()
-}
-/// Card / item title.
-pub fn title(t: impl Into<SharedString>) -> Div {
-    div().min_w_0().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(t.into())
-}
-/// Section heading inside a page.
-pub fn h2(t: impl Into<SharedString>) -> Div {
-    div().min_w_0().text_lg().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(t.into())
-}
-/// Small uppercase label above a group ("YOUR GEAR").
-pub fn eyebrow(t: impl Into<SharedString>) -> Div {
-    let s: SharedString = t.into();
-    div().min_w_0().text_xs().text_color(c(FAINT)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(s.to_uppercase()))
-}
-pub fn muted(t: impl Into<SharedString>) -> Div {
-    div().min_w_0().text_sm().text_color(c(MUTED)).child(t.into())
-}
-pub fn text(t: impl Into<SharedString>) -> Div {
-    div().min_w_0().text_sm().text_color(c(TEXT)).child(t.into())
-}
-/// Small coloured label: tinted fill, no hard outline.
-pub fn pill(t: impl Into<SharedString>, tn: Tone) -> Div {
-    let h = tone_hex(tn);
-    div().flex_none().px_2().py(px(2.)).rounded(px(5.)).text_xs().font_weight(FontWeight::MEDIUM).bg(ca(h, 0.14)).text_color(c(h)).child(t.into())
-}
-pub fn dot(tn: Tone) -> Div {
-    div().size(px(8.)).rounded_full().bg(tone(tn)).flex_none()
-}
-/// Square picture tile: game art when we have it, else a glyph. `size` in px.
-pub fn art_tile(p: Option<std::path::PathBuf>, fallback: Ico, size: f32) -> Div {
-    let d = div()
-        .size(px(size))
-        .flex_none()
-        .rounded(px((size * 0.18).max(4.)))
-        .bg(c(0x15130f))
-        .border_1()
-        .border_color(c(BORDER))
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden();
-    match p {
-        Some(p) => d.child(img(p).size(px(size - 4.)).object_fit(ObjectFit::Contain)),
-        None => d.child(icon(fallback, size * 0.48, c(FAINT))),
-    }
-}
-/// Glyph for an equipment slot (engine slot names: "Weapon 1", "Helmet", "Ring 1", …).
-pub fn slot_icon(slot: &str) -> Ico {
-    let s = slot.to_lowercase();
-    if s.starts_with("weapon 2") || s.contains("offhand") {
-        Ico::Shield
-    } else if s.starts_with("weapon") {
-        Ico::Swords
-    } else if s.contains("helm") {
-        Ico::HardHat
-    } else if s.contains("body") {
-        Ico::Shirt
-    } else if s.contains("glove") {
-        Ico::Hand
-    } else if s.contains("boot") {
-        Ico::Footprints
-    } else if s.contains("belt") {
-        Ico::Ribbon
-    } else if s.contains("amulet") {
-        Ico::Gem
-    } else if s.contains("ring") {
-        Ico::CircleDot
-    } else if s.contains("flask") || s.contains("charm") {
-        Ico::FlaskConical
-    } else {
-        Ico::Diamond
-    }
-}
-
-/// Thin horizontal bar showing a 0..1 share (relative value in ranked lists).
-pub fn value_bar(frac: f32, width: f32) -> Div {
-    let f = frac.clamp(0.0, 1.0);
-    div().w(px(width)).h(px(6.)).flex_none().rounded_full().bg(c(PANEL2)).child(div().h_full().w(px((width * f).max(if f > 0.0 { 4.0 } else { 0.0 }))).rounded_full().bg(ca(GOLD, 0.75)))
-}
-/// Big number with a label underneath (stat tiles).
-pub fn metric(label: impl Into<SharedString>, value: impl Into<SharedString>, sub: Option<(String, Tone)>, ic: Ico, accent: Tone) -> Div {
-    card()
-        .flex_1().min_w_0()
-        .min_w(px(150.))
-        .gap_1()
-        .child(row().justify_between().child(eyebrow(label)).child(icon(ic, 16., ca(tone_hex(accent), 0.9))))
-        .child(div().min_w_0().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value.into()))
-        .children(sub.map(|(t, tn)| div().min_w_0().text_xs().text_color(tone(tn)).child(t)))
-}
-
 pub fn run() {
     let svc = crate::service::Services::new();
     svc.start();
@@ -199,6 +52,11 @@ pub fn run() {
         Theme::change(ThemeMode::Dark, None, cx);
         apply_theme(cx);
         let store = cx.new(|cx| Store::new(svc.clone(), cx));
+        #[cfg(feature = "shots")]
+        if std::env::args().any(|a| a == "--shots") {
+            shots::start(store, cx);
+            return;
+        }
 
         // centre on the primary screen, at most 90% of it
         let bounds = match cx.primary_display() {
@@ -253,64 +111,8 @@ pub fn run() {
     });
 }
 
-/// Map the component library's theme onto our tokens: gold primary buttons, warm inputs/switches, our radii.
-pub(crate) fn apply_theme(cx: &mut App) {
-    let t = Theme::global_mut(cx);
-    t.radius = px(R_CTRL);
-    t.radius_lg = px(R_CARD);
-    let k = &mut t.colors;
-    k.background = c(BG);
-    k.foreground = c(TEXT);
-    k.border = c(BORDER_STRONG);
-    k.input = c(BORDER_STRONG);
-    k.ring = ca(GOLD, 0.7);
-    k.caret = c(GOLD);
-    k.selection = ca(GOLD, 0.28);
-    k.muted = c(PANEL2);
-    k.muted_foreground = c(MUTED);
-    k.accent = c(PANEL2);
-    k.accent_foreground = c(TEXT);
-    k.popover = c(PANEL2);
-    k.popover_foreground = c(TEXT);
-    k.primary = c(GOLD);
-    k.primary_hover = c(0xe0bd7a);
-    k.primary_active = c(0xc49d55);
-    k.primary_foreground = c(0x1a1408);
-    k.button_primary = c(GOLD);
-    k.button_primary_hover = c(0xe0bd7a);
-    k.button_primary_active = c(0xc49d55);
-    k.button_primary_foreground = c(0x1a1408);
-    k.secondary = c(PANEL2);
-    k.secondary_hover = c(0x2a2622);
-    k.secondary_active = c(0x312c27);
-    k.secondary_foreground = c(TEXT);
-    k.button = c(PANEL2);
-    k.button_hover = c(0x2a2622);
-    k.button_active = c(0x312c27);
-    k.button_foreground = c(TEXT);
-    k.switch = c(0x3a342e);
-    k.switch_thumb = c(TEXT);
-    k.scrollbar = ca(BG, 0.0);
-    k.scrollbar_thumb = ca(TEXT, 0.14);
-    k.scrollbar_thumb_hover = ca(TEXT, 0.26);
-    k.list_hover = c(PANEL2);
-    k.list_active = ca(GOLD, 0.12);
-    k.list_active_border = ca(GOLD, 0.5);
-    k.link = c(GOLD);
-    k.link_hover = c(0xe0bd7a);
-    k.window_border = c(BORDER);
-    k.progress_bar = c(GOLD);
-    k.slider_bar = c(GOLD);
-    k.slider_thumb = c(TEXT);
-    k.success = tone(Tone::Green);
-    k.danger = tone(Tone::Red);
-    k.warning = tone(Tone::Orange);
-    k.info = tone(Tone::Blue);
-    // components read these derived tokens, not the colours directly
-    t.tokens = gpui_kit::component::ThemeTokens::from(&t.colors);
-}
-
-/// Dark window caption to match the app (Windows 11 / 10 20H1+), with the caption tinted to the sidebar colour.
+/// The window's own caption (drag, snap and window buttons stay Windows') in exactly the app's background colour, so on
+/// Windows 11 the window reads as one piece. Windows 10 shows its plain dark caption.
 /// Returns the window handle.
 fn dark_titlebar(window: &Window) -> Option<isize> {
     #[cfg(windows)]
@@ -321,12 +123,13 @@ fn dark_titlebar(window: &Window) -> Option<isize> {
             let h = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
             let on: i32 = 1;
             // COLORREF is 0x00BBGGRR
-            let caption: u32 = ((SIDEBAR & 0xff) << 16) | (SIDEBAR & 0xff00) | ((SIDEBAR >> 16) & 0xff);
-            let text: u32 = ((TEXT & 0xff) << 16) | (TEXT & 0xff00) | ((TEXT >> 16) & 0xff);
+            let colorref = |hex: u32| ((hex & 0xff) << 16) | (hex & 0xff00) | ((hex >> 16) & 0xff);
+            let (caption, text, edge) = (colorref(BG), colorref(FAINT), colorref(LINE));
             unsafe {
                 DwmSetWindowAttribute(h, 20, &on as *const i32 as _, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
                 DwmSetWindowAttribute(h, 35, &caption as *const u32 as _, 4); // DWMWA_CAPTION_COLOR
                 DwmSetWindowAttribute(h, 36, &text as *const u32 as _, 4); // DWMWA_TEXT_COLOR
+                DwmSetWindowAttribute(h, 34, &edge as *const u32 as _, 4); // DWMWA_BORDER_COLOR
             }
             return Some(h as isize);
         }
@@ -411,7 +214,7 @@ fn system_integration(store: Entity<Store>, cx: &mut App) {
                         if crate::service::looks_like_item(&t) {
                             s.check_item(t, true, cx);
                         } else {
-                            s.toast("No item on the clipboard — hover an item in game and press Ctrl+C.", Tone::Orange, cx);
+                            s.toast("No item copied yet. Point at one in the game and press Ctrl+C.", Tone::Orange, cx);
                         }
                     }
                 }
