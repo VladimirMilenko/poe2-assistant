@@ -354,7 +354,8 @@ impl Assistant {
             if last.key == Some(p.key()) {
                 return Ok(last);
             }
-            let a = self.for_other_maps(&last, p)?;
+            let a = Arc::new(self.for_other_maps(&last, p, &|slots| self.pob.call("evaluateSlots", slots))?);
+            self.remember(p.key());
             *self.last.lock().unwrap() = Some(a.clone());
             return Ok(a);
         }
@@ -363,11 +364,29 @@ impl Assistant {
     }
 
     /// The analysis of the same character for another `Request::maps`, while the last one stays the last one. Nothing is loaded:
-    /// PoB answers for both from then on. None: it holds something else by now.
+    /// PoB answers for both from then on. An item check never waits for more than one slot. None: PoB holds something else by now.
     pub fn analyze_aside(&self, shown: &Request, p: &Request) -> Result<Option<Arc<Analysis>>> {
+        let key = shown.key();
+        let Some(last) = self.last.lock().unwrap().clone().filter(|a| a.key.as_ref() == Some(&key) && self.holds_who(p)) else { return Ok(None) };
+        let one_by_one = |args: Value| -> Result<SlotEvals> {
+            let mut out = SlotEvals::default();
+            for (slot, what) in args["slots"].as_object().into_iter().flatten() {
+                let r: SlotEvals = serde_json::from_value(self.call_on(&key, "evaluateSlots", json!({ "slots": { slot: what } }))?)?;
+                (out.base, _) = (r.base, out.slots.extend(r.slots));
+                std::thread::sleep(std::time::Duration::from_millis(1)); // let a waiting item check in
+            }
+            Ok(out)
+        };
+        let a = match self.for_other_maps(&last, p, &one_by_one) {
+            Err(e) if e.to_string() == "stale" => return Ok(None),
+            a => Arc::new(a?),
+        };
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let last = self.last.lock().unwrap().clone().filter(|a| a.key == Some(shown.key()) && self.holds_who(p));
-        last.map(|a| self.for_other_maps(&a, p)).transpose()
+        if !self.holds(&key) {
+            return Ok(None);
+        }
+        self.remember(p.key());
+        Ok(Some(a))
     }
     /// `a`, made with `analyze_aside`, is the one everybody asks about from now on.
     pub fn take_over(&self, p: &Request, a: &Arc<Analysis>) -> Result<()> {
@@ -387,27 +406,23 @@ impl Assistant {
         }
     }
     /// `a` with the rares to look for chosen again for `p`. Everything else about a character is the same whatever maps ask for.
-    fn for_other_maps(&self, a: &Analysis, p: &Request) -> Result<Arc<Analysis>> {
+    fn for_other_maps(&self, a: &Analysis, p: &Request, measure: &dyn Fn(Value) -> Result<SlotEvals>) -> Result<Analysis> {
         let mut out = Analysis { maps: p.maps, key: Some(p.key()), ..a.clone() };
         if let (Some(you), Some(c)) = (&a.you, &a.combat) {
             let _aim = crate::boss::aim(p.boss.as_ref());
             let _maps = crate::maps::aim(p.maps);
             crate::maps::look(&you.state.stats);
             let (lines, stats): (Vec<String>, Vec<Stats>) = c.probes.iter().map(|x| (x.line.clone(), x.stats.clone())).unzip();
-            self.find_rares(&mut out, you, level_of(&you.state, p), act_penalty(&p.act), &lines, &Probes { base: c.probe_base.clone(), lines: stats })?;
+            self.find_rares(&mut out, you, level_of(&you.state, p), act_penalty(&p.act), &lines, &Probes { base: c.probe_base.clone(), lines: stats }, measure)?;
         }
-        if !self.holds_who(p) {
-            bail!("Path of Building stopped while calculating. Try again.");
-        }
-        self.remember(p.key());
-        Ok(Arc::new(out))
+        Ok(out)
     }
     /// Per-slot values: current vs empty vs realistic rare (rare built from real mod tiers, valued by PoB).
-    fn find_rares(&self, out: &mut Analysis, you: &You, level: f64, penalty: f64, lines: &[String], pr: &Probes) -> Result<()> {
+    fn find_rares(&self, out: &mut Analysis, you: &You, level: f64, penalty: f64, lines: &[String], pr: &Probes, measure: &dyn Fn(Value) -> Result<SlotEvals>) -> Result<()> {
         let gd = self.gd.read().unwrap().clone();
         let weights = probe_weights(lines, pr, gd.as_deref(), level);
         out.items = self.item_layer(&you.details, &you.state.stats, out.plan.as_ref().map(|p| &p.details), level, penalty, &weights);
-        out.slots = Some(engine::choose_rares(&self.pob, gd.as_deref(), out.items.as_mut(), level, &you.details)?);
+        out.slots = Some(engine::choose_rares(measure, gd.as_deref(), out.items.as_mut(), level, &you.details)?);
         if let Some(gd) = &gd {
             out.stat_values = stat_values(gd, lines, level, out.items.as_ref());
         }
@@ -643,7 +658,7 @@ impl Assistant {
         out.nearby = if plan_details.is_none() { Some(pob.call("nearbyNotables", json!({ "maxDist": 7, "limit": 45 }))?) } else { None };
 
         let you = You { state: you_st, details: you_details };
-        self.find_rares(&mut out, &you, level, penalty, &lines, &pr)?;
+        self.find_rares(&mut out, &you, level, penalty, &lines, &pr, &|slots| pob.call("evaluateSlots", slots))?;
         // what each unique mod you wear is worth (shown as "you'd lose" when replacing it); optional
         out.unique_mods = pob.call("uniqueMods", json!({})).ok();
 

@@ -1370,14 +1370,14 @@ fn best_stats(worth: &[f64], prefix: &[bool]) -> (Vec<usize>, Option<usize>) {
 
 /// Settle the rare to look for in every slot, and measure what you wear, nothing, and that rare. Of the item engine's shortlist
 /// it gets the few stats Path of Building says help this character most, the most useful first: what the app tells you to
-/// look for is exactly what it measured.
-pub fn choose_rares(pob: &crate::pob::PobEngine, gd: Option<&GameData>, mut layer: Option<&mut ItemLayer>, level: f64, you: &crate::model::Details) -> anyhow::Result<SlotEvals> {
+/// look for is exactly what it measured. `measure`: calls `evaluateSlots` of the bridge.
+pub fn choose_rares(measure: &dyn Fn(serde_json::Value) -> anyhow::Result<SlotEvals>, gd: Option<&GameData>, mut layer: Option<&mut ItemLayer>, level: f64, you: &crate::model::Details) -> anyhow::Result<SlotEvals> {
     use crate::brain::worth;
     // (what a bare default attack does is no reason to pick a stat)
     let idle = crate::brain::main_group(you).is_none();
     let clean = |s: Stats| if idle { crate::brain::without_damage(s) } else { s };
     let ask = |slots: serde_json::Map<String, serde_json::Value>| -> anyhow::Result<SlotEvals> {
-        let mut r: SlotEvals = pob.call("evaluateSlots", serde_json::json!({ "slots": slots }))?;
+        let mut r = measure(serde_json::json!({ "slots": slots }))?;
         r.base = clean(r.base);
         for e in r.slots.values_mut() {
             (e.empty, e.ideal) = (clean(std::mem::take(&mut e.empty)), e.ideal.take().map(clean));
