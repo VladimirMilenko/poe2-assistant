@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::store::Store;
 use super::tabs::gold;
+use crate::assess::RefundBranch;
 use super::view::MainView;
 use super::*;
 use crate::assess::{delta, list, refund_plan, summary, Delta};
@@ -56,6 +57,18 @@ struct Marks {
 fn tree_step(p: Option<&BrainPlan>) -> Option<&Step> {
     p.and_then(|p| p.steps.iter().find(|s| matches!(s.kind, StepKind::Points | StepKind::Respec)))
 }
+/// The passives a step is about. A step that doesn't list them is matched by the goal it names ("Spend 4 points toward Full
+/// Salvo"), so there is always something to show on the tree. The goal comes last: it's the one that gets the label.
+pub fn step_nodes(a: &Analysis, s: &Step) -> Vec<i64> {
+    if !s.nodes.is_empty() || !matches!(s.kind, StepKind::Points | StepKind::Respec) {
+        return s.nodes.clone();
+    }
+    let names = |n: &str| s.title.ends_with(n) || s.how.last().map_or(false, |h| h.ends_with(n));
+    next_wins(a).into_iter().filter(|w| names(&w.1)).max_by_key(|w| w.1.len()).map(|w| goal_last(w.4, w.0)).unwrap_or_default()
+}
+fn goal_last(path: Vec<i64>, goal: i64) -> Vec<i64> {
+    path.into_iter().filter(|x| *x != goal).chain([goal]).collect()
+}
 /// Passives of the build (or nearby, without one) worth going for: (id, name, points, gain), best value per point first.
 fn next_wins(a: &Analysis) -> Vec<(i64, String, f64, Delta, Vec<i64>)> {
     let mut v: Vec<(i64, String, f64, Delta, Vec<i64>)> = match (&a.divergence, &a.nearby) {
@@ -85,7 +98,7 @@ fn marks(a: Option<&Analysis>, plan: Option<&BrainPlan>) -> Marks {
     for id in &you.details.node_ids {
         cls.insert(*id, Cls::Yours);
     }
-    let step = tree_step(plan).filter(|s| !s.nodes.is_empty());
+    let step = tree_step(plan).map(|s| step_nodes(a, s)).filter(|n| !n.is_empty());
     for (i, (id, _, points, d, path)) in next_wins(a).into_iter().enumerate() {
         // the plan's own points are what to take next; without a plan, the way to the best few
         if step.is_none() && i < 3 {
@@ -97,18 +110,28 @@ fn marks(a: Option<&Analysis>, plan: Option<&BrainPlan>) -> Marks {
         }
         info.insert(id, format!("{points} points to get here: {}", summary(&d).replace('-', "−")));
     }
-    for id in step.iter().flat_map(|s| &s.nodes) {
+    for id in step.iter().flatten() {
         cls.insert(*id, if cls.get(id) == Some(&Cls::Yours) { Cls::Refund } else { Cls::Win });
     }
     let (branches, connectors) = refund_plan(a);
     for b in &branches {
-        for id in &b.ids {
-            cls.insert(*id, Cls::Refund);
+        // useful ones stay as they are: the page says to keep them for now
+        if b.give_back() {
+            for id in &b.ids {
+                cls.insert(*id, Cls::Refund);
+            }
         }
         info.insert(b.id, format!("Not in the build. {} here. Losing it: {}", plural(b.points, "point"), summary(&b.loss).replace('-', "−")));
     }
     for x in connectors {
         info.insert(x.id, format!("Not in the build, but the way to {}", list(&x.keeps)));
+    }
+    // campaign rewards sit loose in the middle of the tree: nothing to do with them, so they don't light up
+    for (id, _) in crate::journey::QUEST_NODES {
+        if cls.get(id) == Some(&Cls::Yours) {
+            info.insert(*id, "A campaign reward. You have it.".into());
+        }
+        cls.remove(id);
     }
     Marks { cls, info }
 }
@@ -353,8 +376,10 @@ impl Render for TreeView {
                         "jewel" => (36.0, 2.2),
                         _ => (25.0, 1.1),
                     };
-                    let r = (base * z).max(min);
                     let cls = m2.cls.get(&n.id).copied().unwrap_or(Cls::Other);
+                    // on a small tree the unlit ones shrink with it, or they'd run together into a grey mass
+                    let min = if cls == Cls::Other { min * (z / 0.045).clamp(0.45, 1.0) } else { min };
+                    let r = (base * z).max(min);
                     let big = n.t == "notable" || n.t == "keystone" || n.t == "jewel";
                     let ring_col = match cls {
                         Cls::Other => if big { c(0x4a4a51) } else { c(0x333338) },
@@ -445,6 +470,12 @@ impl Render for TreeView {
             .id("tree")
             .relative()
             .size_full()
+            // (Windows has no grabbing hand: while dragging it's the arrow there)
+            .map(|d| match (self.drag.as_ref().map_or(false, |x| x.3), self.hover.is_some()) {
+                (true, _) => d.cursor_grabbing(),
+                (_, true) => d.cursor_pointer(),
+                _ => d,
+            })
             .child(canvas_el)
             .children(label)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -527,22 +558,23 @@ impl MainView {
         let s = self.store.read(cx);
         let tree: AnyElement = if s.tree.is_some() { self.tree_view.clone().into_any_element() } else { div().size_full().flex().items_center().justify_center().child(working("Drawing the tree")).into_any_element() };
         let key = |hex: u32, t: &'static str| row().flex_none().gap(px(6.)).child(div().size(px(8.)).rounded_full().bg(c(hex))).child(label(t));
-        let back = !refund_plan(&a).0.is_empty();
+        let back = refund_plan(&a).0.iter().any(|b| b.give_back());
+        let wide = f32::from(window.viewport_size().width) >= 1080.0;
         let legend = row()
             .flex_none()
             .flex_wrap()
             .gap_x(px(S16))
             .gap_y(px(S4))
-            .px(px(S16))
+            .px(px(if wide { S16 } else { MARGIN }))
             .py(px(S16))
-            .child(key(INK, "yours"))
-            .child(key(GOOD, "take next"))
-            .when(a.divergence.is_some(), |r| r.child(key(tone_hex_of(Cls::Plan), "later in the build")))
-            .when(back, |r| r.child(key(WARN, "give back")));
+            .child(key(INK, "Yours"))
+            .child(key(GOOD, "Take next"))
+            .when(a.divergence.is_some(), |r| r.child(key(tone_hex_of(Cls::Plan), "Later in the build")))
+            .when(back, |r| r.child(key(WARN, "Give back")));
         let canvas_ = div().flex().flex_col().overflow_hidden().child(div().flex_1().min_h_0().w_full().overflow_hidden().child(tree)).child(legend);
         let side = self.tree_side(s, &a, &me);
         // beside the tree when there is room, under it when there isn't
-        if f32::from(window.viewport_size().width) >= 1080.0 {
+        if wide {
             div()
                 .size_full()
                 .flex()
@@ -576,34 +608,33 @@ impl MainView {
         // the next step
         let step = tree_step(s.brain.as_deref());
         if let Some(st) = step {
-            let (tv, ids) = (tv.clone(), st.nodes.clone());
+            let (tv, ids) = (tv.clone(), step_nodes(a, st));
             out = out.child(
                 col()
-                    .gap(px(S12))
-                    .child(col().gap(px(S4)).child(title(st.title.clone())).child(gain(&st.gain, false)))
-                    .when(!st.why.is_empty(), |d| d.child(small(st.why.clone())))
-                    .child(col().gap(px(S4)).children(st.how.iter().enumerate().map(|(i, h)| row().items_start().gap(px(S12)).child(fact(format!("{}", i + 1)).w(px(12.)).flex_none().text_color(c(FAINT))).child(fact(h.clone()).flex_1()))))
+                    .gap(px(S16))
+                    .child(side_head(&st.title, &st.gain, &st.why))
+                    .child(how_lines(&st.how, true))
                     .when(!ids.is_empty(), |d| d.child(row().pt(px(S4)).child(primary("tree-show", "Show me").on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx)))))),
             );
         } else if let Some((id, name, n, d, path)) = wins.first().cloned() {
             let tv = tv.clone();
-            // the goal last: it's the one that gets the label
-            let ids: Vec<i64> = path.into_iter().filter(|x| *x != id).chain([id]).collect();
+            let ids = goal_last(path, id);
             out = out.child(
                 col()
-                    .gap(px(S12))
-                    .child(col().gap(px(S4)).child(title(format!("Go for {name}"))).child(gain(&d, false)))
-                    .child(small(format!("{} away. The most you can get for each point from where you are.", points(n))))
+                    .gap(px(S16))
+                    .child(side_head(&format!("Go for {name}"), &d, &format!("{} away. The most you can get for each point from where you are.", points(n))))
                     .child(row().pt(px(S4)).child(primary("tree-show", "Show me").on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx))))),
             );
         } else {
-            out = out.child(title("Nothing left to take nearby"));
+            out = out.child(narrow_lead("Nothing left to take nearby"));
         }
 
         let win_row = |id: i64, name: &str, n: f64, d: &Delta| {
-            press_row(("win", id as usize)).py(px(10.)).gap(px(S12)).child(art_tile(art(id), Ico::Star, 36.)).child(col().flex_1().gap(px(0.)).child(body(name.to_string())).child(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(label(points(n))).child(gain(d, false).text_size(px(T_SMALL)).line_height(px(19.))))).on_click(go(id))
+            press_row(("win", id as usize)).py(px(10.)).gap(px(S12)).child(art_tile(art(id), Ico::Star, 36.)).child(col().flex_1().gap(px(0.)).child(body(name.to_string())).child(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(label(points(n))).child(gain_or(d, false, "").text_size(px(T_SMALL)).line_height(px(19.))))).on_click(go(id))
         };
-        let rest: Vec<_> = wins.iter().skip(step.is_none() as usize).take(8).collect();
+        // the step's own goal isn't repeated here
+        let goal = step.and_then(|st| step_nodes(a, st).last().copied()).or(wins.first().filter(|_| step.is_none()).map(|w| w.0));
+        let rest: Vec<_> = wins.iter().filter(|w| Some(w.0) != goal).take(8).collect();
         if !rest.is_empty() {
             let heading = if a.divergence.is_some() { "Close by in the build" } else { "Close by" };
             out = out.child(col().gap(px(S4)).child(title(heading)).child(rows(rest.iter().map(|(id, name, n, d, _)| win_row(*id, name, *n, d)))));
@@ -613,9 +644,16 @@ impl MainView {
         let (branches, connectors) = refund_plan(a);
         if !branches.is_empty() {
             let plan = s.misc.as_ref().and_then(|m| crate::extras::respec_plan(a, m));
-            let price = |id: i64| plan.as_ref().and_then(|p| p.steps.iter().find(|x| x.id == id)).map(|x| x.gold);
-            let line = |b: &crate::assess::RefundBranch| {
-                let cost = price(b.id).filter(|g| *g > 0.0).map(|g| format!(", {} gold", gold(g))).unwrap_or_default();
+            let price = |id: i64| plan.as_ref().and_then(|p| p.steps.iter().find(|x| x.id == id));
+            let line = |b: &RefundBranch| {
+                let cost = match price(b.id) {
+                    // ascendancy points cost five times as much: say why the price jumps
+                    Some(x) => {
+                        let what = if x.ascendancy_points > 0 { format!(", {} of them ascendancy", if x.ascendancy_points == b.points { "all".into() } else { x.ascendancy_points.to_string() }) } else { String::new() };
+                        if x.gold > 0.0 { format!("{what}, {} gold", gold(x.gold)) } else { what }
+                    }
+                    None => String::new(),
+                };
                 press_row(("ref", b.id as usize))
                     .py(px(10.))
                     .gap(px(S12))
@@ -623,10 +661,14 @@ impl MainView {
                     .child(col().flex_1().gap(px(0.)).child(body(b.name.clone())).child(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(label(format!("{}{cost}", plural(b.points, "point")))).child(gain_or(&minus(&b.loss), false, "you lose nothing").text_size(px(T_SMALL)).line_height(px(19.)))))
                     .on_click(go(b.id))
             };
-            let (cheap, useful): (Vec<_>, Vec<_>) = branches.iter().partition(|b| price(b.id).is_some() || b.loss.value < 0.01);
+            let (cheap, useful): (Vec<_>, Vec<_>) = branches.iter().partition(|b| b.give_back());
             if !cheap.is_empty() {
                 let about = match &plan {
-                    Some(p) if p.gold > 0.0 => format!("Not in the build, and they do little for you. {} back for {} gold.", points(p.points as f64), gold(p.gold)),
+                    Some(p) if p.gold > 0.0 => {
+                        let asc: usize = p.steps.iter().map(|x| x.ascendancy_points).sum();
+                        let more = if asc > 0 { format!(" and {}", plural(asc, "ascendancy point")) } else { String::new() };
+                        format!("Not in the build, and they do little for you. {}{more} back for {} gold{}.", points(p.points as f64), gold(p.gold), if p.points + asc > 1 { format!(", about {} a point", gold(p.gold_per_point)) } else { String::new() })
+                    }
                     _ => "Not in the build, and they do little for you.".into(),
                 };
                 let mut d = col().gap(px(S4)).child(title("Give back")).child(small(about)).child(rows(cheap.iter().map(|b| line(b))));
@@ -655,6 +697,14 @@ impl MainView {
         }
         out
     }
+}
+
+/// The page's sentence, sized for the narrow column.
+fn narrow_lead(t: &str) -> Div {
+    lead(sentences(t)).text_size(px(28.)).line_height(px(36.))
+}
+fn side_head(what: &str, gives: &Delta, why: &str) -> Div {
+    col().gap(px(S8)).child(narrow_lead(what)).child(gain(gives, false).text_size(px(T_TITLE)).line_height(px(28.))).when(!why.is_empty(), |d| d.child(small(sentences(why))))
 }
 
 /// What you lose, as a change: a loss of 3% is −3%.

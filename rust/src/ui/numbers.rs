@@ -3,7 +3,6 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::store::Store;
-use super::tabs::switch_row;
 use super::view::MainView;
 use super::*;
 use crate::assess::{cap, delta, fmt_num, list, tidy, Delta};
@@ -29,19 +28,19 @@ impl MainView {
             ),
         );
         let plain = |s: &Stats, k: &str| fmt_num(s.get(k), 0);
-        let pct = |s: &Stats, k: &str| s.get(k).map(|v| format!("{v:.0}%")).unwrap_or("–".into());
+        let pct = |s: &Stats, k: &str| s.get(k).map(|v| minus_sign(&format!("{v:.0}%"))).unwrap_or("–".into());
         let line = |what: &str, y: String, b: Option<String>, bad: bool| {
             slim_row()
                 .child(body(what.to_string()).flex_1().text_color(c(SOFT)))
                 .child(body(y).w(px(112.)).flex_none().text_right().font_features(tabular()).when(bad, |d| d.text_color(c(WARN))))
                 .children(b.map(|b| body(b).w(px(112.)).flex_none().text_right().font_features(tabular()).text_color(c(FAINT))))
         };
-        let table = |heading: &str, first: bool, v: Vec<Div>| {
-            let cols = first.then(|| row().gap(px(S16)).flex_none().child(label("You").w(px(112.)).text_right()).when(build.is_some(), |r| r.child(label("The build").w(px(112.)).text_right())));
-            col().gap(px(S4)).child(row().items_end().gap(px(S16)).child(title(heading.to_string()).flex_1()).children(cols)).child(rows(v))
+        let table = |heading: &str, v: Vec<Div>| {
+            let cols = row().gap(px(S16)).flex_none().child(label("You").w(px(112.)).text_right()).when(build.is_some(), |r| r.child(label("The build").w(px(112.)).text_right()));
+            col().gap(px(S4)).child(row().items_end().gap(px(S16)).child(title(heading.to_string()).flex_1()).when(build.is_some(), |r| r.child(cols))).child(rows(v))
         };
         let of = |keys: &[(&str, &str)], f: &dyn Fn(&Stats, &str) -> String, bad: &dyn Fn(&str) -> bool| -> Vec<Div> { keys.iter().map(|(l, k)| line(l, f(you, k), build.map(|b| f(b, k)), bad(k))).collect() };
-        let speed = |s: &Stats| s.get("EffectiveMovementSpeedMod").map(|m| format!("{:+.0}%", (m - 1.0) * 100.0)).unwrap_or("–".into());
+        let speed = |s: &Stats| s.get("EffectiveMovementSpeedMod").map(|m| minus_sign(&format!("{:+.0}%", (m - 1.0) * 100.0))).unwrap_or("–".into());
 
         let mut offence = vec![line("Damage per second", n(dps_of(you)), build.map(|b| n(dps_of(b))), false)];
         offence.extend(of(&[("Hit chance", "HitChance"), ("Critical hit chance", "CritChance")], &pct, &|_| false));
@@ -60,14 +59,18 @@ impl MainView {
             _ => "ReqInt",
         };
         let attrs = of(&[("Strength", "Str"), ("Dexterity", "Dex"), ("Intelligence", "Int")], &plain, &|k| you.g(need(k)) > you.g(k));
-        let pools = of(&[("Mana", "Mana"), ("Spirit", "Spirit"), ("Spirit left over", "SpiritUnreserved")], &plain, &|k| k == "SpiritUnreserved" && you.g(k) < 0.0);
+        let mut pools = of(&[("Mana", "Mana")], &plain, &|_| false);
+        // a guide without its spirit gear works out to "0, 127 short": that says nothing about the build
+        let spirit = |k: &str| build.map(|b| if b.g("Spirit") > 0.0 && b.g("SpiritUnreserved") >= 0.0 { plain(b, k) } else { "–".into() });
+        pools.push(line("Spirit", plain(you, "Spirit"), spirit("Spirit"), false));
+        pools.push(line("Spirit left over", plain(you, "SpiritUnreserved"), spirit("SpiritUnreserved"), you.g("SpiritUnreserved") < 0.0));
         page()
             .child(head)
-            .child(table("Attacking", true, offence))
-            .child(table("Staying alive", false, defence))
-            .child(table("Resistances", false, resist))
-            .child(table("Mana and spirit", false, pools))
-            .child(table("Attributes", false, attrs))
+            .child(table("Attacking", offence))
+            .child(table("Staying alive", defence))
+            .child(table("Resistances", resist))
+            .child(table("Mana and spirit", pools))
+            .child(table("Attributes", attrs))
             .child(small("Tankiness is how much damage it takes to kill you, with armour, evasion, block and resistances counted. Elemental resistances stop at 75%, and later acts lower them.").max_w(px(620.)))
             .into_any_element()
     }
@@ -111,19 +114,19 @@ impl MainView {
         let mut more: Vec<Div> = vec![];
         if !quiet_.is_empty() {
             let k = quiet_.len();
-            more.push(self.fold("sit-rest", "Other conditions", small(format!("{} that change nothing for you", cap(&count(k)))), || rows(quiet_.into_iter().map(sit)).into_any_element(), &me));
+            more.push(self.fold("sit-rest", "Other conditions", Some(format!("{} that change nothing for you.", cap(&count(k))).into()), None, || rows(quiet_.into_iter().map(sit)).into_any_element(), &me));
         }
         let mut probes: Vec<(String, Delta)> = cb.probes.iter().map(|p| (p.line.clone(), delta(&p.stats, &cb.probe_base))).collect();
         probes.sort_by(|a, b| b.1.value.total_cmp(&a.1.value));
         if !probes.is_empty() {
             let best = tidy(&probes[0].0);
             let inside = || rows(probes.into_iter().take(14).map(|(l, d)| slim_row().child(body(tidy(&l)).flex_1()).child(gain_or(&d, true, "nothing").flex_none().max_w(px(236.)).justify_end()))).into_any_element();
-            more.push(self.fold("probes", "What a stat would add", small(format!("Most: {best}")), inside, &me));
+            more.push(self.fold("probes", "What a stat would add", Some(format!("Most: {best}.").into()), None, inside, &me));
         }
         page()
             .child(head)
             .child(skill)
-            .child(section("What's true in the fight", Some("What your skills cause is already on. The number is what it's worth to you.".into())).child(rows(on_.into_iter().map(sit))))
+            .child(section("During the fight", Some("Turn on what applies. What your skills do is already on. The number is what it adds.".into())).child(rows(on_.into_iter().map(sit))))
             .when(!more.is_empty(), |d| d.child(section("Details", None).child(rows(more))))
             .into_any_element()
     }
@@ -165,6 +168,10 @@ fn plain_label(t: &str) -> String {
     if let Some(r) = t.strip_prefix("Are you ") {
         return format!("You are {}", low(r));
     }
+    // "Have your totems hit recently" → "Your totems have hit recently"
+    if let Some((who, did)) = t.strip_prefix("Have your ").and_then(|r| r.split_once(' ')) {
+        return format!("Your {} have {}", low(who), low(did));
+    }
     if let Some(r) = t.strip_prefix("Have you ") {
         return format!("You have {}", low(r));
     }
@@ -182,6 +189,5 @@ fn situation_row(x: &Situation, d: Option<Delta>, store: &Entity<Store>) -> Stat
         (_, true) => Some("Your skills do this"),
         _ => None,
     };
-    let name = row().gap(px(S16)).child(div().flex_1().min_w_0().child(plain_label(&x.label))).children(d.map(|d| gain_end(&d, false)));
-    switch_row(format!("sit-{}", x.var), name, about.map(Into::into), x.on, store, move |s, cx| s.toggle_situation(&var, !on, auto, cx))
+    super::tabs::switch_row_with(format!("sit-{}", x.var), plain_label(&x.label), about.map(Into::into), d.map(|d| gain_end(&d, false)), x.on, store, move |s, cx| s.toggle_situation(&var, !on, auto, cx))
 }

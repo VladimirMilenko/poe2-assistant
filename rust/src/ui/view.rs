@@ -28,8 +28,11 @@ pub struct MainView {
     /// what the player opened, by key: a slot name, "step-…", "shop", … (survives re-renders and page changes)
     pub expanded: std::collections::HashSet<String>,
     opened_at: std::collections::HashMap<String, std::time::Instant>,
+    /// the check the paste field shows (`Store::check_no`)
+    pasted_no: u64,
 }
 
+const RAIL: f32 = 208.;
 /// The rail: what you do while playing, then your character, then the app.
 const NAV: &[&[Tab]] = &[&[Tab::Home, Tab::Item, Tab::Journey, Tab::Coach], &[Tab::Gear, Tab::Skills, Tab::Passives, Tab::Stats], &[Tab::Setup]];
 
@@ -46,7 +49,7 @@ impl MainView {
         };
         let plan_input = ta("Link or code", "", window, cx);
         let char_input = ta("Path of Building: Import from account, then Export", &st.char_text, window, cx);
-        let item_input = ta("Paste an item here", &st.candidate, window, cx);
+        let item_input = ta("Paste an item here", "", window, cx);
         let key_input = cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-…").masked(true));
         let session_input = cx.new(|cx| InputState::new(window, cx).placeholder("POESESSID").masked(true));
         let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("…\\Path of Exile 2\\logs\\Client.txt"));
@@ -55,7 +58,7 @@ impl MainView {
         let chat_input = ta("Your question", "", window, cx);
         let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("A name for it"));
         let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo, or a folder").default_value(crate::selfupdate::source().unwrap_or_default()));
-        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default() }
+        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default(), pasted_no: 0 }
     }
 
     // ───────── what's open ─────────
@@ -85,19 +88,26 @@ impl MainView {
             _ => d.into_any_element(),
         }
     }
-    /// A row that opens: a name, a few words about what's inside, and the content under it.
-    pub fn fold(&self, key: &str, name: impl IntoElement, about: impl IntoElement, content: impl FnOnce() -> AnyElement, me: &Entity<Self>) -> Div {
+    /// A row that opens: its name, a line about it underneath, how it stands now at the right, and the content under it.
+    pub fn fold(&self, key: &str, name: impl IntoElement, about: Option<SharedString>, state: Option<Div>, content: impl FnOnce() -> AnyElement, me: &Entity<Self>) -> Div {
         let open = self.is_open(key);
-        col()
-            .gap(px(0.))
-            .child(
-                press_row(SharedString::from(format!("fold-{key}")))
-                    .child(body(name).w(px(200.)).flex_none())
-                    .child(div().flex_1().min_w_0().child(about))
-                    .child(chevron(open))
-                    .on_click(Self::toggler(me, key)),
-            )
-            .when(open, |d| d.child(self.reveal(key, div().pt(px(S8)).pb(px(S24)).child(content()))))
+        self.opening(
+            key,
+            press_row(SharedString::from(format!("fold-{key}")))
+                .child(col().gap(px(0.)).flex_1().child(body(name)).children(about.map(small)))
+                .children(state.map(|s| s.flex_none().max_w(px(280.)).text_right()))
+                .child(chevron(open)),
+            content,
+            me,
+        )
+    }
+    /// The same as a line of a two-column table: what, then what about it.
+    pub fn fold_line(&self, key: &str, name: impl IntoElement, about: impl IntoElement, content: impl FnOnce() -> AnyElement, me: &Entity<Self>) -> Div {
+        let open = self.is_open(key);
+        self.opening(key, press_row(SharedString::from(format!("fold-{key}"))).child(body(name).w(px(160.)).flex_none()).child(div().flex_1().min_w_0().child(about)).child(chevron(open)), content, me)
+    }
+    fn opening(&self, key: &str, head: Stateful<Div>, content: impl FnOnce() -> AnyElement, me: &Entity<Self>) -> Div {
+        col().gap(px(0.)).child(head.on_click(Self::toggler(me, key))).when(self.is_open(key), |d| d.child(self.reveal(key, div().pt(px(S8)).pb(px(S24)).child(content()))))
     }
 
     /// The rail: who you are, the pages, and at the bottom the overlay and whether the numbers are current.
@@ -112,7 +122,9 @@ impl MainView {
                 let plan = s.analysis.as_ref().and_then(|a| a.plan.as_ref()).map(|p| format!(", following {}", p.name)).unwrap_or_default();
                 (y.state.who().to_string(), format!("Level {}{plan}", y.state.level))
             }
-            None => ("PoE2 Assistant".to_string(), if s.busy { "Reading your character…" } else { "No character yet" }.to_string()),
+            // (while it's being read, the page says so)
+            None if s.error.is_some() => ("PoE2 Assistant".to_string(), "Couldn't read your character".to_string()),
+            None => ("PoE2 Assistant".to_string(), if s.busy || s.syncing { "" } else { "No character yet" }.to_string()),
         };
         let open = several && self.is_open("setups");
         let who = div()
@@ -172,7 +184,7 @@ impl MainView {
         } else if s.busy {
             "Calculating…".to_string()
         } else if s.error.is_some() {
-            "Couldn't calculate".to_string()
+            if s.analysis.is_some() { "Out of date" } else { "Couldn't calculate" }.to_string()
         } else if s.brain_busy {
             "Planning…".to_string()
         } else if s.analysis.is_none() {
@@ -199,7 +211,7 @@ impl MainView {
             .px(px(BLEED))
             .justify_between()
             .child(col().gap(px(0.)).child(body("Overlay").text_color(c(SOFT))).child(label("Ctrl+Shift+Space")))
-            .child(gpui_kit::component::switch::Switch::new("nav-overlay").cursor_pointer().checked(s.overlay_visible).on_click(super::tabs::on(&store, |s, cx| s.toggle_overlay(cx))));
+            .child(gpui_kit::component::switch::Switch::new("nav-overlay").cursor_pointer().checked(s.overlay_on()).on_click(super::tabs::on(&store, |s, cx| s.toggle_overlay(cx))));
         let foot = col()
             .gap(px(S8))
             .child(overlay)
@@ -207,7 +219,7 @@ impl MainView {
 
         div()
             .id("rail")
-            .w(px(208.))
+            .w(px(RAIL))
             .flex_none()
             .h_full()
             .flex()
@@ -224,7 +236,8 @@ impl MainView {
 
     fn toasts(&self, s: &Store) -> impl IntoElement {
         let store = self.store.clone();
-        div().absolute().bottom(px(S24)).right(px(S24)).flex().flex_col().gap(px(S8)).w(px(360.)).children(s.toasts.iter().map(|t| {
+        // in the middle of the page's foot: the numbers and buttons of the rows are on the right
+        div().absolute().bottom(px(S24)).left(px(RAIL)).right_0().flex().flex_col().items_center().gap(px(S8)).children(s.toasts.iter().map(|t| {
             // long messages (errors from the trade site, file paths) wrap inside the card and are capped
             let mut msg: String = t.text.chars().take(260).collect();
             if t.text.chars().count() > 260 {
@@ -233,7 +246,7 @@ impl MainView {
             let id = t.id;
             let st2 = store.clone();
             let toast = note(t.tone, sentences(&msg))
-                .w_full()
+                .max_w(px(440.))
                 .px(px(S16))
                 .py(px(S12))
                 .rounded(px(R_CARD))
@@ -275,27 +288,42 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
         let tab = store.read(cx).tab;
+        // the paste field holds the item the answer is about
+        let (no, raw) = (store.read(cx).check_no, store.read(cx).st.candidate.clone());
+        if no != self.pasted_no {
+            self.pasted_no = no;
+            self.item_input.update(cx, |i, cx| i.set_value(raw, window, cx));
+        }
         let content = match tab {
             Tab::Home => self.home(cx),
-            Tab::Item => self.item_tab(cx),
+            Tab::Item => self.item_tab(window, cx),
             Tab::Combat => self.combat_tab(cx),
             Tab::Gear => self.gear_tab(cx),
             Tab::Skills => self.skills_tab(cx),
             Tab::Stats => self.stats_tab(cx),
-            Tab::Setup => self.setup_tab(cx),
+            Tab::Setup => self.setup_tab(window, cx),
             Tab::Journey => self.journey_tab(cx),
-            Tab::Coach => self.coach_tab(cx),
+            Tab::Coach => self.coach_tab(window, cx),
             Tab::Passives => self.passives(window, cx),
         };
         let body: AnyElement = if tab == Tab::Passives {
             // the tree goes to the edges of the window; its page places the rest
             div().flex_1().min_w_0().h_full().child(content).into_any_element()
         } else {
-            // two views of one page: plain words, the current one bright
+            // two views of one page, the current one underlined
             let views = matches!(tab, Tab::Stats | Tab::Combat).then(|| {
                 row().gap(px(S24)).children([(Tab::Stats, "Your numbers"), (Tab::Combat, "In a fight")].map(|(t, name)| {
                     let st2 = store.clone();
-                    body(name).id(name).cursor_pointer().text_color(c(if t == tab { INK } else { FAINT })).hover(|d| d.text_color(c(INK))).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.set_tab(t, cx)))
+                    let on = t == tab;
+                    body(name)
+                        .id(name)
+                        .pb(px(6.))
+                        .border_b_2()
+                        .border_color(if on { c(INK) } else { ca(INK, 0.0) })
+                        .cursor_pointer()
+                        .text_color(c(if on { INK } else { SOFT }))
+                        .hover(|d| d.text_color(c(INK)))
+                        .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.set_tab(t, cx)))
                 }))
             });
             // each page has its own scroll position

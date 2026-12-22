@@ -1,6 +1,5 @@
 //! Ask the coach: one field, the newest answer right under it. The coach (Claude) tries things on your character before it
 //! answers. Without a key the page says what it would do and how to turn it on.
-use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -10,27 +9,35 @@ use super::view::MainView;
 use super::*;
 use crate::assess::{build_advice, cap, stat_values, summary, Tab, Tone};
 
+/// Where a key for the coach is made.
+pub const KEY_PAGE: &str = "https://console.anthropic.com/settings/keys";
+
 impl MainView {
-    pub fn coach_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn coach_tab(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.clone();
         let s = store.read(cx);
         if !s.key_present {
-            let ask = |t: &'static str| title(t).text_color(c(FAINT));
+            // the questions lead to the one step that's missing, like the button
+            let me = cx.entity();
+            let to_key = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                me.update(cx, |this, cx| {
+                    this.open("ai-key");
+                    this.store.update(cx, |s, cx| s.set_tab(Tab::Setup, cx));
+                })
+            };
+            let ask = |i: usize, t: &'static str| press_row(("ex", i)).child(body(format!("“{t}”")).flex_1()).child(arrow()).on_click(to_key.clone());
             return page()
                 .child(
                     col()
                         .gap(px(S32))
                         .child(empty("Ask anything about your character", "The coach tries things on your character before it answers, so you get your numbers and not general advice."))
-                        .child(col().gap(px(S8)).child(ask("Is this ring better than mine?")).child(ask("Which support should I drop?")).child(ask("What should I take next on the tree?"))),
+                        .child(rows([ask(0, "Is this ring better than mine?"), ask(1, "Which support should I drop?"), ask(2, "What should I take next on the tree?")])),
                 )
                 .child(
                     col()
                         .gap(px(S16))
-                        .child(small("It runs on Claude and needs your own Anthropic API key. Everything else in the app works without it.").max_w(px(620.)))
-                        .child(row().child(primary("to-setup", "Add your key").on_click(cx.listener(|this, _, _, cx| {
-                            this.open("ai-key");
-                            this.store.update(cx, |s, cx| s.set_tab(Tab::Setup, cx));
-                        })))),
+                        .child(body("The coach is Claude, and needs a key once. A key is a password you create on Anthropic's website; you pay them for what you use. Everything else in the app works without it.").max_w(px(620.)).text_color(c(SOFT)))
+                        .child(row().gap(px(S16)).child(primary("to-setup", "Add your key").on_click(to_key.clone())).child(link("get-key", "Get a key").on_click(|_, _, cx| cx.open_url(KEY_PAGE)))),
                 )
                 .into_any_element();
         }
@@ -42,7 +49,7 @@ impl MainView {
             input.update(cx, |i, cx| i.set_value("", window, cx));
             st2.update(cx, |s, cx| s.chat_send(q, cx));
         });
-        let ask = object().child(Textarea::new(&self.chat_input).h(px(96.))).child(row().gap(px(S16)).child(send).when(s.chat_busy, |r| r.child(small("Trying things on your character…"))));
+        let ask = pad(&self.chat_input, 72., self.chat_input.focus_handle(cx).is_focused(window), row().gap(px(S16)).child(send).when(s.chat_busy, |r| r.child(small("Trying things on your character…"))));
         let mut out = page().child(col().gap(px(S32)).child(page_head(lead("Ask anything"), "Answers are tried on your own character first. Paste an item to ask about it.")).child(ask));
 
         // the newest question and its answer first
@@ -69,7 +76,7 @@ impl MainView {
         // a few questions from what was found, one click each
         let mut qs: Vec<(String, String)> = vec![];
         if let Some(a) = s.analysis.as_ref().filter(|a| a.you.is_some()) {
-            qs.extend(build_advice(a).into_iter().take(3).map(|x| (x.title.split(" — ").next().unwrap_or(&x.title).to_string(), format!("Explain this and how to do it step by step: {}", x.title))));
+            qs.extend(build_advice(a).into_iter().take(3).map(|x| (x.title.clone(), format!("Explain this and how to do it step by step: {}", x.title))));
             if let Some((sv, d)) = stat_values(a).into_iter().next() {
                 qs.push(("Get more of my best stat".into(), format!("My best stat seems to be \"{}\" ({}). Where and how do I get more of it?", sv.roll_text, summary(&d))));
             }

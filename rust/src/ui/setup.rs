@@ -1,7 +1,7 @@
 //! Setup: two things to give (a build, a character), then settings as one line each. Every line says what it is now and
 //! opens to change it; nothing optional takes room until it's asked for.
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputState, Textarea};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -21,7 +21,7 @@ fn inside(t: impl IntoElement) -> Div {
 }
 
 impl MainView {
-    pub fn setup_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn setup_tab(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity();
         let store = self.store.clone();
         let s = store.read(cx);
@@ -30,28 +30,33 @@ impl MainView {
         let who = s.analysis.as_ref().and_then(|a| a.you.as_ref()).map(|y| format!("{}, level {}", y.state.who(), y.state.level));
         let has_char = s.st.use_account || !s.st.char_text.trim().is_empty() || !s.st.gear.is_empty();
 
-        let head = match (has_build, has_char) {
-            (true, true) => page_head(lead("You're all set"), "Everything below is optional, or already done."),
-            (false, true) => page_head(lead("One thing left"), "Load the build you follow, and the app can say what to do next."),
-            (true, false) => page_head(lead("One thing left"), "Connect your character, and the app can say what to do next."),
-            _ => page_head(lead("Two things to start"), "The build you follow, and the character you play."),
+        let head = if !has_char {
+            page_head(lead("Connect your character"), "That's all the app needs to say what helps you most.")
+        } else if s.error.is_some() && s.analysis.is_none() {
+            page_head(lead("Your character couldn't be read"), "Open your character below and connect it again, or paste a new code.")
+        } else {
+            page_head(lead("You're ready"), "Everything below is optional, or already done.")
         };
         let mut start = col().gap(px(S32)).child(head);
         // what's missing is open, with the page's one main button; what's done is a line
         let mut done: Vec<Div> = vec![];
-        if has_build {
-            done.push(self.fold("setup-build", "Your build", small(build_name).text_color(c(INK)), || self.build_part(s, &store, false).into_any_element(), &me));
-        } else {
-            start = start.child(object().child(title("The build you follow")).child(self.build_part(s, &store, true)));
-        }
+        let typing = |i: &Entity<gpui_kit::component::input::TextareaState>| i.focus_handle(cx).is_focused(window);
+        let (typing_build, typing_char) = (typing(&self.plan_input), typing(&self.char_input));
         if has_char {
-            let about = who.unwrap_or_else(|| if s.busy { "Reading it…".into() } else { "Loaded".into() });
-            done.push(self.fold("setup-char", "Your character", small(about).text_color(c(INK)), || self.char_part(s, &store, false).into_any_element(), &me));
+            let about = who.unwrap_or_else(|| if s.busy { "Reading it…".into() } else if s.error.is_some() { "Couldn't be read".into() } else { "Loaded".into() });
+            let inside = || col().gap(px(S24)).child(self.account_part(s, &store, false)).child(self.paste_part(s, &store, typing_char)).into_any_element();
+            done.push(self.fold("setup-char", "Your character", Some(about.into()), None, inside, &me));
         } else {
-            let part = col().gap(px(S16)).child(title("Your character")).child(self.char_part(s, &store, has_build));
-            start = start.child(if has_build { object().child(part) } else { part });
+            start = start.child(object().child(self.account_part(s, &store, true))).child(self.paste_part(s, &store, typing_char));
         }
+        let build_part = || self.build_part(s, &store, typing_build).into_any_element();
+        done.push(if has_build {
+            self.fold("setup-build", "Your build", Some(build_name.into()), None, build_part, &me)
+        } else {
+            self.fold("setup-build", "Follow a build", Some("Compares you with a guide and shows what it takes next. The app works without one.".into()), None, build_part, &me)
+        });
         if has_char {
+            let proven = s.analysis.as_ref().map_or(0, |a| crate::journey::proven_act(a));
             let st2 = store.clone();
             let acts = segmented("act", &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("endgame", "Maps")].map(|(v, t)| (v.to_string(), t)), &s.st.act, move |v: &String, _, cx| {
                 st2.update(cx, |s, cx| {
@@ -60,7 +65,7 @@ impl MainView {
                     s.analyze(cx);
                 })
             });
-            done.push(plain_row().flex_wrap().gap_y(px(S8)).child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body("The act you're in")).child(small("Later acts lower your resistances."))).child(acts));
+            done.push(plain_row().flex_wrap().gap_y(px(S8)).child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body("The act you're in")).child(small(if proven > 1 { format!("Later acts lower your resistances. Your character shows it got to act {proven}.") } else { "Later acts lower your resistances.".into() }))).child(acts));
         }
         if !done.is_empty() {
             start = start.child(rows(done));
@@ -74,24 +79,28 @@ impl MainView {
             .into_any_element()
     }
 
-    fn build_part(&self, s: &Store, store: &Entity<Store>, main: bool) -> Div {
+    fn build_part(&self, s: &Store, store: &Entity<Store>, typing: bool) -> Div {
         let input = self.plan_input.clone();
         let st2 = store.clone();
-        let load = if main { primary("plan-file", "Load a build file") } else { quiet("plan-file", "Load a build file") };
+        let load = quiet("plan-file", "Load a build file");
         let has = !s.st.plan_text.is_empty();
         inside("A .build file from the game's own planner. The game keeps them in Documents, My Games, Path of Exile 2, BuildPlanner.")
             .child(row().gap(px(S16)).child(load.on_click(on(store, |s, cx| s.load_build_file(cx)))).when(has, |r| r.child(link("plan-clear", "Stop following it").on_click(on(store, |s, cx| s.set_plan_text(String::new(), String::new(), cx))))))
             .child(small("Or paste a link or a code: Maxroll, pobb.in, poe.ninja, Path of Building."))
-            .child(Textarea::new(&self.plan_input).h(px(72.)))
-            .child(row().child(quiet("plan-apply", "Use what I pasted").busy(s.plan_busy).on_click(move |_, window, cx| {
-                let t = input.read(cx).value().to_string();
-                input.update(cx, |i, cx| i.set_value("", window, cx));
-                st2.update(cx, |s, cx| s.set_plan_text(t, "Path of Building code".into(), cx));
-            })))
-            .when(!has, |d| d.child(small("No build? The app still helps with gear, gems and passives for your own character.")))
+            .child(pad(
+                &self.plan_input,
+                52.,
+                typing,
+                row().child(quiet("plan-apply", "Use what I pasted").busy(s.plan_busy).on_click(move |_, window, cx| {
+                    let t = input.read(cx).value().to_string();
+                    input.update(cx, |i, cx| i.set_value("", window, cx));
+                    st2.update(cx, |s, cx| s.set_plan_text(t, "Path of Building code".into(), cx));
+                })),
+            ))
     }
 
-    fn char_part(&self, s: &Store, store: &Entity<Store>, main: bool) -> Div {
+    /// The game account: the way that keeps itself up to date.
+    fn account_part(&self, s: &Store, store: &Entity<Store>, main: bool) -> Div {
         let poe = s.svc.account.poe();
         let mut d = col().gap(px(S16));
         if poe.refresh_token.is_some() {
@@ -128,20 +137,30 @@ impl MainView {
                 .child(small("Sign in on the game's own website. The app can only read your characters, and the sign-in stays on this PC.").max_w(px(620.)))
                 .child(row().gap(px(S16)).child(b.on_click(on(store, |s, cx| s.login(cx)))).when(s.svc.account.login_pending(), |r| r.child(small("Waiting for your browser…"))));
         }
+        d
+    }
+
+    /// Without an account: a code from Path of Building.
+    fn paste_part(&self, s: &Store, store: &Entity<Store>, typing: bool) -> Div {
         let (input, st2) = (self.char_input.clone(), store.clone());
-        d = d
-            .child(small("Or paste your character's Path of Building code."))
-            .child(Textarea::new(&self.char_input).h(px(72.)))
-            .child(row().gap(px(S16)).child(quiet("char-apply", "Use what I pasted").on_click(move |_, _, cx| {
-                let t = input.read(cx).value().to_string();
-                st2.update(cx, |s, cx| {
-                    s.st.char_text = t;
-                    s.st.use_account = false;
-                    s.save(cx);
-                    s.analyze(cx);
-                });
-            })).when(s.st.use_account && !s.st.char_text.is_empty(), |r| r.child(small("Your account's character is in use now."))));
-        if !s.st.use_account {
+        let mut d = col().gap(px(S16)).child(small("Or paste your character's Path of Building code.")).child(pad(
+            &self.char_input,
+            52.,
+            typing,
+            row()
+                .gap(px(S16))
+                .child(quiet("char-apply", "Use what I pasted").on_click(move |_, _, cx| {
+                    let t = input.read(cx).value().to_string();
+                    st2.update(cx, |s, cx| {
+                        s.st.char_text = t;
+                        s.st.use_account = false;
+                        s.save(cx);
+                        s.analyze(cx);
+                    });
+                }))
+                .when(s.st.use_account && !s.st.char_text.is_empty(), |r| r.child(small("Your account's character is in use now."))),
+        ));
+        if !s.st.use_account && !(s.st.char_text.trim().is_empty() && s.st.gear.is_empty()) {
             let (input, st2) = (self.level_input.clone(), store.clone());
             d = d.child(row().gap(px(S8)).child(small("Your level")).child(div().w(px(72.)).flex_none().child(Input::new(&self.level_input))).child(quiet("lvl", "Set").h(px(32.)).on_click(move |_, _, cx| {
                 let v: f64 = input.read(cx).value().trim().parse().unwrap_or(1.0);
@@ -183,18 +202,17 @@ impl MainView {
         ];
         let f = &s.st.filter;
         let about = match (f.enabled, f.last_written) {
-            (true, Some(t)) => format!("On, written {}", ago(t)),
-            (true, None) => "On".into(),
-            _ => "Off".into(),
+            (true, Some(t)) => format!("Lights up what your build wants on the ground. Updated {}.", ago(t)),
+            _ => "Lights up what your build wants on the ground.".into(),
         };
-        v.push(self.fold("loot-filter", "Loot filter", small(about), || self.filter_part(s, store).into_any_element(), me).into_any_element());
-        v.push(self.fold("play-mode", "How you play", small(format!("{}, {}", if s.ssf_mode() { "Solo self-found" } else { "With trading" }, if s.hc_mode() { "hardcore" } else { "softcore" })), || self.mode_part(s, store).into_any_element(), me).into_any_element());
+        v.push(self.fold("loot-filter", "Loot filter", Some(about.into()), Some(small(if f.enabled { "On" } else { "Off" })), || self.filter_part(s, store).into_any_element(), me).into_any_element());
+        v.push(self.fold("play-mode", "How you play", Some("Trading or solo self-found, and what a death costs.".into()), Some(small(format!("{}, {}", if s.ssf_mode() { "Solo" } else { "Trading" }, if s.hc_mode() { "hardcore" } else { "softcore" }))), || self.mode_part(s, store).into_any_element(), me).into_any_element());
         v
     }
 
     fn filter_part(&self, s: &Store, store: &Entity<Store>) -> Div {
         let f = &s.st.filter;
-        let d = inside("Lights up what your build wants on the ground: good bases, the gear you wear, uncut gems, runes and useful currency. It sits on top of the filter you already use and follows your level.");
+        let d = inside("It marks good base items, the gear you wear, uncut gems, runes and useful currency. It sits on top of the filter you already use and follows your level.");
         let keep = switch_row("filter-on", "Keep a filter for my build", None, f.enabled, store, |s, cx| {
             let v = !s.st.filter.enabled;
             s.set_filter(move |f| f.enabled = v, cx)
@@ -218,9 +236,14 @@ impl MainView {
         d.child(rows([keep, hide]))
             .child(col().gap(px(S4)).child(label("On top of")).child(rows(bases)))
             .child(small("Pick \"PoE2 Assistant\" once in the game, under Options, Game, Item Filter. After a change, reload the filter there or enter another zone."))
-            .child(label(format!("{}\\{}", crate::filter::filter_dir().display(), crate::filter::FILE_NAME)))
             .children(s.filter_error.clone().map(|e| note(Tone::Red, sentences(&e))))
-            .child(row().child(quiet("filter-now", "Write it now").on_click(on(store, |s, cx| s.refresh_filter(true, cx)))))
+            .child(
+                row().gap(px(S16)).child(quiet("filter-now", "Update the filter now").on_click(on(store, |s, cx| s.refresh_filter(true, cx)))).child(
+                    link("filter-dir", "Open the folder")
+                        .tooltip(format!("{}\\{}", crate::filter::filter_dir().display(), crate::filter::FILE_NAME))
+                        .on_click(|_, _, cx| cx.open_url(&format!("file:///{}", crate::filter::filter_dir().display().to_string().replace('\\', "/")))),
+                ),
+            )
     }
 
     fn mode_part(&self, s: &Store, store: &Entity<Store>) -> Div {
@@ -252,7 +275,10 @@ impl MainView {
                 st2.update(cx, |s, cx| s.set_api_key(k, cx));
             });
             let rm = s.key_present.then(|| link("key-rm", "Remove").px(px(S8)).on_click(on(store, |s, cx| s.set_api_key(String::new(), cx))));
-            inside(format!("Answers questions about your character in plain words. It runs on Claude ({}) with your own Anthropic API key, which stays on this PC.", crate::ai::model())).child(field(&self.key_input, [save].into_iter().chain(rm))).into_any_element()
+            inside("It runs on Claude and needs a key: a password you create on Anthropic's website. You pay them for what you use. The key stays on this PC.")
+                .child(field(&self.key_input, [save].into_iter().chain(rm)))
+                .child(row().child(link("get-key", "Get a key").on_click(|_, _, cx| cx.open_url(super::coach::KEY_PAGE))))
+                .into_any_element()
         };
         let trade = || {
             let (input, st2) = (self.session_input.clone(), store.clone());
@@ -273,7 +299,7 @@ impl MainView {
                         .child(step("3", "Copy the value next to POESESSID and paste it here.")),
                 )
                 .child(field(&self.session_input, [save].into_iter().chain(rm)))
-                .child(small("Treat it like a password. It's kept in config.local.json on this PC and only sent to pathofexile.com. Logging out on the website ends it.").max_w(px(620.)))
+                .child(small("Treat it like a password. It stays on this PC and is only sent to pathofexile.com. Logging out on the website ends it.").max_w(px(620.)))
                 .into_any_element()
         };
         let setups = || {
@@ -303,9 +329,9 @@ impl MainView {
         };
         let state = |on_: bool| small(if on_ { "On" } else { "Off" });
         vec![
-            self.fold("ai-key", "The coach", state(s.key_present), coach, me),
-            self.fold("trade-session", "Trade in one click", state(s.session_present), trade, me),
-            self.fold("saved-setups", "Saved setups", small(if s.st.profiles.is_empty() { "None".into() } else { plural(s.st.profiles.len(), "setup") }), setups, me),
+            self.fold("ai-key", "The coach", Some("Answers questions about your character in plain words.".into()), Some(state(s.key_present)), coach, me),
+            self.fold("trade-session", "Trade in one click", Some("Reach a seller from here, without the trade site.".into()), Some(state(s.session_present)), trade, me),
+            self.fold("saved-setups", "Saved setups", Some("Switch between characters or builds.".into()), Some(small(if s.st.profiles.is_empty() { "None".into() } else { s.st.profiles.len().to_string() })), setups, me),
         ]
     }
 
@@ -316,7 +342,7 @@ impl MainView {
         let mut v: Vec<AnyElement> = vec![
             switch_row("autostart", "Start with Windows", Some("Quietly, next to the clock.".into()), autostart, store, move |s, cx| {
                 match crate::winsys::set_autostart(!autostart) {
-                    Ok(()) => s.toast(if autostart { "Won't start with Windows" } else { "Starts with Windows" }, Tone::Green, cx),
+                    Ok(()) => s.toast(if autostart { "The app no longer starts with Windows." } else { "The app starts with Windows." }, Tone::Green, cx),
                     Err(e) => s.toast(format!("{e:#}"), Tone::Red, cx),
                 }
                 cx.notify();
@@ -330,10 +356,10 @@ impl MainView {
             switch_row("startmenu", "Show in the Start menu", None, menu, store, move |s, cx| {
                 if menu {
                     crate::winsys::remove_start_menu();
-                    s.toast("Removed from the Start menu", Tone::Gray, cx);
+                    s.toast("Removed from the Start menu.", Tone::Gray, cx);
                 } else {
                     match crate::winsys::add_start_menu() {
-                        Ok(()) => s.toast("Added to the Start menu", Tone::Green, cx),
+                        Ok(()) => s.toast("Added to the Start menu.", Tone::Green, cx),
                         Err(e) => s.toast(format!("{e:#}"), Tone::Red, cx),
                     }
                 }
@@ -345,7 +371,7 @@ impl MainView {
         // updates: the app itself, and the game data that comes with Path of Building
         let u = &s.update;
         let pob_new = matches!(&u.status, Some(Ok(x)) if x.available);
-        let about = if s.app_update.is_some() || pob_new { small("There's something new").text_color(c(INK)) } else { small(format!("Version {}", crate::selfupdate::VERSION)) };
+        let state = if s.app_update.is_some() || pob_new { small("Something new").text_color(c(INK)) } else { small(format!("Version {}", crate::selfupdate::VERSION)) };
         let updates = || {
             let app = match &s.app_update {
                 Some(r) => action_row(format!("PoE2 Assistant {} is available", r.version), "Restarts the app. Your settings and history stay.", quiet("app-up", "Update").busy(s.app_update_busy).on_click(on(store, |s, cx| s.apply_app_update(cx)))),
@@ -373,7 +399,7 @@ impl MainView {
                 .child(field(&self.update_input, [save]))
                 .into_any_element()
         };
-        v.push(self.fold("updates", "Updates", about, updates, me).into_any_element());
+        v.push(self.fold("updates", "Updates", Some("The app, and the game data it calculates with.".into()), Some(state), updates, me).into_any_element());
 
         // the game's log: levels, deaths, zones
         let log = s.svc.log.status.lock().unwrap().clone();
@@ -389,13 +415,14 @@ impl MainView {
             });
             inside("The game writes down level-ups, deaths and zones. The app reads along to know where you are.")
                 .child(fact(match &found {
-                    Some(f) => f.display().to_string(),
+                    // (a path has no spaces to wrap at)
+                    Some(f) => f.display().to_string().replace('\\', "\\\u{200b}"),
                     None => "Not found yet. Start the game once, or say where the file is.".into(),
                 }))
                 .child(field(&self.log_input, [b]))
                 .into_any_element()
         };
-        v.push(self.fold("game-log", "The game's log", if found.is_some() { small("Reading along") } else { small("Not found yet").text_color(c(WARN)) }, logs, me).into_any_element());
+        v.push(self.fold("game-log", "The game's log", Some("Tells the app about level-ups, deaths and zones.".into()), Some(if found.is_some() { small("Reading along") } else { small("Not found").text_color(c(WARN)) }), logs, me).into_any_element());
 
         // when something is wrong
         let pob = &s.svc.pob;
@@ -415,7 +442,7 @@ impl MainView {
             ])
             .into_any_element()
         };
-        v.push(self.fold("help", "When something is wrong", if err.is_some() { small("There was a problem").text_color(c(WARN)) } else { small("Reports, logs, item data") }, help, me).into_any_element());
+        v.push(self.fold("help", "When something is wrong", Some("A report to send, the log, the item data.".into()), err.is_some().then(|| small("There was a problem").text_color(c(WARN))), help, me).into_any_element());
         v
     }
 }

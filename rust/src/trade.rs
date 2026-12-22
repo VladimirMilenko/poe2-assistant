@@ -356,7 +356,7 @@ fn trade_call(req: ureq::Request) -> ureq::Request {
 /// sends the whisper in game (or takes you to the seller's hideout). Needs your website session.
 pub fn use_token(token: &str) -> Result<()> {
     if crate::config::trade_session().is_none() {
-        anyhow::bail!("Add your pathofexile.com session in Setup first.");
+        anyhow::bail!("Add your trade site sign-in first, in Setup, Trade in one click.");
     }
     let body = json!({ "token": token }).to_string();
     let r = paced("whisper", || {
@@ -377,10 +377,10 @@ pub fn use_token(token: &str) -> Result<()> {
         Err(e) => {
             let m = format!("{e:#}");
             if m.contains("401") || m.contains("403") {
-                anyhow::bail!("The trade site didn't accept your session — it may have expired. Paste a fresh POESESSID in Setup.");
+                anyhow::bail!("The trade site didn't accept your sign-in. It may have ended: paste a new one in Setup, Trade in one click.");
             }
             if m.contains("must be in game") || m.contains("offline") {
-                anyhow::bail!("Log into the game first — the site sends the whisper from your character.");
+                anyhow::bail!("Log into the game first. The message comes from your character.");
             }
             Err(e)
         }
@@ -534,7 +534,7 @@ mod pace {
 fn paced(lane: &'static str, send: impl FnOnce() -> Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
     let locked = pace::locked_for(lane).as_secs();
     if locked > 60 {
-        anyhow::bail!("The trade site paused this app's searches (rate limit) — try again in {} minutes.", (locked + 59) / 60);
+        anyhow::bail!("The trade site asks for a pause. Try again in {} minutes.", (locked + 59) / 60);
     }
     pace::wait(lane);
     let learn = |r: &ureq::Response| {
@@ -551,7 +551,7 @@ fn paced(lane: &'static str, send: impl FnOnce() -> Result<ureq::Response, ureq:
         Err(ureq::Error::Status(429, r)) => {
             learn(&r);
             let secs = r.header("retry-after").and_then(|x| x.parse::<u64>().ok()).unwrap_or(60);
-            anyhow::bail!("The trade site is busy (rate limit) — try again in {}.", if secs >= 90 { format!("{} minutes", (secs + 59) / 60) } else { format!("{secs} seconds") })
+            anyhow::bail!("The trade site asks for a pause. Try again in {}.", if secs >= 90 { format!("{} minutes", (secs + 59) / 60) } else { format!("{secs} seconds") })
         }
         Err(ureq::Error::Status(c, r)) => {
             learn(&r);
@@ -598,6 +598,21 @@ pub fn currency_name(c: &str) -> String {
         "gcp" => "Gemcutter's Prism".into(),
         "mirror" => "Mirror of Kalandra".into(),
         other => other.to_string(),
+    }
+}
+/// A price in plain words: "6 exalted", "1 divine", "3 Orbs of Alchemy".
+pub fn price_words(amount: f64, c: &str) -> String {
+    let n = if amount.fract() == 0.0 { format!("{amount:.0}") } else { format!("{amount:.1}") };
+    match c {
+        "exalted" | "divine" | "chaos" | "regal" | "vaal" => format!("{n} {c}"),
+        _ => {
+            let name = currency_name(c);
+            let many = amount != 1.0;
+            match name.strip_prefix("Orb of ").filter(|_| many) {
+                Some(rest) => format!("{n} Orbs of {rest}"),
+                None => format!("{n} {name}{}", if many && name.ends_with("Orb") { "s" } else { "" }),
+            }
+        }
     }
 }
 /// Is a listing price worth the trouble of trading (vs. vendoring)? An Exalted Orb or more, or any of the rarer orbs.

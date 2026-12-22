@@ -74,9 +74,9 @@ pub fn decode_pob(input: &str) -> Result<String> {
     let b64 = b64.trim_end_matches('=').to_string();
     let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(b64.as_bytes())
-        .map_err(|_| anyhow!("Not a valid Path of Building code."))?;
+        .map_err(|_| anyhow!("This isn't a complete Path of Building code. Copy it again and paste it in Setup."))?;
     let mut out = String::new();
-    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut out).map_err(|_| anyhow!("Not a valid Path of Building code."))?;
+    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_string(&mut out).map_err(|_| anyhow!("This isn't a complete Path of Building code. Copy it again and paste it in Setup."))?;
     Ok(out)
 }
 
@@ -288,7 +288,9 @@ impl Assistant {
         if self.you_key.lock().unwrap().as_deref() != Some(key) {
             bail!("stale");
         }
-        self.pob.call("compare", json!({ "raw": raw }))
+        // Path of Building's own pick for any flask is the life flask's slot
+        let mana = raw.lines().take(4).any(|l| l.starts_with("Item Class: Mana Flask") || l.contains("Mana Flask"));
+        self.pob.call("compare", if mana { json!({ "raw": raw, "slot": "Flask 2" }) } else { json!({ "raw": raw }) })
     }
 
     /// Uniques wearable at `level` (PoB's unique database).

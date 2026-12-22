@@ -294,7 +294,7 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
                         p.price = ls.iter().find_map(|l| Some((l["listing"]["price"]["amount"].as_f64()?, l["listing"]["price"]["currency"].as_str()?.to_string())));
                     }
                 }
-                Err(e) if e.to_string().contains("rate limit") => break,
+                Err(e) if e.to_string().contains("asks for a pause") => break,
                 Err(_) => {}
             }
         }

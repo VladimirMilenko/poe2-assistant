@@ -4,10 +4,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::store::Store;
-use super::tabs::best_gain;
+use super::tabs::{best_gain, step_head};
 use super::view::MainView;
 use super::*;
 use crate::assess::{delta, list, Delta};
+use crate::brain::{Step, StepKind};
 use crate::model::{Gem, Group, SkillDiff, SupportPlan};
 
 impl MainView {
@@ -22,6 +23,8 @@ impl MainView {
         let low: Vec<&Gem> = groups.iter().flat_map(|g| g.gems.iter()).filter(|x| x.can_level()).collect();
         let levels = a.gem_level_impact.as_ref().filter(|g| g.error.is_none() && !low.is_empty()).map(|g| delta(&g.after, &g.before));
         let plan = a.divergence.as_ref().and_then(|d| d.support_plan.as_ref());
+        // the steps the plan has here lead, with the words and the numbers Home shows
+        let steps: Vec<&Step> = s.brain.iter().flat_map(|p| p.steps.iter()).filter(|x| matches!(x.kind, StepKind::Gems | StepKind::Supports)).collect();
         let swap = plan.filter(|p| !p.add.is_empty()).map(|p| (p, delta(&p.after, &p.before))).filter(|x| x.1.value > 0.005);
 
         // the bigger of the two leads the page
@@ -33,6 +36,9 @@ impl MainView {
             _ if !low.is_empty() => page_head(lead(format!("{} could be higher", if low.len() == 1 { "One gem".into() } else { format!("{} gems", crate::assess::cap(&count(low.len()))) })), "You already meet the requirements."),
             _ => page_head(lead("Your skills are in good shape"), "The best supports for your sockets, and every gem at the level you can use."),
         };
+        let gem_rows = || rows(low.iter().map(|x| slim_row().child(body(x.name.clone()).flex_1()).child(body(inks(&[(format!("{} → ", x.level), SOFT), (format!("{}", x.max_level.unwrap_or(x.level)), INK)])).flex_none().font_features(tabular()))));
+        const HOW_GEMS: &str = "Use an uncut gem of the higher level on each, from drops or a gem vendor.";
+        let step_part = |st: &Step| if st.kind == StepKind::Gems && !low.is_empty() { col().gap(px(S12)).child(small(HOW_GEMS)).child(gem_rows()) } else { how_lines(&st.how, true) };
         let swap_card = swap.as_ref().map(|(p, d)| object().child(supports(p, d, !swap_first)));
         let gems = (!low.is_empty()).then(|| {
             let heading = row()
@@ -40,17 +46,27 @@ impl MainView {
                 .gap(px(S16))
                 .child(title(format!("Level up {}", plural(low.len(), "gem"))).flex_1())
                 .children(levels.as_ref().filter(|_| swap_first).map(|d| gain_end(d, false).pt(px(4.))));
-            col()
-                .gap(px(S12))
-                .child(col().gap(px(S4)).child(heading).child(small("Use an uncut gem of the higher level on each, from drops or a gem vendor.")))
-                .child(rows(low.iter().map(|x| slim_row().child(body(x.name.clone()).flex_1()).child(body(inks(&[(format!("{} → ", x.level), SOFT), (format!("{}", x.max_level.unwrap_or(x.level)), INK)])).flex_none().font_features(tabular())))))
+            col().gap(px(S12)).child(col().gap(px(S4)).child(heading).child(small(HOW_GEMS))).child(gem_rows())
         });
-        let mut first = col().gap(px(S32)).child(head);
-        first = if swap_first { first.children(swap_card) } else { first };
-        let mut out = page().child(first.children(gems));
-        if !swap_first {
-            if let Some((p, d)) = &swap {
-                out = out.child(supports(p, d, true));
+        let mut out = page();
+        if let Some(st) = steps.first() {
+            out = out.child(col().gap(px(S24)).child(step_head(&st.title, &st.gain, &sentences(&st.why))).child(step_part(st)));
+            for st in &steps[1..] {
+                out = out.child(
+                    col()
+                        .gap(px(S12))
+                        .child(col().gap(px(S4)).child(row().items_start().gap(px(S16)).child(title(sentences(&st.title)).flex_1()).child(gain_end(&st.gain, false).pt(px(4.)))).when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why)))))
+                        .child(step_part(st)),
+                );
+            }
+        } else {
+            let mut first = col().gap(px(S32)).child(head);
+            first = if swap_first { first.children(swap_card) } else { first };
+            out = out.child(first.children(gems));
+            if !swap_first {
+                if let Some((p, d)) = &swap {
+                    out = out.child(supports(p, d, true));
+                }
             }
         }
 
@@ -74,11 +90,11 @@ impl MainView {
 
         let mut more: Vec<Div> = vec![];
         if let Some(p) = plan.filter(|p| !p.values.is_empty()) {
-            more.push(self.fold("sup-worth", "What each support adds", small(format!("On {}, one at a time", p.skill)), || support_worth(p).into_any_element(), &me));
+            more.push(self.fold("sup-worth", "What each support adds", Some(format!("On {}, one at a time.", p.skill).into()), None, || support_worth(p).into_any_element(), &me));
         }
         if let Some(p) = plan.filter(|p| !p.later.is_empty()) {
             let names = p.later.iter().map(|x| format!("{} at level {}", x.name, x.level)).collect::<Vec<_>>();
-            more.push(plain_row().child(body("Supports for later").w(px(200.)).flex_none()).child(small(list(&names)).flex_1()));
+            more.push(plain_row().child(col().gap(px(0.)).flex_1().child(body("Supports for later")).child(small(list(&names)))));
         }
         if !more.is_empty() {
             out = out.child(section("Details", None).child(rows(more)));
@@ -169,12 +185,11 @@ fn supports(p: &SupportPlan, d: &Delta, with_gain: bool) -> Div {
         })
         .collect();
     steps.extend(p.remove.iter().skip(p.add.len()).map(|r| format!("Take out {r}")));
-    let n = steps.len();
     let sockets = format!("You have {} on it{}.", plural(p.slots, "support socket"), if p.sockets_known { "" } else { ", as far as the app can tell" });
     col()
         .gap(px(S16))
         .child(row().items_start().gap(px(S16)).child(title(format!("Change the supports on {}", p.skill)).flex_1()).when(with_gain, |r| r.child(gain_end(d, false).pt(px(4.)))))
-        .child(col().gap(px(S4)).children(steps.into_iter().enumerate().map(|(i, t)| row().items_start().gap(px(S12)).when(n > 1, |r| r.child(body(format!("{}", i + 1)).w(px(12.)).flex_none().text_color(c(FAINT)).font_features(tabular()))).child(body(t).flex_1()))))
+        .child(how_lines(&steps, true))
         .child(small(sockets))
 }
 
@@ -188,6 +203,6 @@ fn support_worth(p: &SupportPlan) -> Div {
         slim_row()
             .child(body(inks(&[(n.clone(), INK), (if worn { "  in use".into() } else { String::new() }, FAINT)])).flex_1())
             .child(progress((x.max(0.0) / top) as f32, 96.))
-            .child(body(if x > 0.0005 { format!("+{:.1}%", x * 100.0) } else { "nothing".into() }).w(px(72.)).flex_none().text_right().font_features(tabular()).text_color(c(if x > 0.0005 { GOOD } else { FAINT })))
+            .child(body(if x > 0.0005 { format!("+{:.1}%", x * 100.0) } else { "nothing".into() }).w(px(72.)).flex_none().text_right().font_features(tabular()).text_color(c(if x > 0.0005 { INK } else { FAINT })))
     }))
 }

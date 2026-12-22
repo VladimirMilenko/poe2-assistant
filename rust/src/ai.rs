@@ -104,11 +104,11 @@ fn ask(key: &str, prompt: &str, schema: Value, effort: &str) -> Result<Value> {
             let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
             bail!(match code {
                 401 => "Anthropic API key was rejected.".to_string(),
-                429 => "Rate limited by the Anthropic API — wait a moment and retry.".to_string(),
+                429 => "Claude is busy. Wait a moment and try again.".to_string(),
                 _ => format!("Anthropic API error {code}: {msg}"),
             })
         }
-        Err(e) => bail!("Could not reach the Anthropic API: {e}"),
+        Err(e) => bail!("Couldn't reach Claude: {e}"),
     };
     match v["stop_reason"].as_str() {
         Some("refusal") => bail!("The model declined this request."),
@@ -123,8 +123,8 @@ fn ask(key: &str, prompt: &str, schema: Value, effort: &str) -> Result<Value> {
 pub fn verify_key(key: &str) -> Result<()> {
     match agent().get(&format!("{API}/models/{}", model())).set("x-api-key", key).set("anthropic-version", VERSION).call() {
         Ok(_) => Ok(()),
-        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => bail!("That API key was rejected."),
-        Err(e) => bail!("Could not verify the key: {e}"),
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => bail!("Anthropic didn't accept that key. Copy it again."),
+        Err(e) => bail!("Couldn't check the key: {e}"),
     }
 }
 
@@ -202,7 +202,7 @@ pub fn chat(key: &str, context: &str, history: &[(String, String)], question: &s
             }
         }
     }
-    bail!("The coach used too many steps — ask something more specific.")
+    bail!("That took the coach too many tries. Ask something more specific.")
 }
 
 /// The chat request (system, tools, cached context, question) sent to the free token counter — validates its shape.
@@ -241,11 +241,11 @@ fn post(body: Value) -> impl FnOnce(&str) -> Result<Value> {
                 let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or(text);
                 bail!(match code {
                     401 => "Anthropic API key was rejected.".to_string(),
-                    429 => "Rate limited by the Anthropic API — wait a moment and retry.".to_string(),
+                    429 => "Claude is busy. Wait a moment and try again.".to_string(),
                     _ => format!("Anthropic API error {code}: {msg}"),
                 })
             }
-            Err(e) => bail!("Could not reach the Anthropic API: {e}"),
+            Err(e) => bail!("Couldn't reach Claude: {e}"),
         }
     }
 }

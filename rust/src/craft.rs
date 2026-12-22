@@ -45,24 +45,19 @@ pub fn advice(gd: &GameData, item: &Item, level: f64, best_base: Option<usize>, 
     let (op, os) = open_affixes(gd, item);
     match item.rarity.as_str() {
         "UNIQUE" => {}
-        "NORMAL" if good_base => out.push("Good base for your level: Orb of Transmutation → Orb of Augmentation → Regal Orb, or an Orb of Alchemy straight to rare.".into()),
+        "NORMAL" if good_base => out.push("A good base for your level. An Orb of Alchemy makes it rare in one go. Or step by step: Orb of Transmutation, Orb of Augmentation, Regal Orb.".into()),
         "MAGIC" => {
             let n = item.mods.iter().filter(|m| m.kind == "explicit").count();
             if n < 2 && good_base {
-                out.push(format!("Magic with one mod: an Orb of Augmentation adds a {}.", if op > 0 { "prefix" } else { "suffix" }));
+                out.push("It has one stat. An Orb of Augmentation adds a second.".to_string());
             } else if good_base {
-                out.push("Magic with two mods: a Regal Orb makes it rare and adds a third mod.".into());
+                out.push("It has two stats. A Regal Orb makes it rare and adds a third.".into());
             }
         }
         "RARE" => {
             let open = op + os;
             if open > 0 && !dropped {
-                let what = match (op, os) {
-                    (0, s) => format!("{s} suffix"),
-                    (p, 0) => format!("{p} prefix"),
-                    (p, s) => format!("{p} prefix + {s} suffix"),
-                };
-                out.push(format!("{open} open mod slot{} ({what}): an Exalted Orb adds a random mod.", if open > 1 { "s" } else { "" }));
+                out.push(format!("Room for {open} more stat{}. An Exalted Orb adds a random one.", if open > 1 { "s" } else { "" }));
             }
         }
         _ => {}
@@ -70,11 +65,11 @@ pub fn advice(gd: &GameData, item: &Item, level: f64, best_base: Option<usize>, 
     if !dropped && item.rarity != "UNIQUE" {
         if let Some(q) = quality_currency(&ty).filter(|_| item.quality < 20.0 && !ty.is_empty()) {
             if item.base_data.map_or(false, |b| gd.bases[b].ar.is_some() || gd.bases[b].wp.is_some()) {
-                out.push(format!("Quality {}%: {q} raises it (up to 20%).", item.quality));
+                out.push(format!("Its quality is {}%. {q} raises it, up to 20%.", item.quality));
             }
         }
         if socketable(&ty) && item.sockets == 0.0 && !ty.is_empty() {
-            out.push("No rune socket: an Artificer's Orb adds one.".into());
+            out.push("No rune socket yet. An Artificer's Orb adds one.".into());
         }
     }
     out
@@ -83,7 +78,7 @@ pub fn advice(gd: &GameData, item: &Item, level: f64, best_base: Option<usize>, 
 /// One line for a drop that isn't for you.
 pub fn not_for_you(item: &Item) -> String {
     if item.quality > 0.0 || item.sockets > 0.0 {
-        "Salvage it (it has quality or sockets) — or sell it for gold.".into()
+        "Salvage it for quality currency, or sell it for gold.".into()
     } else {
         "Sell it to a vendor for gold.".into()
     }

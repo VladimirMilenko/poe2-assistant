@@ -41,13 +41,13 @@ impl MainView {
         let acts = (1..=6u32).filter(|act| *act != cur || here == 0).map(|act| {
             let of: Vec<&Reward> = CAMPAIGN.iter().filter(|r| r.act == act).collect();
             let open = of.iter().filter(|r| !done.contains(r.id)).count();
-            let about = match (open, act <= cur) {
+            let state = match (open, act <= cur) {
                 (0, _) => small("All picked up"),
                 (n, true) => small(format!("{} may be missing", cap(&count(n)))).text_color(c(WARN)),
                 (n, false) if n == of.len() => small(plural(n, "reward")),
                 (n, false) => small(format!("{} of {} left", n, of.len())),
             };
-            self.fold(&format!("act-{act}"), format!("Act {act}"), about, || rows(of.into_iter().map(|r| reward_row(r, s, &store))).into_any_element(), &me)
+            self.fold(&format!("act-{act}"), format!("Act {act}"), None, Some(state), || rows(of.into_iter().map(|r| reward_row(r, s, &store))).into_any_element(), &me)
         });
         let mut out = page().child(checklist.child(rows(acts)));
 
@@ -78,13 +78,14 @@ impl MainView {
             last.push(self.fold(
                 "boss-fine",
                 "What's fine",
-                small(cap(&names)),
+                Some(format!("{}.", cap(&names)).into()),
+                None,
                 || {
                     col()
                         .gap(px(S8))
                         .children(fine.iter().map(|x| {
-                            let t = if x.label == "Damage" { x.text.split(" — ").next().unwrap_or(&x.text).to_string() } else { sentences(&x.text) };
-                            row().items_start().gap(px(S16)).child(small(x.label).w(px(200.)).flex_none()).child(fact(t).flex_1())
+                            let t = sentences(&x.text);
+                            row().items_start().gap(px(S16)).child(small(x.label).w(px(160.)).flex_none()).child(fact(t).flex_1())
                         }))
                         .into_any_element()
                 },
@@ -119,6 +120,14 @@ impl MainView {
         if groups.is_empty() {
             return None;
         }
+        // the next few levels; a level 90 item is no help at level 37
+        let more = groups.len().saturating_sub(4);
+        let more = if more > 1 && !self.is_open("all-ups") {
+            groups.truncate(3);
+            more + 1
+        } else {
+            0
+        };
         Some(section("Coming up in your build", Some("Gems and gear the build uses that you don't have yet.".into())).child(rows(groups.into_iter().map(|(k, items)| {
             // "X — support for Skill" lines are grouped per skill: "Skill   X, Y, Z"
             let mut per_skill: Vec<(String, Vec<String>)> = vec![];
@@ -140,43 +149,53 @@ impl MainView {
             }
             // "The build's helmet: Heatshiver" → "Heatshiver (helmet)"
             let short = |u: &Upcoming| match u.text.split_once(": ").filter(|_| u.kind == "item") {
-                Some((slot, item)) => format!("{} ({})", item.strip_prefix("Plan ").unwrap_or(item), slot.strip_prefix("The build's ").unwrap_or(slot)),
+                // the slot only when the name doesn't say it: "Drakeskin Boots", "Heatshiver (helmet)"
+                Some((slot, item)) => {
+                    let (item, slot) = (item.strip_prefix("Plan ").unwrap_or(item), slot.strip_prefix("The build's ").unwrap_or(slot));
+                    let kind = slot.rsplit(' ').next().unwrap_or(slot).trim_end_matches('s');
+                    if item.to_lowercase().contains(kind) { item.to_string() } else { format!("{item} ({slot})") }
+                }
                 None => u.text.split(" — ").next().unwrap_or(&u.text).to_string(),
             };
             let sup = items.iter().filter(|u| u.kind == "support").count();
             let mut about: Vec<String> = items.iter().filter(|u| u.kind != "support").map(|u| short(u)).collect();
+            // "Two Breach Rings"
+            let mut seen: Vec<(String, usize)> = vec![];
+            for x in about.drain(..) {
+                match seen.iter_mut().find(|s| s.0 == x) {
+                    Some(s) => s.1 += 1,
+                    None => seen.push((x, 1)),
+                }
+            }
+            about = seen.into_iter().map(|(x, n)| if n > 1 { format!("{} {x}s", count(n)) } else { x }).collect();
             if sup > 0 {
                 about.push(plural(sup, "support gem"));
             } else {
                 // the line says it all: nothing to open
-                return plain_row().child(body(k).w(px(200.)).flex_none()).child(small(cap(&list(&about))).flex_1());
+                return plain_row().child(body(k).w(px(160.)).flex_none()).child(small(cap(&list(&about))).flex_1());
             }
             let inside = || {
                 col()
                     .gap(px(S12))
                     .children(per_skill.into_iter().map(|(what, v)| {
-                        div().flex().flex_row().flex_wrap().gap_x(px(S16)).min_w_0().child(small(what).w(px(200.)).flex_none()).child(fact(v.join(", ")).flex_1().min_w(px(240.)))
+                        div().flex().flex_row().flex_wrap().gap_x(px(S16)).min_w_0().child(small(what).w(px(160.)).flex_none()).child(fact(v.join(", ")).flex_1().min_w(px(240.)))
                     }))
                     .into_any_element()
             };
-            self.fold(&format!("up-{k}"), k.clone(), small(cap(&list(&about))), inside, me)
-        }))))
+            self.fold_line(&format!("up-{k}"), k.clone(), small(cap(&list(&about))), inside, me)
+        }))).when(more > 0, |d| d.child(row().child(link("all-ups", format!("Show {more} more")).on_click(Self::toggler(me, "all-ups"))))))
     }
 
     fn deaths(&self, s: &Store, me: &Entity<Self>) -> Div {
         let j = &s.st.journal;
-        let about = match j.levels.last() {
-            Some((t, l)) => format!("Last level-up: {l}, {}.", ago(*t)),
-            _ => "Level-ups and deaths show up here while you play.".into(),
-        };
-        let d = section("Deaths", Some(about.into()));
         if j.deaths.is_empty() {
-            return d.child(body("None so far."));
+            return section("Deaths", Some("None so far. If it happens, you'll see here what killed you.".into()));
         }
+        let d = section("Deaths", None);
         d.child(rows(j.deaths.iter().take(8).enumerate().map(|(i, x)| {
             let place = if x.area.is_empty() { "Somewhere".to_string() } else { x.area.clone() };
             let lvl = format!("Level {}{}, {}", x.level, x.area_level.map(|l| format!(" in a level {l} area")).unwrap_or_default(), ago(x.at));
-            self.fold(&format!("death-{i}"), place, small(lvl), || col().gap(px(S8)).children(x.cause.iter().map(|t| fact(sentences(t)))).into_any_element(), me)
+            self.fold(&format!("death-{i}"), place, Some(lvl.into()), None, || col().gap(px(S8)).children(x.cause.iter().map(|t| fact(sentences(t)))).into_any_element(), me)
         })))
     }
 }
@@ -195,7 +214,8 @@ fn reward_row(r: &'static Reward, s: &Store, store: &Entity<Store>) -> Stateful<
 
 /// Passive points: where they came from, and whether some are still in your pocket.
 fn points(s: &Store, a: &Analysis, store: &Entity<Store>) -> Option<Div> {
-    let pc = points_check(a, &s.st.act, &s.rewards_done())?;
+    // only when there's something to do about them
+    let pc = points_check(a, &s.st.act, &s.rewards_done()).filter(|p| p.unspent > 0 || (p.missed_points > 0 && !p.maybe_missed.is_empty()))?;
     let mut nums = vec![
         figure(pc.allocated.to_string(), "used", INK),
         figure(pc.from_level.to_string(), "from levels", INK),
@@ -224,7 +244,8 @@ fn pace(s: &Store, a: Option<&Analysis>) -> Option<Div> {
     let xph = crate::extras::xp_per_hour(&j.xp, now, 2 * 3_600_000);
     let lph = j.pace(now, 3 * 3_600_000);
     let gap = a.zip(s.area_level).and_then(|(a, al)| crate::extras::level_gap(a.level(), al));
-    if times.is_empty() && xph.is_none() && lph.is_none() && gap.is_none() {
+    let last = j.levels.last().map(|(t, l)| SharedString::from(format!("Level {l} was {}.", ago(*t))));
+    if last.is_none() && times.is_empty() && xph.is_none() && lph.is_none() && gap.is_none() {
         return None;
     }
     let nums: Vec<Div> = [
@@ -238,7 +259,7 @@ fn pace(s: &Store, a: Option<&Analysis>) -> Option<Div> {
     let span = |m: f64| if m >= 60.0 { format!("{} h {:02} min", (m / 60.0).floor(), (m % 60.0).round()) } else { format!("{} min", m.round()) };
     let n = times.len();
     Some(
-        section("Pace", None)
+        section("Pace", last)
             .when(!nums.is_empty(), |d| d.child(figures(nums)))
             .children(gap.map(|(t, tn)| note(tn, sentences(&t))))
             .when(n > 0, |d| {

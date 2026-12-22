@@ -5,11 +5,13 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::store::Store;
-use super::tabs::{on, trim_num};
+use super::home::better;
+use super::tabs::{best_gain, on, step_head, trim_num};
 use super::view::MainView;
 use super::*;
 use crate::assess::*;
 use crate::assess::list;
+use crate::brain::{Step, StepKind};
 use crate::engine::SLOTS;
 use crate::model::{Analysis, ItemSummary};
 use crate::shop::Buy;
@@ -29,21 +31,16 @@ fn kind_line(it: &ItemSummary) -> String {
 fn columns() -> Div {
     div().flex().flex_row().flex_wrap().items_start().gap_x(px(S32)).gap_y(px(S24)).min_w_0()
 }
-/// One side of the comparison: a label, the item, its lines.
-fn column(what: &'static str, item: String) -> Div {
-    col().flex_1().min_w(px(280.)).gap(px(6.)).child(col().gap(px(0.)).pb(px(2.)).child(label(what)).child(body(item)))
-}
-
 /// A unique's mods, each with what it gives you now (Path of Building, one mod removed at a time) or what it does.
-pub fn loss_block(l: &crate::uniqueloss::Loss) -> Div {
+pub fn loss_block(l: &crate::uniqueloss::Loss, worn: &[(String, String)]) -> Div {
     let gain_small = |d: &Delta| gain_end(d, true).max_w(px(170.)).text_size(px(T_SMALL)).line_height(px(19.));
     col()
         .gap(px(S8))
-        .children(l.skills.iter().map(|s| col().gap(px(0.)).child(fact(s.clone())).child(label("A skill from this item. You lose it with the item."))))
+        .children(l.skills.iter().map(|s| col().gap(px(0.)).child(small(s.clone())).child(label("A skill from this item. You lose it with the item."))))
         .children(l.mods.iter().filter(|m| m.skills.is_empty()).map(|m| {
             col()
                 .gap(px(0.))
-                .child(row().items_start().gap(px(S16)).child(fact(tidy(&m.text)).flex_1()).when(m.measured, |r| r.child(gain_small(&m.delta))))
+                .child(row().items_start().gap(px(S16)).child(small(crate::extras::rolled(&m.text, worn).unwrap_or_else(|| tidy(&m.text))).flex_1()).when(m.measured, |r| r.child(gain_small(&m.delta))))
                 .when(!m.measured, |d| d.child(label(m.explain.clone())))
         }))
 }
@@ -75,22 +72,33 @@ fn site_button(id: String, tip: &'static str, url: String) -> Button {
     Button::new(SharedString::from(id)).ghost().icon(icon(Ico::ExternalLink, 16., c(SOFT))).cursor_pointer().mr(px(-S8)).tooltip(tip).on_click(move |_, _, cx| cx.open_url(&url))
 }
 
+/// Said once above results: what the button next to each one does.
+fn how_to_buy(buys: &[Buy], session: bool) -> &'static str {
+    if session && buys.iter().any(|b| b.hideout_token.is_some()) {
+        "Travel takes you to the seller. You need to be in the game."
+    } else if session && buys.iter().any(|b| b.whisper_token.is_some()) {
+        "Whisper has the game write to the seller. You need to be in the game."
+    } else {
+        "Copy the message and paste it in the game's chat. The seller invites you."
+    }
+}
+
 /// Something for sale: name, what it does for you, price, how to get it.
 fn buy_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: bool) -> Div {
     plain_row()
         .flex_wrap()
         .gap_y(px(S8))
         .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)))
-        .child(row().flex_none().gap(px(S16)).child(body(format!("{} ex", trim_num(b.price))).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session)))
+        .child(row().flex_none().gap(px(S16)).child(body(crate::trade::price_words(b.price, "exalted")).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session)))
 }
 
 /// Upgrades found on trade for one slot: biggest gain first.
 fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool) -> Div {
     let url = f.url.clone();
     let head = if f.buys.is_empty() {
-        format!("Nothing better among the {} best of {} listed under {} exalted.", f.tried, f.total, trim_num(f.budget))
+        format!("Nothing better for sale under {} exalted. The app tried the {} best of {}.", trim_num(f.budget), f.tried, f.total)
     } else {
-        format!("{} better among the {} best of {} listed under {} exalted.", f.buys.len(), f.tried, f.total, trim_num(f.budget))
+        format!("{} better than yours, of {} for sale. {}", cap(&count(f.buys.len())), f.total, how_to_buy(&f.buys, session))
     };
     col()
         .gap(px(S4))
@@ -111,7 +119,10 @@ impl MainView {
 
         // slots that matter: worn, or with a suggestion; the most to gain first
         let values = slot_values(&a);
-        let up = |slot: &str| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone());
+        // where the plan has a step for a slot, its number counts: the same as on Home
+        let steps: Vec<&Step> = s.brain.iter().flat_map(|p| p.steps.iter()).filter(|x| x.slot.is_some() && matches!(x.kind, StepKind::Wear | StepKind::Gear)).collect();
+        let step = |slot: &str| steps.iter().copied().find(|x| x.slot.as_deref() == Some(slot));
+        let up = |slot: &str| step(slot).map(|x| x.gain.clone()).or_else(|| values.iter().find(|v| v.slot == slot).and_then(|v| v.upgrade.clone()));
         let mut slots: Vec<(&str, Option<Delta>)> = SLOTS
             .iter()
             .copied()
@@ -120,22 +131,29 @@ impl MainView {
             .collect();
         slots.sort_by(|x, y| y.1.as_ref().map_or(0.0, |d| d.value).total_cmp(&x.1.as_ref().map_or(0.0, |d| d.value)));
 
-        let head = match slots.first() {
-            Some((slot, Some(d))) if d.value > 0.03 => {
-                let what = phrases(d, true).0.into_iter().next().unwrap_or_else(|| "a lot".into());
-                let better = if slot.contains("Gloves") || slot.contains("Boots") { "Better" } else { "A better" };
-                says(&[(format!("{better} {} would give ", slot_name(slot)), INK), (what, GOOD)])
+        // the plan's first step for gear comes first, in the page's sentence and in the list
+        let first = steps.first().and_then(|x| x.slot.clone());
+        if let Some(i) = first.as_ref().and_then(|f| slots.iter().position(|x| x.0 == f)) {
+            let x = slots.remove(i);
+            slots.insert(0, x);
+        }
+        let head = match (steps.first(), slots.first()) {
+            (Some(st), _) if st.kind == StepKind::Wear => step_head(&st.title, &st.gain, &sentences(&st.why)),
+            (st, Some((slot, Some(d)))) if d.value > 0.03 => {
+                let why = st.map(|x| sentences(&x.why)).unwrap_or_else(|| "Of everything you wear, this is where the most is to gain.".into());
+                page_head(says(&[(format!("{} would give ", better(slot)), INK), (best_gain(d), GOOD)]), why)
             }
-            _ => lead("Your gear is in good shape"),
+            _ => page_head(lead("Your gear is in good shape"), "Nothing you could easily find would be much better."),
         };
+        let about = format!("Next to each item: what a better one for level {} would add. Open it for the details.", you.state.level);
         let mut out = page()
             .child(
                 col()
                     .gap(px(S32))
-                    .child(page_head(head, format!("Next to each item: what a good rare at level {} would add. Open one for the details.", you.state.level)))
-                    .when(!s.ssf_mode(), |d| d.child(self.shop(s, &store, &me)))
-                    .child(rows(slots.iter().map(|(slot, d)| self.slot_row(s, &a, slot, d.as_ref(), &store, &me)))),
+                    .child(head)
+                    .when(!s.ssf_mode(), |d| d.child(self.shop(s, &store, &me))),
             )
+            .child(section("What you wear", Some(about.into())).child(rows(slots.iter().map(|(slot, d)| self.slot_row(s, &a, slot, d.as_ref(), step(slot), &store, &me)))))
             .child(self.uniques(s, &store));
 
         // the rest, closed until asked for
@@ -143,14 +161,14 @@ impl MainView {
         let sv = stat_values(&a);
         if !sv.is_empty() {
             let best = sv.iter().take(2).map(|x| tidy(&x.0.roll_text)).collect::<Vec<_>>();
-            more.push(self.fold("stat-worth", "What each stat is worth", small(format!("Most: {}", list(&best))), || stat_worth(&sv).into_any_element(), &me));
+            more.push(self.fold("stat-worth", "What each stat is worth", Some(format!("Most: {}.", list(&best)).into()), None, || stat_worth(&sv).into_any_element(), &me));
         }
         more.extend(self.utility(s, &a, &me));
         more.extend(self.swap(s, &a, &me));
         if let Some(p) = a.plan.as_ref().filter(|p| !p.extra.is_empty()) {
             let names: Vec<String> = p.extra.iter().map(|x| x.name.clone()).collect();
             let inside = || rows(p.extra.iter().map(|x| plain_row().child(col().gap(px(0.)).flex_1().child(body(x.name.clone())).children(x.note.clone().map(small))))).into_any_element();
-            more.push(self.fold("guide-items", "Also in the guide", small(list(&names)), inside, &me));
+            more.push(self.fold("guide-items", "Also in the guide", Some(list(&names).into()), None, inside, &me));
         }
         if !more.is_empty() {
             out = out.child(section("Details", None).child(rows(more)));
@@ -159,7 +177,7 @@ impl MainView {
     }
 
     /// One slot: what you wear, how good it is, what a better one gives. Opens to the details.
-    fn slot_row(&self, s: &Store, a: &Analysis, slot: &str, upgrade: Option<&Delta>, store: &Entity<Store>, me: &Entity<Self>) -> Div {
+    fn slot_row(&self, s: &Store, a: &Analysis, slot: &str, upgrade: Option<&Delta>, step: Option<&Step>, store: &Entity<Store>, me: &Entity<Self>) -> Div {
         let cur = a.you().details.items.get(slot);
         let open = self.is_open(slot);
         let (rating, _) = gear_rating(upgrade.map(|u| u.value), cur.is_some());
@@ -168,7 +186,11 @@ impl MainView {
             Some(it) => body(it.summary.display_name()),
             None => body("Nothing equipped").text_color(c(SOFT)),
         };
-        let sub = if cur.is_some() { format!("{}, {}", cap(&slot_name(slot)), rating.to_lowercase()) } else { cap(&slot_name(slot)) };
+        let sub = match step {
+            Some(x) if x.kind == StepKind::Wear => format!("{}, you own a better one", cap(&slot_name(slot))),
+            _ if cur.is_some() => format!("{}, {}", cap(&slot_name(slot)), rating.to_lowercase()),
+            _ => cap(&slot_name(slot)),
+        };
         col()
             .gap(px(0.))
             .child(
@@ -180,26 +202,109 @@ impl MainView {
                     .child(chevron(open))
                     .on_click(Self::toggler(me, slot)),
             )
-            .when(open, |d| d.child(self.reveal(slot, self.slot_details(s, a, slot, store).pl(px(60.)).pt(px(S8)).pb(px(S32)))))
+            .when(open, |d| d.child(self.reveal(slot, self.slot_details(s, a, slot, step, store, me).pl(px(60.)).pt(px(S8)).pb(px(S32)))))
     }
 
-    fn slot_details(&self, s: &Store, a: &Analysis, slot: &str, store: &Entity<Store>) -> Div {
+    /// What's known about a slot: first what to do (what was found, what to look for, the search), then what you wear.
+    fn slot_details(&self, s: &Store, a: &Analysis, slot: &str, step: Option<&Step>, store: &Entity<Store>, me: &Entity<Self>) -> Div {
         let you = a.you();
         let cur = you.details.items.get(slot);
         let eng = a.items.as_ref().and_then(|i| i.slots.get(slot));
-        let mut cols = columns();
+        let ideal = eng.and_then(|e| e.ideal.as_ref());
+        let busy = s.slot_busy.as_deref() == Some(slot);
+        let mut d = col().gap(px(S24));
+
+        // the plan's own words for this slot
+        if let Some(st) = step {
+            d = d.child(
+                col()
+                    .gap(px(S4))
+                    .child(body(sentences(&st.title)))
+                    .when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why))))
+                    .when(st.kind == StepKind::Wear, |d| d.children((!st.how.is_empty()).then(|| how_lines(&st.how, false)))),
+            );
+        }
+        match s.slot_finds.get(slot) {
+            Some(Err(e)) => d = d.child(note(Tone::Orange, sentences(e))),
+            Some(Ok(f)) => {
+                // buying replaces a unique: the gains leave out its skills and unmeasured effects
+                let lost = crate::uniqueloss::for_slot(a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l));
+                d = d.child(slot_find_list(f, slot, store, s.session_present)).children(lost.map(|t| note(Tone::Orange, t)));
+            }
+            None => {}
+        }
+
+        if let Some(e) = eng {
+            let mut acts = div().flex().flex_row().flex_wrap().items_center().gap_x(px(S24)).gap_y(px(S8));
+            if ideal.is_some() && !s.ssf_mode() {
+                let (s1, s2) = (slot.to_string(), slot.to_string());
+                acts = acts
+                    .child(
+                        quiet(SharedString::from(format!("find-{slot}")), format!("Find one under {} exalted", trim_num(s.st.shop_budget.max(1.0))))
+                            .busy(busy)
+                            .blocked(s.slot_busy.is_some() && !busy)
+                            .tooltip("Searches the trade site for this slot and tries each listing on your character. The budget is set under \"Find what to buy\".")
+                            .on_click(on(store, move |s, cx| s.find_slot_upgrades(s1.clone(), cx))),
+                    )
+                    .child(
+                        link(SharedString::from(format!("trade-{slot}")), "Open trade site")
+                            .busy(s.trade_busy.as_deref() == Some(slot))
+                            .tooltip("The same search in your browser, best for your character first. You need to be logged in there.")
+                            .on_click(on(store, move |s, cx| s.open_trade(s2.clone(), cx))),
+                    );
+            }
+            if !e.regex.is_empty() {
+                let rx = e.regex.clone();
+                acts = acts.child(link(SharedString::from(format!("cp-{slot}")), "Copy vendor search").tooltip(format!("Paste it in a vendor's search box to light up matching items: {}", e.regex)).on_click(on(store, move |s, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rx.clone()));
+                    s.toast("Copied. Paste it in the vendor's search box.", Tone::Gray, cx);
+                })));
+            }
+            let mut find = col().gap(px(S12));
+            if let Some(ideal) = ideal {
+                let want: Vec<String> = ideal.affixes.iter().map(|x| tidy(&x.text).replace(" / ", " with ")).collect();
+                find = find.child(col().gap(px(0.)).child(label("Look for")).child(body(format!("{}, level {}", ideal.base.n, ideal.base.req_level))).children(want.iter().take(3).map(|t| fact(t.clone()))).when(want.len() > 3, |d| d.child(small(format!("Also good: {}.", list(&want[3..]))).pt(px(S4)))));
+            }
+            find = find.child(acts);
+            if busy {
+                find = find.child(small("Trying what's for sale on your character. This takes a few seconds."));
+            }
+            d = d.child(find);
+        }
+
+        // ── quietly: what you wear, how to make it better, what the build has ──
         if let Some(it) = cur {
             let loss = crate::uniqueloss::for_slot(a, slot);
-            // a unique's own mods come with what each is worth; its other lines (runes, implicits) are plain
-            let left = column("You wear", kind_line(&it.summary)).children(loss.as_ref().map(loss_block)).children(it.summary.lines.iter().filter(|l| loss.is_none() || l.kind != "explicit").map(|l| {
-                if l.kind == "explicit" { fact(l.text.clone()) } else { label(format!("{} ({})", l.text, l.kind)) }
-            }));
-            cols = cols.child(left);
+            let worn = super::item::worn(s, &it.summary.display_name());
+            let lines = if worn.is_empty() { crate::uniqueloss::whole_lines(&it.summary.lines) } else { worn.clone() };
+            let of = |k: &str| -> Vec<Div> { lines.iter().filter(|l| l.0 == k).map(|l| small(tidy(&l.1))).collect() };
+            let mut wear = col().gap(px(S12));
+            // a unique's own mods come with what each is worth
+            wear = match &loss {
+                Some(l) => wear.child(loss_block(l, &worn)),
+                None => {
+                    let own = of("explicit");
+                    if own.is_empty() { wear } else { wear.child(col().gap(px(0.)).children(own)) }
+                }
+            };
+            for (kind, name) in [("implicit", "Built in"), ("enchant", "Enchanted"), ("rune", "From runes")] {
+                let v = of(kind);
+                if !v.is_empty() {
+                    wear = wear.child(col().gap(px(0.)).child(label(name)).children(v));
+                }
+            }
+            let what = if loss.is_some() { "What each line of it gives you." } else { "What's on it." };
+            d = d.child(self.fold(&format!("own-{slot}"), format!("Your {}", it.summary.display_name()), Some(format!("{}. {what}", kind_line(&it.summary)).into()), None, || wear.into_any_element(), me));
         }
-        if let Some(ideal) = eng.and_then(|e| e.ideal.as_ref()) {
-            cols = cols.child(column("Look for", format!("{}, level {}", ideal.base.n, ideal.base.req_level)).children(ideal.affixes.iter().map(|x| fact(tidy(&x.text)))));
+        if let Some(e) = eng {
+            let mut tips: Vec<String> = e.craft.iter().chain(e.notes.iter()).map(|t| sentences(t)).collect();
+            if !e.runes.is_empty() && !tips.iter().any(|t| t.to_lowercase().contains("best rune")) {
+                tips.push(format!("Runes that fit: {}.", list(&e.runes.iter().take(3).map(|r| r.name.clone()).collect::<Vec<_>>())));
+            }
+            if !tips.is_empty() && cur.is_some() {
+                d = d.child(col().gap(px(S4)).child(label("Make yours better")).children(tips.into_iter().map(small)));
+            }
         }
-        let mut d = col().gap(px(S24)).child(cols);
         if let Some(p) = a.divergence.as_ref().and_then(|d| d.plan_items.get(slot)) {
             let gives = delta(&p.stats, &p.base);
             let usable = p.item.req.level <= you.state.level;
@@ -209,56 +314,8 @@ impl MainView {
                 col()
                     .gap(px(0.))
                     .child(label(if usable { "The build wears" } else { "The build wears, later on" }))
-                    .child(row().items_start().gap(px(S16)).child(body(what).flex_1()).when(usable && gives.value.abs() > 0.01, |r| r.child(gain_end(&gives, true).text_size(px(T_SMALL)).line_height(px(19.))))),
+                    .child(row().items_start().gap(px(S16)).child(body(what).flex_1()).when(usable && gives.value.abs() > 0.01, |r| r.child(gain_end(&gives, true).text_size(px(T_SMALL)).line_height(px(22.))))),
             );
-        }
-        let Some(e) = eng else { return d };
-        let mut tips: Vec<String> = e.craft.iter().chain(e.notes.iter()).cloned().collect();
-        if !e.runes.is_empty() && !tips.iter().any(|t| t.to_lowercase().contains("rune")) {
-            tips.push(format!("Runes that fit: {}", list(&e.runes.iter().take(3).map(|r| format!("{} ({})", r.name, r.text)).collect::<Vec<_>>())));
-        }
-        if !tips.is_empty() {
-            d = d.child(col().gap(px(6.)).child(label("Make yours better")).children(tips.into_iter().map(fact)));
-        }
-
-        let busy = s.slot_busy.as_deref() == Some(slot);
-        let mut acts = div().flex().flex_row().flex_wrap().items_center().gap_x(px(S24)).gap_y(px(S8));
-        if e.ideal.is_some() && !s.ssf_mode() {
-            let (s1, s2) = (slot.to_string(), slot.to_string());
-            acts = acts
-                .child(
-                    quiet(SharedString::from(format!("find-{slot}")), format!("Find one under {} exalted", trim_num(s.st.shop_budget.max(1.0))))
-                        .busy(busy)
-                        .blocked(s.slot_busy.is_some() && !busy)
-                        .tooltip("Searches the trade site for this slot and tries each listing on your character. The budget is set under \"Find what to buy\".")
-                        .on_click(on(store, move |s, cx| s.find_slot_upgrades(s1.clone(), cx))),
-                )
-                .child(
-                    link(SharedString::from(format!("trade-{slot}")), "Open trade site")
-                        .busy(s.trade_busy.as_deref() == Some(slot))
-                        .tooltip("The same search in your browser, best for your character first. You need to be logged in there.")
-                        .on_click(on(store, move |s, cx| s.open_trade(s2.clone(), cx))),
-                );
-        }
-        if !e.regex.is_empty() {
-            let rx = e.regex.clone();
-            acts = acts.child(link(SharedString::from(format!("cp-{slot}")), "Copy vendor search").tooltip(format!("Paste it in a vendor's search box to light up matching items: {}", e.regex)).on_click(on(store, move |s, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(rx.clone()));
-                s.toast("Copied. Paste it in the vendor's search box.", Tone::Gray, cx);
-            })));
-        }
-        d = d.child(acts);
-        if busy {
-            d = d.child(small("Searching the trade site and trying each listing on your character…"));
-        }
-        match s.slot_finds.get(slot) {
-            Some(Err(e)) => d = d.child(note(Tone::Orange, e.clone())),
-            Some(Ok(f)) => {
-                // buying replaces a unique: the gains leave out its skills and unmeasured effects
-                let lost = crate::uniqueloss::for_slot(a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l));
-                d = d.children(lost.map(|t| note(Tone::Orange, t))).child(slot_find_list(f, slot, store, s.session_present));
-            }
-            None => {}
         }
         d
     }
@@ -296,7 +353,7 @@ impl MainView {
         }
         match &s.shop {
             None => d,
-            Some(Err(e)) => d.child(note(Tone::Orange, e.clone())),
+            Some(Err(e)) => d.child(note(Tone::Orange, sentences(e))),
             Some(Ok(p)) if p.best.is_empty() => d.child(small(format!("Nothing better under {:.0} exalted in the {} slots searched. A bigger budget may help.", p.budget, p.searched.len()))),
             Some(Ok(p)) => {
                 // one line that says what to buy; the listings open under it
@@ -308,7 +365,7 @@ impl MainView {
                     let is_pick = |b: &&Buy| p.pick.iter().any(|x| x.slot == b.slot);
                     let listed = |v: Vec<&Buy>, k: &str| rows(v.into_iter().enumerate().map(|(i, b)| buy_row(store, b, &format!("sl-{k}{i}"), s.session_present, true)));
                     let rest: Vec<&Buy> = p.best.iter().filter(|b| !is_pick(b)).collect();
-                    let mut l = col().gap(px(S16)).child(listed(p.best.iter().filter(is_pick).collect(), "p"));
+                    let mut l = col().gap(px(S16)).child(small(how_to_buy(&p.best, s.session_present))).child(listed(p.best.iter().filter(is_pick).collect(), "p"));
                     if !rest.is_empty() {
                         l = l.child(col().gap(px(S4)).child(label("Also better than what you wear")).child(listed(rest, "r")));
                     }
@@ -338,15 +395,12 @@ impl MainView {
                 .child(quiet("uniq-go", if s.uniques_busy { "Trying them on…" } else { "Find uniques" }).busy(s.uniques_busy).on_click(on(store, |s, cx| s.find_uniques(cx)))),
         );
         match &s.uniques {
-            Some(Err(e)) => d = d.child(note(Tone::Orange, e.clone())),
+            Some(Err(e)) => d = d.child(note(Tone::Orange, sentences(e))),
             Some(Ok(list)) if list.is_empty() => d = d.child(small("None that you can wear yet beats your gear.")),
             Some(Ok(list)) => {
                 d = d.child(rows(list.iter().enumerate().map(|(i, u)| {
                     let price = match &u.price {
-                        Some((a, cur)) => {
-                            let name = crate::trade::currency_name(cur);
-                            format!("{} {name}{}", trim_num(*a), if *a != 1.0 && name.ends_with("Orb") { "s" } else { "" })
-                        }
+                        Some((a, cur)) => crate::trade::price_words(*a, cur),
                         None if u.url.is_some() => "Not for sale".into(),
                         None => String::new(),
                     };
@@ -354,7 +408,7 @@ impl MainView {
                     plain_row()
                         .flex_wrap()
                         .gap_y(px(S8))
-                        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(u.name.clone())).child(label(format!("{}: {}{level}", cap(&slot_name(&u.slot)), u.base))).child(gain_text(&u.impact)))
+                        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(u.name.clone())).child(label(format!("{}, {}{level}", u.base, slot_name(&u.slot)))).child(gain_text(&u.impact)))
                         .when(!ssf, |r| r.child(body(price).flex_none().when(u.price.is_none(), |d| d.text_color(c(FAINT))).font_features(tabular())))
                         .when_some(u.url.clone(), |r, url| r.child(site_button(format!("ut-{i}"), "Open on the trade site", url)))
                 })))
@@ -369,14 +423,14 @@ impl MainView {
         let misc = s.misc.clone()?;
         let name = "Charms and flasks";
         let Some(u) = crate::extras::utility_advice(a, &misc, s.rewards_done().contains("a2-relics") as usize) else {
-            return Some(plain_row().child(body(name).w(px(200.)).flex_none()).child(small("Link your account in Setup to see the ones you carry.").flex_1()));
+            return Some(plain_row().child(col().gap(px(0.)).flex_1().child(body(name)).child(small("Connect your account in Setup to see the ones you carry."))));
         };
         let used = u.charms.len();
         let free = u.charm_slots.map_or(0, |n| n.saturating_sub(used));
-        let about = match (free, u.flask_upgrades.len()) {
-            (0, 0) => small(format!("{} and {}", plural(u.flasks.len(), "flask"), plural(used, "charm"))),
-            (0, n) => small(format!("{} you could replace with a bigger one", plural(n, "flask"))),
-            (n, _) => small(format!("{} empty. A charm there is free protection.", plural(n, "charm slot"))).text_color(c(WARN)),
+        let (about, state) = match (free, u.flask_upgrades.len()) {
+            (0, 0) => (format!("You carry {} and {}.", plural(u.flasks.len(), "flask"), plural(used, "charm")), None),
+            (0, n) => (format!("{} you could replace with a bigger one.", if n == 1 { "One flask".into() } else { format!("{} flasks", cap(&count(n))) }), None),
+            (n, _) => ("A charm in an empty slot is free protection.".into(), Some(small(format!("{} empty", plural(n, "slot"))).text_color(c(WARN)))),
         };
         let worn = |e: &crate::extras::Equipped| {
             row()
@@ -396,7 +450,7 @@ impl MainView {
             col()
                 .gap(px(S24))
                 .child(columns().children(u.flasks.iter().chain(u.charms.iter()).map(worn)))
-                .child(small(format!("Charms fire by themselves when something bad happens to you; flasks are your emergency heal. {slots}")))
+                .child(small(format!("Charms work by themselves when something bad happens to you. Flasks are your quick heal. {slots}")))
                 .when(!u.suggest.is_empty(), |d| {
                     d.child(col().gap(px(S8)).child(label("Charms worth carrying")).children(u.suggest.iter().map(|(n, what, why)| col().gap(px(0.)).child(fact(inks(&[(format!("{n}. "), INK), (format!("{}.", cap(why)), SOFT)]))).child(label(what.clone())))))
                 })
@@ -405,7 +459,7 @@ impl MainView {
                 })
                 .into_any_element()
         };
-        Some(self.fold("utility", name, about, inside, me))
+        Some(self.fold("utility", name, Some(about.into()), state, inside, me))
     }
 
     /// The second weapon set (switch with X in game).
@@ -414,7 +468,7 @@ impl MainView {
         if sw.items.is_empty() && sw.plan.is_empty() {
             return None;
         }
-        let about = if sw.items.is_empty() { small("Your second weapon set is empty.").text_color(c(WARN)) } else { small(list(&sw.items.iter().map(|x| x.1.clone()).collect::<Vec<_>>())) };
+        let (about, state) = if sw.items.is_empty() { ("Your second weapon set.".to_string(), Some(small("Empty").text_color(c(WARN)))) } else { (list(&sw.items.iter().map(|x| x.1.clone()).collect::<Vec<_>>()), None) };
         let inside = || {
             col()
                 .gap(px(S24))
@@ -427,7 +481,7 @@ impl MainView {
                 .when(!sw.plan.is_empty(), |d| d.child(col().gap(px(S4)).child(label("The build's second set")).children(sw.plan.iter().map(|(slot, name)| fact(inks(&[(format!("{slot}:  "), FAINT), (name.clone(), INK)]))))))
                 .into_any_element()
         };
-        Some(self.fold("swap", "Weapon swap", about, inside, me))
+        Some(self.fold("swap", "Weapon swap", Some(about.into()), state, inside, me))
     }
 }
 

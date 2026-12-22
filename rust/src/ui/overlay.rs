@@ -8,13 +8,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::store::Store;
-use super::item::{card_item, card_waystone};
+use super::item::{card_failed, card_item, card_waystone};
 use super::*;
 use crate::assess::{build_advice, cap, fmt_num, health_checks};
 use crate::brain::StepKind;
 use crate::combat::{dps_of, ehp_of};
 
 const VERDICT_SECS: u64 = 12;
+const CARD_W: f32 = 360.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Card {
@@ -172,17 +173,18 @@ impl OverlayView {
         let held = self.hover_at.map_or(false, |h| h.elapsed() < Duration::from_millis(1500));
         let recent = |at: std::time::Instant| (at.elapsed() < Duration::from_secs(VERDICT_SECS) || held) && self.dismissed.map_or(true, |d| d < at);
         s.overlay_visible
-            && (s.checking || s.check.as_ref().map_or(false, |c| c.from_game && recent(c.at)) || s.way.as_ref().map_or(false, |w| w.2 && recent(w.1)))
+            && ((s.checking && s.checking_game) || s.check_failed.as_ref().map_or(false, |f| f.from_game && recent(f.at)) || s.check.as_ref().map_or(false, |c| c.from_game && recent(c.at)) || s.way.as_ref().map_or(false, |w| w.2 && recent(w.1)))
     }
 
-    /// Card header: drag anywhere on it; ✕ hides the HUD / dismisses the item card.
+    /// Card header: drag anywhere on it; ✕ hides the numbers (the switch in the app then reads "off") / dismisses the item card.
     fn header(&self, which: Card, title_el: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
         row()
             .id(if which == Card::Hud { "hud-h" } else { "ver-h" })
+            .items_start()
             .justify_between()
-            .gap_2()
+            .gap(px(S8))
             .cursor_move()
-            .child(div().flex_1().min_w_0().child(title_el))
+            .child(div().flex_1().min_w_0().pt(px(2.5)).child(title_el))
             .child(
                 div()
                     .id(if which == Card::Hud { "hud-x" } else { "ver-x" })
@@ -255,7 +257,7 @@ impl Render for OverlayView {
             };
             let head = self.header(Card::Hud, label(who).into_any_element(), cx).into_any_element();
             let hud = hud_body(store.read(cx));
-            let card = panel(340.).relative().child(rect_tracker(self.rect.clone()));
+            let card = panel(CARD_W).relative().child(rect_tracker(self.rect.clone()));
             return root.child(card.child(col().gap(px(S4)).px(px(S16)).pt(px(S8)).pb(px(S16)).child(head).child(hud)));
         }
 
@@ -263,18 +265,20 @@ impl Render for OverlayView {
         let s = store.read(cx);
         let way = s.way.as_ref().filter(|w| w.2).map(|w| &w.0);
         let name = match (way, &s.check) {
-            _ if s.checking => String::new(),
+            _ if s.checking => crate::extras::item_title(&s.st.candidate),
+            _ if s.check_failed.is_some() => s.check_failed.as_ref().map(|f| f.name.clone()).unwrap_or_default(),
             (Some(w), _) => w.way.name.clone(),
             (_, Some(ch)) => ch.compare.item.display_name(),
             _ => String::new(),
         };
         let answer = match (way, &s.check) {
             _ if s.checking => hero("One moment", T_HERO_SMALL, SOFT),
+            _ if s.check_failed.is_some() => s.check_failed.as_ref().map(card_failed).unwrap_or_else(div),
             (Some(w), _) => card_waystone(w),
             (_, Some(ch)) => card_item(ch, s),
             _ => div(),
         };
-        let mut card = panel(360.).relative().child(rect_tracker(self.rect.clone()));
+        let mut card = panel(CARD_W).relative().child(rect_tracker(self.rect.clone()));
         // upgrade found in game: the edge pulses green three times
         if let Some(t) = s.flash_at.filter(|t| t.elapsed() < Duration::from_millis(1600)) {
             let k = (t.elapsed().as_secs_f32() * std::f32::consts::PI * 2.0 / 0.53).sin().abs() * (1.0 - t.elapsed().as_secs_f32() / 1.6);
@@ -342,7 +346,11 @@ fn hud_body(s: &Store) -> Div {
         })
         .collect();
     out.when(!wrong.is_empty(), |d| d.child(col().gap(px(S4)).children(wrong)))
-        .child(if s.busy { label("Updating…") } else { row().justify_between().child(label("Ctrl+C checks an item")).child(label("Ctrl+Shift+Space hides")) })
+        .child(if s.busy {
+            label("Updating…")
+        } else {
+            row().flex_wrap().gap_y(px(0.)).justify_between().child(label(if s.st.watch { "Ctrl+C checks an item" } else { "Ctrl+Shift+X checks an item" })).child(label("Ctrl+Shift+Space hides"))
+        })
 }
 
 /// Win32 bits: tool window (no taskbar entry), never takes focus, click-through toggling.

@@ -9,8 +9,10 @@
 //! - **Four sizes**: [`T_DISPLAY`] 34 (one per page), [`T_TITLE`] 20, [`T_BODY`] 15, [`T_SMALL`] 13. Three inks:
 //!   [`INK`] (what you read), [`SOFT`] (explanations), [`FAINT`] (labels; still 4.5:1). Emphasis is size or ink, then
 //!   medium weight; never capitals, never colour.
-//! - **Colour is information.** [`GOOD`] only for a measured gain, [`WARN`]/[`BAD`] only for something wrong, [`ACCENT`]
-//!   only for the page's one [`primary`] button.
+//! - **Colour is information.** [`GOOD`] marks one gain per screen: the page's sentence, its main card ([`gain`]) or the
+//!   answer to a checked item. In lists the same words are [`INK`] ([`gain_end`], [`gain_or`], [`gain_text`]): the plus
+//!   already says it's a gain. [`WARN`]/[`BAD`] only for something wrong, [`ACCENT`] only for the page's one [`primary`]
+//!   button.
 //! - **Everything on the 4/8 grid.** `gap(px(S16))` etc. Text of rows, sections and the object shares one left edge:
 //!   surfaces and hover fills bleed *outwards* past it (see [`press_row`], [`object`]).
 //! - **Text wraps.** Anything holding text is `min_w_0()`; numbers, buttons and icons are `flex_none()`.
@@ -23,9 +25,11 @@
 //!     .child(page_head(says(&[("Better supports give ", INK), ("+11% damage", GOOD)]), "Swap one gem. It costs nothing."))
 //!     .child(object().child(title("Swap Ice Bite II for Close Combat II")).child(row().child(primary("go", "Show me").on_click(…))))
 //!     .child(section("Your skills", None).child(rows(skills.map(|s| press_row(id).child(body(s.name)).child(gain_end(&s.gain, false))))))
-//!     .child(section("Details", None).child(self.fold("why", "How this is measured", small(""), || small("…").into_any_element(), &cx.entity())))
+//!     .child(section("Details", None).child(self.fold("why", "How this is measured", Some("One change at a time".into()), None, || small("…").into_any_element(), &cx.entity())))
 //! ```
 //! `fold` / `is_open` / `toggle` on `MainView` keep what the player opened across re-renders (`MainView.expanded`).
+//! Every list has one row pattern: name, a line about it underneath, and at the right the state, the gain or the control.
+//! Text is typed on a [`pad`] (a filled surface, no box inside a box); an [`object`] never holds one.
 //!
 //! Smaller pieces: [`hero`] is only for the answer to a checked item; [`slim_row`] for tables; [`fact`] for the lines inside
 //! something that was opened; [`tick`] for checklists; `tabs::switch_row` for a setting that is on or off and
@@ -51,7 +55,8 @@ pub const LINE: u32 = 0x232326;
 pub const EDGE: u32 = 0x3a3a3f;
 pub const INK: u32 = 0xf3f3f4;
 pub const SOFT: u32 = 0xa4a4ab;
-pub const FAINT: u32 = 0x81818a;
+/// (4.5:1 on every fill the app draws, the raised one included)
+pub const FAINT: u32 = 0x8b8b94;
 /// The primary button, and nothing else on the page.
 pub const ACCENT: u32 = 0xe9cb93;
 pub const ON_ACCENT: u32 = 0x17130a;
@@ -238,20 +243,25 @@ pub fn figure(value: impl IntoElement, what: impl IntoElement, hex: u32) -> Div 
 pub fn figures(items: impl IntoIterator<Item = Div>) -> Div {
     div().flex().flex_row().flex_wrap().gap_x(px(S32)).gap_y(px(S24)).min_w_0().children(items)
 }
-/// What a change is worth: gains in green, what it costs after them. Short form: damage, tankiness and speed, without
-/// the crumbs. `all`: resistances and requirements too.
+/// What the page's main thing is worth: gains in green, what it costs after them. Short form: damage, tankiness and
+/// speed, without the crumbs. `all`: resistances and requirements too.
 pub fn gain(d: &Delta, all: bool) -> Div {
-    gain_or(d, all, "")
+    changes(d, all, "", GOOD)
 }
-/// `gain`, or a few quiet words when nothing measurable changes.
+/// The same inside a list, in ink; or a few quiet words when nothing measurable changes.
 pub fn gain_or(d: &Delta, all: bool, none: &'static str) -> Div {
+    changes(d, all, none, INK)
+}
+/// Next to a big change, a percent or two is noise.
+pub const CRUMB: f64 = 2.5;
+fn changes(d: &Delta, all: bool, none: &'static str, good_ink: u32) -> Div {
     let (good, bad) = if all {
         phrases(d, true)
     } else {
         let mut k = Delta { attr_problems: vec![], spirit_problem: None, ..d.clone() };
         let top = k.dps_pct.abs().max(k.ehp_pct.abs());
         for v in [&mut k.dps_pct, &mut k.ehp_pct, &mut k.ms_pct] {
-            if v.abs() < 2.5 && top >= 10.0 {
+            if v.abs() < CRUMB && top >= 10.0 {
                 *v = 0.0;
             }
         }
@@ -264,22 +274,75 @@ pub fn gain_or(d: &Delta, all: bool, none: &'static str) -> Div {
     if good.is_empty() && bad.is_empty() {
         return base.text_color(c(FAINT)).child(none);
     }
-    base.children(good.into_iter().map(|t| (t, GOOD)).chain(bad.into_iter().map(|t| (t, SOFT))).map(|(t, h)| div().min_w_0().text_color(c(h)).child(if t.starts_with('-') { t.replacen('-', "−", 1) } else { t })))
+    let (mut parts, bad): (Vec<_>, Vec<_>) = (good.into_iter().map(|t| (t, good_ink)).collect(), bad.into_iter().map(|t| (t, SOFT)).collect());
+    // a change for the worse says so first
+    parts.splice(if d.value < 0.0 { 0..0 } else { parts.len()..parts.len() }, bad);
+    base.children(parts.into_iter().map(|(t, h)| div().min_w_0().text_color(c(h)).child(minus_sign(&t))))
 }
-/// The same from stored text ("damage +12%, tankiness -2%"): "+12% damage  −2% tankiness". Small.
+/// "-2% damage" → "−2% damage"
+pub fn minus_sign(t: &str) -> String {
+    if t.starts_with('-') { t.replacen('-', "−", 1) } else { t.to_string() }
+}
+/// The parts of a stored change ("damage +12%, tankiness -2%"), biggest first and without the crumbs: "+12% damage".
+pub fn change_parts(t: &str) -> Vec<String> {
+    let mut v: Vec<(f64, String)> = t
+        .split(", ")
+        .filter(|p| !p.is_empty() && *p != "no real change")
+        .map(|p| {
+            // "damage +12%" or "+12% damage"
+            let p = match p.rsplit_once(' ').filter(|(_, n)| n.starts_with(['+', '-'])) {
+                Some((what, n)) => format!("{n} {what}"),
+                None => p.to_string(),
+            };
+            let n = p.split('%').next().and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0);
+            (n, p)
+        })
+        .collect();
+    let top = v.iter().map(|x| x.0.abs()).fold(0.0, f64::max);
+    v.retain(|x| top < 10.0 || x.0.abs() >= CRUMB);
+    v.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+    v.into_iter().map(|x| x.1).collect()
+}
+/// A stored change as text in a list: small, gains in ink.
 pub fn gain_text(t: &str) -> Div {
-    div().flex().flex_row().flex_wrap().gap_x(px(S12)).min_w_0().text_size(px(T_SMALL)).line_height(px(19.)).font_features(tabular()).children(t.split(", ").map(|p| {
-        // "damage +12%" or "+12% damage"
-        let p = match p.rsplit_once(' ').filter(|(_, n)| n.starts_with(['+', '-'])) {
-            Some((what, n)) => format!("{n} {what}"),
-            None => cap(p),
-        };
-        div().min_w_0().text_color(c(if p.starts_with('+') { GOOD } else { SOFT })).child(if p.starts_with('-') { p.replacen('-', "−", 1) } else { p })
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_x(px(S12))
+        .min_w_0()
+        .text_size(px(T_SMALL))
+        .line_height(px(19.))
+        .font_features(tabular())
+        .children(change_parts(t).into_iter().map(|p| div().min_w_0().text_color(c(if p.starts_with('+') { INK } else { SOFT })).child(minus_sign(&p))))
+}
+/// A gain at the end of a row, aligned right, in ink.
+pub fn gain_end(d: &Delta, all: bool) -> Div {
+    gain_or(d, all, "").flex_none().max_w(px(236.)).justify_end().text_right()
+}
+/// What to do, line by line. Numbered only when the order matters.
+pub fn how_lines(lines: &[String], in_order: bool) -> Div {
+    let numbered = in_order && lines.len() > 1;
+    col().gap(px(S4)).children(lines.iter().enumerate().map(|(i, h)| {
+        row().items_start().gap(px(S12)).when(numbered, |r| r.child(body(format!("{}", i + 1)).w(px(12.)).flex_none().text_color(c(FAINT)).font_features(tabular()))).child(body(h.clone()).flex_1())
     }))
 }
-/// `gain` at the end of a row, aligned right.
-pub fn gain_end(d: &Delta, all: bool) -> Div {
-    gain(d, all).flex_none().max_w(px(236.)).justify_end().text_right()
+/// Somewhere to type or paste: the surface itself is the field, its button at the bottom left. A focus ring is all it needs.
+pub fn pad(input: &Entity<gpui_kit::component::input::TextareaState>, h: f32, focused: bool, actions: impl IntoElement) -> Div {
+    use gpui_kit::component::input::Textarea;
+    col()
+        .gap(px(S16))
+        .mx(px(-S24))
+        // (one less than the page's 24: the ring takes a pixel)
+        .p(px(S24 - 1.))
+        .pt(px(S16))
+        .bg(c(SURFACE))
+        .rounded(px(R_CARD))
+        .border_1()
+        .border_color(if focused { ca(INK, 0.28) } else { ca(INK, 0.0) })
+        // the library's own padding is taken back, so what you type starts on the page's left edge
+        .child(div().mx(px(-10.)).child(Textarea::new(input).appearance(false).bordered(false).h(px(h))))
+        .child(actions)
 }
 /// One line that needs attention: a small mark, then text that wraps.
 pub fn note(tn: Tone, t: impl IntoElement) -> Div {
@@ -448,7 +511,7 @@ pub(crate) fn apply_theme(cx: &mut App) {
     k.caret = c(INK);
     k.selection = white(0.18);
     k.muted = c(SURFACE);
-    k.muted_foreground = c(FAINT);
+    k.muted_foreground = c(SOFT);
     k.accent = white(0.09);
     k.accent_foreground = c(INK);
     k.popover = c(RAISED);
@@ -506,4 +569,16 @@ pub fn tone(t: Tone) -> Hsla {
         Tone::Teal | Tone::Green => GOOD,
         _ => FAINT,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::change_parts;
+    #[test]
+    fn stored_changes_lead_with_what_matters() {
+        assert_eq!(change_parts("damage -24%, tankiness +1%"), ["-24% damage"]);
+        assert_eq!(change_parts("+14% fire resistance, -2% damage, -11% tankiness"), ["+14% fire resistance", "-11% tankiness"]);
+        assert_eq!(change_parts("tankiness +2%, damage +3%"), ["+3% damage", "+2% tankiness"]);
+        assert!(change_parts("no real change").is_empty());
+    }
 }

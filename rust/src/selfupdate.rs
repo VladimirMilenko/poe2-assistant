@@ -90,7 +90,7 @@ pub fn check() -> Result<Option<Release>> {
     let Some(src) = source() else { return Ok(None) };
     let folder = PathBuf::from(&src);
     if folder.is_dir() {
-        let v = std::fs::read_to_string(folder.join("version.txt")).context("that folder has no version.txt — is it a packaged build?")?;
+        let v = std::fs::read_to_string(folder.join("version.txt")).context("That folder has no version.txt, so it isn't a packaged version of the app.")?;
         let v = v.trim().to_string();
         return Ok(newer(&v, VERSION).then(|| Release { version: v, notes: String::new(), from: Source::Folder(folder) }));
     }
