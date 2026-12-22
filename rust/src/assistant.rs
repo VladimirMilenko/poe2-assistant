@@ -14,8 +14,6 @@ use crate::engine::{self, GameData};
 use crate::model::*;
 use crate::pob::PobEngine;
 
-pub const SLOTS: [&str; 10] = engine::SLOTS;
-
 /// Support tiers: "Ice Bite I" and "Ice Bite II" are the same support at different tiers.
 fn family(name: &str) -> &str {
     for t in [" V", " IV", " III", " II", " I"] {
@@ -383,7 +381,7 @@ impl Assistant {
         self.pob.call_value("gameData", json!({}))
     }
 
-    fn item_layer(&self, you: &Details, plan: Option<&Details>, level: f64, penalty: f64, weights: &HashMap<String, f64>) -> Option<(ItemLayer, BTreeMap<String, String>)> {
+    fn item_layer(&self, you: &Details, stats: &Stats, plan: Option<&Details>, level: f64, penalty: f64, weights: &HashMap<String, f64>) -> Option<ItemLayer> {
         let gd = self.gd.read().unwrap().clone()?;
         let parse = |items: &BTreeMap<String, DetailItem>| -> BTreeMap<String, engine::Item> {
             items.iter().filter_map(|(s, it)| engine::parse_item(&it.raw, &gd).map(|x| (s.clone(), x))).collect()
@@ -402,6 +400,7 @@ impl Assistant {
                 main_skill: main.and_then(|m| m.active()).map(|g| g.name.clone()).unwrap_or_default(),
                 gem_names,
                 ai_weights: Some(weights),
+                attributes: [stats.g("Str"), stats.g("Dex"), stats.g("Int")],
             },
         ))
     }
@@ -533,16 +532,11 @@ impl Assistant {
         out.nearby = if plan_details.is_none() { Some(pob.call("nearbyNotables", json!({ "maxDist": 7, "limit": 45 }))?) } else { None };
 
         // ── per-slot values: current vs empty vs realistic rare (rare built from real mod tiers, valued by PoB) ──
-        let layer = self.item_layer(&you_details, plan_details.as_ref(), level, penalty, &weights);
-        let mut slot_req = serde_json::Map::new();
-        for s in SLOTS {
-            slot_req.insert(s.to_string(), json!({ "ideal": layer.as_ref().and_then(|l| l.1.get(s)) }));
-        }
+        out.items = self.item_layer(&you_details, &you_st.stats, plan_details.as_ref(), level, penalty, &weights);
+        out.slots = Some(engine::choose_rares(pob, gd.as_deref(), out.items.as_mut(), level, &you_details)?);
         if let Some(gd) = &gd {
-            out.stat_values = stat_values(gd, &lines, level, layer.as_ref().map(|l| &l.0));
+            out.stat_values = stat_values(gd, &lines, level, out.items.as_ref());
         }
-        out.items = layer.map(|l| l.0);
-        out.slots = Some(pob.call("evaluateSlots", json!({ "slots": slot_req }))?);
         // what each unique mod you wear is worth (shown as "you'd lose" when replacing it); optional
         out.unique_mods = pob.call("uniqueMods", json!({})).ok();
 
@@ -551,7 +545,11 @@ impl Assistant {
             if main.gems.iter().any(|g| g.can_level()) {
                 let cap = main.gems.iter().filter(|g| !g.support).map(|g| g.max_level.unwrap_or(g.level)).fold(1.0, f64::max);
                 let leveled: Vec<Gem> = main.gems.iter().map(|g| Gem { level: if g.support { g.level } else { g.max_level.unwrap_or(g.level) }, ..g.clone() }).collect();
-                out.gem_level_impact = pob.call("skillImpact", json!({ "text": group_text(&leveled, Some(cap)) })).ok();
+                // both in place of the group you have, so its reservations count once
+                let r: Option<EvalGroups> = pob.call("evalGroups", json!({ "texts": [group_text(&main.gems, None), group_text(&leveled, Some(cap))] })).ok();
+                if let Some([Some(before), Some(after)]) = r.as_ref().map(|r| r.results.as_slice()) {
+                    out.gem_level_impact = Some(BeforeAfter { before: before.clone(), after: after.clone(), error: None });
+                }
             }
         }
 

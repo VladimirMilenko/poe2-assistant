@@ -179,7 +179,8 @@ pub fn upcoming(a: &Analysis) -> Vec<Upcoming> {
             if gem.name.is_empty() || have.contains(&gem.name) || !seen.insert(gem.name.clone()) {
                 continue;
             }
-            let need = gem.req_level.unwrap_or(0.0);
+            // a skill from when its gem can be had, not at the level the finished build has it
+            let need = if gem.support { gem.req_level } else { gem.min_level.or(gem.req_level) }.unwrap_or(0.0);
             let text = if gem.support { format!("{} — support for {}", gem.name, active) } else { format!("{} — {}skill", gem.name, if g.main { "the build's main " } else { "" }) };
             out.push(Upcoming { level: need.max(1.0), kind: if gem.support { "support" } else { "skill" }, text });
         }

@@ -20,14 +20,27 @@ fn ratio(a: f64, b: f64) -> f64 {
     ((a + 1.0) / (b + 1.0)).ln()
 }
 
+/// Change in damage. No damage before and after is no change (PoB can't measure every skill).
+fn percent(after: f64, before: f64) -> f64 {
+    if after < 0.01 && before < 0.01 { 0.0 } else { ((after / before.max(0.01) - 1.0) * 100.0).min(999.0) }
+}
+
 pub fn delta(after: &Stats, before: &Stats) -> Delta {
     let d = |k: &str| after.g(k) - before.g(k);
     let mut attr_problems = vec![];
     for (a, r, label) in [("Str", "ReqStr", "Strength"), ("Dex", "ReqDex", "Dexterity"), ("Int", "ReqInt", "Intelligence")] {
         let (have, need) = (after.g(a), after.g(r));
         let had_ok = before.g(a) >= before.g(r);
-        if need > have && had_ok {
-            attr_problems.push(format!("{label} would drop to {} but you need {}", have.round(), need.round()));
+        // an item's own attributes don't help to put it on
+        if let Some(asks) = after.get(&format!("Needs{a}")) {
+            let without = after.g(&format!("Without{a}"));
+            attr_problems.push(format!("it needs {} {label} and you have {}{}", asks.round(), without.round(), if have > without { " without it" } else { "" }));
+        } else if need > have && had_ok {
+            attr_problems.push(if have < before.g(a) {
+                format!("{label} would drop to {} but you need {}", have.round(), need.round())
+            } else {
+                format!("it needs {} {label} and you have {}", need.round(), have.round())
+            });
         }
     }
     let spirit_problem = match (after.get("SpiritUnreserved"), before.get("SpiritUnreserved")) {
@@ -36,7 +49,7 @@ pub fn delta(after: &Stats, before: &Stats) -> Delta {
     };
     Delta {
         value: ratio(dps_of(after), dps_of(before)) + crate::combat::tank_weight() * ratio(ehp_of(after), ehp_of(before)) + 1.5 * (ms_of(after) - ms_of(before)),
-        dps_pct: (dps_of(after) / dps_of(before).max(0.01) - 1.0) * 100.0,
+        dps_pct: percent(dps_of(after), dps_of(before)),
         ehp_pct: (ehp_of(after) / ehp_of(before).max(1.0) - 1.0) * 100.0,
         life: d("Life"),
         es: d("EnergyShield"),
@@ -606,7 +619,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
         let mut x = Advice::new(format!("gear-{}", sv.slot), "gear", Tab::Gear, up.value * 0.9, format!("Upgrade your {}", slot_name(&sv.slot)))
             .why(format!("A normal level-{level} rare would be clearly better than what you wear."));
         if let Some(ideal) = a.items.as_ref().and_then(|i| i.slots.get(&sv.slot)).and_then(|e| e.ideal.as_ref()) {
-            x.how = Some(format!("Look for {} with {}.", article(&ideal.base.n), list(&ideal.affixes.iter().take(3).map(|x| tidy(&x.text)).collect::<Vec<_>>())));
+            x.how = Some(format!("Look for {} with {}.", article(&ideal.base.n), list(&ideal.affixes.iter().map(|x| tidy(&x.text).replace(" / ", " with ")).collect::<Vec<_>>())));
         }
         x.impact = Some(up);
         out.push(x);
@@ -735,5 +748,29 @@ pub fn fmt_num(x: Option<f64>, digits: usize) -> String {
             format!("{}{}{}", if neg { "−" } else { "" }, out, frac)
         }
         _ => "–".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(x: &[(&str, f64)]) -> Stats {
+        Stats(x.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+    }
+    #[test]
+    fn no_damage_is_no_loss() {
+        // a skill PoB has no number for: a step doesn't cost "100% damage"
+        let (a, b) = (st(&[("Life", 150.0)]), st(&[("Life", 100.0)]));
+        assert_eq!(delta(&a, &b).dps_pct, 0.0);
+        assert!((delta(&st(&[("CombinedDPS", 50.0)]), &st(&[("CombinedDPS", 100.0)])).dps_pct + 50.0).abs() < 1e-9);
+    }
+    #[test]
+    fn a_missed_requirement_says_what_happened() {
+        let now = st(&[("Dex", 7.0)]);
+        // a coat for someone with too little: nothing "drops"
+        assert_eq!(delta(&st(&[("Dex", 7.0), ("ReqDex", 50.0)]), &now).attr_problems, vec!["it needs 50 Dexterity and you have 7"]);
+        // taking off a ring with Dexterity
+        assert_eq!(delta(&st(&[("Dex", 30.0), ("ReqDex", 50.0)]), &st(&[("Dex", 60.0), ("ReqDex", 50.0)])).attr_problems, vec!["Dexterity would drop to 30 but you need 50"]);
     }
 }

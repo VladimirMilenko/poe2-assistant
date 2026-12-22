@@ -159,7 +159,7 @@ It's one `.exe`, with no Node, browser or Electron.
 ### Testing and packaging
 
 - `cargo test`: unit tests (log parsing, trade query, filter blocks, campaign data, journal).
-- `poe2-helper.exe --selftest --regress`: the full pipeline plus every feature above, on the fixture character.
+- `poe2-helper.exe --selftest --regress`: the full pipeline plus every feature above, on the fixture character. `--sweep` also checks the advice for 1 to 16 unspent points.
   - It compares key numbers (±3%) and decisions (verdicts, advice, bases, top stats) with `test/fixtures/native-regress.json`.
   - Add `--update` to accept intended changes.
   - Add `--net` for the trade API (searches and a real price check) and the coach request shape.
@@ -208,7 +208,7 @@ The AI coach uses **Claude Sonnet 5.5** by default. Set `POE2_HELPER_MODEL=claud
 |---|---|
 | **Character sheet**: DPS, life/ES/mana, EHP, resistances, armour/evasion, movement speed, attributes vs requirements, spirit | PoB, from your tree + gear + gems |
 | **New drop verdict**: DPS / EHP / life / resistances / movement deltas; attribute or spirit problems the swap would cause; "keep for later" if the level requirement is too high; how close it is to a realistic rare and to the plan's item | PoB recalculates with the item swapped in (rings are tried in both slots) |
-| **Gear, slot by slot**: your item, the plan's item with the guide author's notes, and the **realistic rare for your level** (real affix tiers on the best base you can wear), plus vendor-search string and rune suggestions | Item engine builds the rare from PoB's mod/base data; PoB values it |
+| **Gear, slot by slot**: your item, the plan's item with the guide author's notes, and the **realistic rare for your level** (real affix tiers on the best base you can wear, with the up to four stats PoB says help you most), plus vendor-search string and rune suggestions | Item engine builds the rare from PoB's mod/base data; PoB values it |
 | **Skills & supports**: plan vs yours, missing supports, support tier upgrades (I → II), gems below the level you can use, and the measured gain of switching to the plan's supports or levelling your gems | PoB "what-if" on your character |
 | **Passive tree**: the next plan notables ranked by **value per point, including the path**, and your off-plan notables with their real value (respec candidates) | PoB node-power calculation |
 | **What to do next**: one ranked list combining everything above | `rust/src/assess.rs` |

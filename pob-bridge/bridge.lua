@@ -25,6 +25,12 @@ local function pick(out)
 	local t = {}
 	if not out then return t end
 	for _, k in ipairs(OUT_KEYS) do if finite(out[k]) then t[k] = out[k] end end
+	-- A minion skill: PoB keeps what the minion does apart (for one minion), and the player's own damage is zero or little.
+	local m = out.Minion
+	if m and finite(m.CombinedDPS) and m.CombinedDPS > (t.CombinedDPS or 0) then
+		for _, k in ipairs({ "CombinedDPS", "TotalDPS", "TotalDot" }) do t[k] = finite(m[k]) and m[k] or nil end
+		t.MinionDPS = m.CombinedDPS -- (these numbers are a minion's)
+	end
 	return t
 end
 
@@ -222,6 +228,33 @@ local function quick()
 	return out
 end
 
+local ATTRS = { "Str", "Dex", "Int" }
+-- An item's own attributes don't help to put it on, but PoB counts them. If the rest of the character has too little for the item
+-- put into `slotName`, its stats `t` say so: Needs<attribute> and Without<attribute> (what there is without the item).
+local function checkWearable(t, out, slotName, item)
+	local modDB = build.calcsTab.mainEnv.modDB
+	for _, attr in ipairs(ATTRS) do
+		local need = out[attr .. "RequirementsOn" .. slotName] or 0
+		if need > 0 and (out["Req" .. attr] or 0) > 0 then -- (0: something lets the character ignore requirements)
+			local own = 0
+			for _, m in ipairs(item.modList or item.slotModList and item.slotModList[1] or {}) do
+				if m.name == attr and m.type == "BASE" and type(m.value) == "number" then own = own + m.value end
+			end
+			local have = (out[attr] or 0) - math.floor(own * (1 + modDB:Sum("INC", nil, attr) / 100) + 0.5)
+			if need - have > (t["Needs" .. attr] or 0) - (t["Without" .. attr] or 0) then
+				t["Needs" .. attr], t["Without" .. attr] = need, have
+			end
+		end
+	end
+	return t
+end
+
+-- PoB says "Focus" for a focus, which isn't a slot.
+local function primarySlot(item)
+	local slotName = item:GetPrimarySlot()
+	return slotName == "Focus" and "Weapon 2" or slotName
+end
+
 local function itemSummary(item)
 	if not item then return nil end
 	local lines = {}
@@ -231,7 +264,7 @@ local function itemSummary(item)
 	local req = item.requirements or {}
 	return {
 		name = item.name, title = item.title, baseName = item.baseName, type = item.type, rarity = item.rarity,
-		primarySlot = item.GetPrimarySlot and item:GetPrimarySlot() or nil,
+		primarySlot = item.GetPrimarySlot and primarySlot(item) or nil,
 		req = { level = req.level or 0, str = req.strMod or req.str or 0, dex = req.dexMod or req.dex or 0, int = req.intMod or req.int or 0 },
 		lines = lines,
 	}
@@ -336,7 +369,7 @@ function Bridge.compare(a)
 	local slots = {}
 	if a.slot then slots = { a.slot }
 	else
-		local primary = item:GetPrimarySlot()
+		local primary = primarySlot(item)
 		if primary == "Ring 1" then slots = { "Ring 1", "Ring 2" } else slots = { primary } end
 	end
 	local calcFunc, baseOut = miscCalc()
@@ -345,7 +378,7 @@ function Bridge.compare(a)
 		local valid = itemsTab:IsItemValidForSlot(item, slotName)
 		local out = calcFunc({ repSlotName = slotName, repItem = item })
 		local cur = itemsTab.slots[slotName] and itemsTab.items[itemsTab.slots[slotName].selItemId]
-		results[#results + 1] = { slot = slotName, valid = valid, stats = pick(out), current = itemSummary(cur) }
+		results[#results + 1] = { slot = slotName, valid = valid, stats = checkWearable(pick(out), out, slotName, item), current = itemSummary(cur) }
 	end
 	return { item = itemSummary(item), base = pick(baseOut), results = results }
 end
@@ -392,17 +425,22 @@ function Bridge.uniqueMods()
 end
 
 -- For each slot: stats with the current item, with the slot empty, and with an "ideal" item (optional).
--- a.slots = { [slotName] = { ideal = rawText|nil } }
+-- a.slots = { [slotName] = { ideal = rawText|nil, tries = { rawText, ... }|nil } }; tries: other items for the slot, stats in the same order
 function Bridge.evaluateSlots(a)
 	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), slots = {} }
 	for slotName, spec in pairs(a.slots or {}) do
 		if MAIN[slotName] then
-			local entry = { empty = pick(calcFunc({ repSlotName = slotName })) }
-			if spec.ideal then
-				local item = tryItem(spec.ideal)
-				if item then entry.ideal = pick(calcFunc({ repSlotName = slotName, repItem = item })) end
+			local entry = { empty = pick(calcFunc({ repSlotName = slotName })), tries = spec.tries and {} or nil }
+			local function with(raw)
+				local item = tryItem(raw)
+				-- (no off-hand next to a two-hander)
+				if not item or not build.itemsTab:IsItemValidForSlot(item, slotName) then return false end
+				local out = calcFunc({ repSlotName = slotName, repItem = item })
+				return checkWearable(pick(out), out, slotName, item)
 			end
+			if spec.ideal then entry.ideal = with(spec.ideal) end
+			for i, raw in ipairs(spec.tries or {}) do entry.tries[i] = with(raw) end
 			res.slots[slotName] = entry
 		end
 	end
@@ -434,6 +472,8 @@ function Bridge.details()
 				support = (ge and ge.support) and true or false,
 				maxLevel = maxGemLevel(gi.gemData, build.characterLevel),
 				reqLevel = lvlInfo and lvlInfo.levelRequirement or 0, -- character level needed for this gem at this level/tier
+				-- character level the skill exists from: it is cut from an uncut gem of at least its tier
+				minLevel = ge and not ge.support and ge.levels and (ge.levels[math.max(gi.gemData.Tier or 1, 1)] or {}).levelRequirement or 0,
 			}
 		end
 		groups[#groups + 1] = { index = i, label = g.label, enabled = g.enabled ~= false, slot = g.slot, gems = gems, main = (i == build.mainSocketGroup),
@@ -460,9 +500,15 @@ function Bridge.details()
 		local item = slot and build.itemsTab.items[slot.selItemId]
 		if item then items[slotName] = { raw = item:BuildRaw(), summary = itemSummary(item) } end
 	end
+	-- what asks for the most of each attribute
+	local needs = {}
+	for _, attr in ipairs(ATTRS) do
+		local by = build.calcsTab.mainOutput["Req" .. attr .. "Item"]
+		if by then needs[attr] = by.sourceItem and (by.sourceItem.title or by.sourceItem.name) or by.sourceGem and by.sourceGem.nameSpec or "Your support gems" end
+	end
 	table.sort(ids)
 	table.sort(nodes, function(x, y) return x.id < y.id end)
-	return { level = build.characterLevel, groups = groups, mainSocketGroup = build.mainSocketGroup, nodes = nodes, nodeIds = ids, counts = counts, items = items }
+	return { needs = needs, level = build.characterLevel, groups = groups, mainSocketGroup = build.mainSocketGroup, nodes = nodes, nodeIds = ids, counts = counts, items = items }
 end
 
 -- Stats if the given passive nodes were added (or removed), one calculation per node.
@@ -490,24 +536,6 @@ function Bridge.nodeImpact(a)
 		if node then res.remove[tostring(id)] = pick(calcFunc({ removeNodes = { [node] = true } })) end
 	end
 	return res
-end
-
--- What-if: socket a skill group (PoB paste format), make it the main skill, measure, then revert.
-function Bridge.skillImpact(a)
-	local st = build.skillsTab
-	local before = quick()
-	local prevMain = build.mainSocketGroup
-	local prevCount = #st.socketGroupList
-	st:PasteSocketGroup(a.text)
-	local newIndex = #st.socketGroupList
-	if newIndex == prevCount then return { error = "PoB did not accept the skill group." } end
-	build.mainSocketGroup = newIndex
-	build.calcsTab.input.skill_number = newIndex
-	local after = quick()
-	table.remove(st.socketGroupList, newIndex)
-	build.mainSocketGroup = prevMain
-	build.calcsTab.input.skill_number = prevMain
-	return { before = before, after = after }
 end
 
 -- Import PoE2's in-game build planner format (.build JSON) with PoB's own importers (tree + skills),
@@ -596,15 +624,24 @@ function Bridge.loadCharacter(a)
 	if char.level then build.characterLevel = char.level; build.characterLevelAutoMode = false end
 	recalc()
 	-- choose main skill by DPS
-	local best, bestDps = build.mainSocketGroup, -1
+	local dps, minions, skills = {}, 0, 0
 	for i, g in ipairs(build.skillsTab.socketGroupList) do
 		if g.enabled ~= false and not g.source and g.gemList and g.gemList[1] then
 			build.mainSocketGroup = i
 			build.calcsTab.input.skill_number = i
 			local o = quick()
 			local d = (o.FullDPS and o.FullDPS > 0 and o.FullDPS) or o.CombinedDPS or o.TotalDPS or 0
-			if d == d and d > bestDps then best, bestDps = i, d end
+			dps[#dps + 1] = { i = i, dps = d, minion = o.MinionDPS }
+			if d > 0 then skills, minions = skills + 1, minions + (o.MinionDPS and 1 or 0) end
 		end
+	end
+	-- One minion's damage says little next to an attack's, and helpers can have long cooldowns. A character whose damaging skills
+	-- are mostly minions plays with those; for anyone else a minion is something on the side.
+	local weight = minions * 2 >= skills and 10 or 0.1
+	local best, bestDps = build.mainSocketGroup, -1
+	for _, s in ipairs(dps) do
+		local d = s.dps * (s.minion and weight or 1)
+		if d == d and d > bestDps then best, bestDps = s.i, d end
 	end
 	build.mainSocketGroup = best
 	build.calcsTab.input.skill_number = best
@@ -1081,7 +1118,8 @@ end
 -- a = { common = case | nil, cases = { case, ... } }
 -- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" }, items = { [slot] = rawText | "" },
 --          group = text (replaces the main skill's gems), groups = { [group index] = text } }
--- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text } }.
+-- As on PoB's item page, an off-hand that doesn't go with the main hand weapon comes off (a shield next to a two-hander).
+-- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text }, offHandOff = { [case] = true } }.
 local trialId = 1000000 -- item ids far above the ones PoB hands out
 function Bridge.evalPlan(a)
 	local itemsTab, st, spec = build.itemsTab, build.skillsTab, build.spec
@@ -1102,14 +1140,25 @@ function Bridge.evalPlan(a)
 		itemsTab.items[it.id], worn[it.id] = it, true
 		return it.id
 	end
+	local function wear(slot, id, undo)
+		local prev = slot.selItemId
+		undo[#undo + 1] = function() slot:SetSelItemId(prev) end
+		slot:SetSelItemId(id)
+	end
 	local function apply(case, undo)
-		for slotName, raw in pairs(case.items or {}) do
+		local items, offHandOff = case.items or {}, false
+		for slotName, raw in pairs(items) do
 			local slot = itemsTab.slots[slotName]
 			if not slot then error("no slot " .. tostring(slotName)) end
-			local prev = slot.selItemId
-			local id = raw ~= "" and item(slotName, raw) or 0
-			undo[#undo + 1] = function() slot:SetSelItemId(prev) end
-			slot:SetSelItemId(id)
+			wear(slot, raw ~= "" and item(slotName, raw) or 0, undo)
+		end
+		if items["Weapon 1"] or items["Weapon 2"] then
+			local off = itemsTab.slots["Weapon 2"]
+			local it = itemsTab.items[off.selItemId]
+			if it and not itemsTab:IsItemValidForSlot(it, "Weapon 2") then
+				wear(off, 0, undo)
+				offHandOff = true
+			end
 		end
 		local groups = {}
 		for i, text in pairs(case.groups or {}) do groups[tonumber(i)] = text end
@@ -1121,6 +1170,7 @@ function Bridge.evalPlan(a)
 			undo[#undo + 1] = function() st.socketGroupList[i] = old end
 			st.socketGroupList[i] = new
 		end
+		return offHandOff
 	end
 	local function nodes(case, add, remove)
 		local attr = case.attr or {}
@@ -1143,18 +1193,24 @@ function Bridge.evalPlan(a)
 	end
 	local function rollback(undo) for j = #undo, 1, -1 do undo[j]() end end
 
-	local out, errors, common = {}, {}, a.common or {}
+	local out, errors, offHandOff, common = {}, {}, {}, a.common or {}
 	local cundo = {}
 	local ok, err = pcall(apply, common, cundo)
 	if ok then
 		for i, case in ipairs(a.cases or {}) do
 			local undo = {}
 			local ok2, res = pcall(function()
-				apply(case, undo)
+				if apply(case, undo) then offHandOff[tostring(i)] = true end
 				local add, remove = {}, {}
 				nodes(common, add, remove)
 				nodes(case, add, remove)
-				return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
+				local res = calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil })
+				local t = pick(res)
+				for slotName in pairs(MAIN) do
+					local it = itemsTab.items[itemsTab.slots[slotName].selItemId]
+					if it and worn[it.id] then checkWearable(t, res, slotName, it) end
+				end
+				return t
 			end)
 			rollback(undo)
 			out[i] = ok2 and res or false
@@ -1165,7 +1221,32 @@ function Bridge.evalPlan(a)
 	for id in pairs(worn) do itemsTab.items[id] = nil end
 	build.buildFlag = flag
 	if not ok then error(err) end
-	return { base = base, results = out, errors = next(errors) and errors or nil }
+	return { base = base, results = out, errors = next(errors) and errors or nil, offHandOff = next(offHandOff) and offHandOff or nil }
+end
+
+-- Really makes the change that evalPlan only tries (same `case`): the tree, the gear and the gems are changed and everything is
+-- calculated from scratch. A second opinion for the self-test. The character that was loaded is gone afterwards.
+function Bridge.applyPlan(case)
+	local spec, st = build.spec, build.skillsTab
+	for _, id in ipairs(case.remove or {}) do
+		local n = spec.allocNodes[id]
+		if n then spec:DeallocSingleNode(n) end
+	end
+	for _, id in ipairs(case.add or {}) do
+		local n, which = spec.nodes[id], (case.attr or {})[tostring(id)]
+		for i, option in ipairs(which and spec.tree.nodes[id].options or {}) do
+			if option.dn == which then spec:SwitchAttributeNode(id, i) end
+		end
+		n.alloc = true
+		spec.allocNodes[id] = n
+	end
+	spec:BuildAllDependsAndPaths()
+	for i, text in pairs(case.groups or {}) do st.socketGroupList[tonumber(i)] = regroup(st.socketGroupList[tonumber(i)], text) end
+	local items = {}
+	for slotName, raw in pairs(case.items or {}) do
+		if raw ~= "" then items[slotName] = raw else build.itemsTab.slots[slotName]:SetSelItemId(0) end
+	end
+	return Bridge.equip({ items = items })
 end
 
 -- The part of the passive tree the character can reach within `maxDist` points, plus what is allocated (for connectivity).
@@ -1257,9 +1338,9 @@ function Bridge.selfCheck()
 end
 
 -- These calculate for themselves and need nothing from the last full calculation.
-local MEASURES = { scenarios = true, probeStats = true, skillImpact = true, evalGroups = true }
+local MEASURES = { scenarios = true, probeStats = true, evalGroups = true }
 -- These put another build (or other gear) in place.
-local REPLACES = { load = true, configure = true, equip = true, importBuildFile = true, newBuild = true }
+local REPLACES = { load = true, configure = true, equip = true, applyPlan = true, importBuildFile = true, newBuild = true }
 
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
 function Bridge.call(name, json)

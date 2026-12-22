@@ -539,9 +539,12 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
         let guards: Vec<&str> = ["Stone Charm", "Thawing Charm"].into_iter().filter(|n| !has(n)).collect();
         out.push(PrepCheck { ok: guards.is_empty(), label: "Stun and freeze", text: if guards.is_empty() { "Protected by charms.".into() } else { format!("Bosses stun and freeze. Worth carrying: {}.", crate::assess::list(&guards.iter().map(|g| g.to_string()).collect::<Vec<_>>())) } });
     }
-    let dps = crate::combat::dps_of(s);
-    if dps > 0.0 {
-        out.push(PrepCheck { ok: true, label: "Damage", text: format!("{} damage a second with your main skill.", crate::assess::fmt_num(Some(dps), 0)) });
+    let n = |x: f64| crate::assess::fmt_num(Some(x), 0);
+    let boss = a.combat.as_ref().map_or(0.0, |c| crate::combat::dps_of(&c.boss));
+    match a.combat.as_ref().and_then(crate::combat::boss_drop) {
+        Some((packs, boss)) => out.push(PrepCheck { ok: false, label: "Damage", text: format!("{} damage a second on a boss, against {} on packs. Expect a long fight.", n(boss), n(packs)) }),
+        None if boss > 0.0 => out.push(PrepCheck { ok: true, label: "Damage", text: format!("{} damage a second on a boss.", n(boss)) }),
+        None => {}
     }
     out
 }
