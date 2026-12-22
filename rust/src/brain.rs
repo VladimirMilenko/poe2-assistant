@@ -590,7 +590,7 @@ fn spend(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, gone: &[i64], s: &Sc
     let extra = |ids: &[i64]| -> f64 { if on_build { ids.iter().map(|i| if t.plan.contains(i) { ON_BUILD } else { -OFF_BUILD }).sum() } else { 0.0 } };
     let rank = |v: f64, k: usize| if aim == Aim::PerPoint { v / (k as f64 + 1.0) } else { v };
     let mut best: Option<(f64, f64, Vec<i64>, Stats)> = None;
-    let mut consider = |lab: &mut Lab, sets: Vec<Vec<i64>>, best: &mut Option<(f64, f64, Vec<i64>, Stats)>| -> anyhow::Result<()> {
+    let consider = |lab: &mut Lab, sets: Vec<Vec<i64>>, best: &mut Option<(f64, f64, Vec<i64>, Stats)>| -> anyhow::Result<()> {
         let cases: Vec<Change> = sets.iter().map(|x| Change::nodes(x, gone, &t.g, &s.attr)).collect();
         for (ids, r) in sets.into_iter().zip(lab.measure(on, &cases)?) {
             let Some(r) = r.filter(|r| !breaks(r, now)) else { continue };
@@ -1875,5 +1875,120 @@ pub fn demo(a: &Analysis) -> BrainPlan {
         ],
         evals: 1240,
         ms: 3900,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1 (start) – 2 – 3 – 4(good) – 5; 1 – 6(ok) – 7; 2 – 8 – 4 (another way, worth more); 9 hangs on 6 and 7
+    fn graph(alloc: &[i64]) -> Graph {
+        let links: [(i64, &[i64]); 9] = [(1, &[2, 6]), (2, &[3, 8]), (3, &[4]), (4, &[5]), (5, &[]), (6, &[7, 9]), (7, &[9]), (8, &[4]), (9, &[])];
+        Graph::new(
+            links
+                .iter()
+                .map(|(id, l)| GNode { id: *id, name: format!("n{id}"), ty: if *id == 1 { "ClassStart" } else if *id == 4 { "Notable" } else { "Normal" }.into(), links: l.to_vec(), alloc: *id == 1 || alloc.contains(id), ..Default::default() })
+                .collect(),
+        )
+    }
+    fn scores(x: &[(i64, f64)]) -> HashMap<i64, f64> {
+        (2..=9).map(|i| (i, 0.0)).chain(x.iter().copied()).collect()
+    }
+
+    #[test]
+    fn finds_a_notable_behind_weak_passives() {
+        let g = graph(&[]);
+        let from = g.allocated();
+        let s = scores(&[(4, 1.0), (6, 0.2), (8, 0.05)]);
+        let sets = g.best_sets(&from, &s, 3, 10);
+        // three points: through 8 (worth more than 3), in an order that can be taken
+        assert_eq!(sets[3][0].1, vec![2, 8, 4]);
+        assert!((sets[3][0].0 - 1.05).abs() < 1e-9);
+        assert_eq!(sets[1][0].1, vec![6]);
+        // four points: the notable and the small one on the other side
+        let mut four = g.best_sets(&from, &s, 4, 10)[4][0].1.clone();
+        four.sort();
+        assert_eq!(four, vec![2, 4, 6, 8]);
+    }
+    #[test]
+    fn never_takes_what_is_left_out() {
+        let g = graph(&[]);
+        let mut s = scores(&[(4, 1.0)]);
+        s.remove(&2); // e.g. a keystone in the way
+        assert!(g.best_sets(&g.allocated(), &s, 5, 10).iter().flatten().all(|x| !x.1.contains(&4)));
+        assert_eq!(g.within(&g.allocated(), &s, 9), HashSet::from([6, 7, 9]));
+    }
+    #[test]
+    fn order_is_connected_and_best_first() {
+        let g = graph(&[]);
+        let from = g.allocated();
+        let s = scores(&[(4, 0.3), (5, 0.9), (6, 0.5)]);
+        let o = g.order(&from, &[5, 4, 6, 3, 2], &s);
+        assert_eq!(o, vec![6, 2, 3, 4, 5]);
+        // passives worth nothing are still in it
+        assert_eq!(g.order(&from, &[7, 6], &scores(&[])), vec![6, 7]);
+    }
+    #[test]
+    fn dependents_keep_the_tree_connected() {
+        let g = graph(&[2, 3, 4, 6, 7, 9]);
+        let a = g.allocated();
+        let d = |x: &[i64]| {
+            let mut v: Vec<i64> = g.dependents(&a, &x.iter().copied().collect()).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(d(&[3]), vec![3, 4]);
+        assert_eq!(d(&[7]), vec![7]); // 9 still hangs on 6
+        assert_eq!(d(&[6]), vec![6, 7, 9]);
+        assert_eq!(d(&[3, 7]), vec![3, 4, 7]);
+    }
+    #[test]
+    fn shortest_path_by_name() {
+        let g = graph(&[2]);
+        assert_eq!(g.path_to(&g.allocated(), 5).unwrap().len(), 3);
+        assert_eq!(g.path_to(&g.allocated(), 2), Some(vec![]));
+        assert_eq!(g.path_to(&g.allocated(), 99), None);
+    }
+    #[test]
+    fn supports_that_only_look_good() {
+        let s = |lines: &[&str], unknown: &[&str]| Support { lines: lines.iter().map(|x| x.to_string()).collect(), unknown: unknown.iter().map(|x| x.to_string()).collect(), ..Default::default() };
+        let freezes = Capabilities { freeze: true, chill: true, ..Default::default() };
+        let plain = Capabilities::default();
+        let biting = s(&["Supported Skills cannot cause Freeze buildup", "Supported Skills Consume Freeze on enemies to deal 40% more Damage"], &[]);
+        assert!(trap(&biting, &freezes).is_some());
+        let focus = s(&["Supported Skills deal 25% more Elemental Damage", "Supported Skills cannot inflict Elemental Ailments"], &[]);
+        assert!(trap(&focus, &freezes).is_some());
+        assert!(trap(&focus, &plain).is_none());
+        let run = "Supported Skills become usable after you have moved 10 metres";
+        assert!(trap(&s(&[run, "Supported Skills have 40% more Skill Speed"], &[run]), &plain).is_some());
+        assert!(trap(&s(&["Supported Skills deal 25% more Elemental Attack damage"], &[]), &freezes).is_none());
+        assert!(close_range(&s(&["Supported Skills deal 30% more Attack Damage to \nenemies within 1 metre of you"], &[])));
+        assert!(utility(&s(&["Supported Skills fire 2 additional Projectiles"], &[])).is_some());
+    }
+    #[test]
+    fn requirements_and_mana_count() {
+        let st = |x: &[(&str, f64)]| Stats(x.iter().map(|(k, v)| (k.to_string(), *v)).collect());
+        let ok = st(&[("Int", 60.0), ("ReqInt", 57.0), ("CombinedDPS", 100.0), ("Life", 100.0)]);
+        let less = st(&[("Int", 50.0), ("ReqInt", 57.0), ("CombinedDPS", 150.0), ("Life", 100.0)]);
+        assert!(breaks(&less, &ok));
+        assert!(!breaks(&ok, &less) && fixes(&ok, &less));
+        // the same shortage as before isn't the step's fault
+        assert!(!breaks(&less, &less));
+        let dry = st(&[("ManaCost", 10.0), ("Speed", 2.0), ("ManaRegenRecovery", 5.0), ("Mana", 45.0)]);
+        assert_eq!(mana_lasts(&dry), 3.0);
+        assert_eq!(mana_lasts(&ok), 20.0);
+    }
+    #[test]
+    fn changes_add_up() {
+        let a = Change { add: vec![1], items: [("Boots".to_string(), "a".to_string())].into(), ..Default::default() };
+        let b = Change { add: vec![1, 2], remove: vec![9], items: [("Boots".to_string(), "b".to_string())].into(), ..Default::default() };
+        let c = a.and(&b);
+        assert_eq!((c.add, c.remove, c.items["Boots"].as_str()), (vec![1, 2], vec![9], "b"));
+    }
+    #[test]
+    fn passive_text_reads_as_sentences() {
+        let sd = ["Bolts have 30% chance to not".to_string(), "expend Ammunition".into(), "+5 to Strength".into()];
+        assert_eq!(stats_text(&sd), "Bolts have 30% chance to not expend Ammunition; +5 to Strength");
     }
 }
