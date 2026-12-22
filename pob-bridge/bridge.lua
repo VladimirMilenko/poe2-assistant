@@ -1117,4 +1117,6 @@ function Bridge.call(name, json)
 	return dkjson.encode({ ok = true, result = res })
 end
 
+-- Memory may double before a cleanup interrupts a calculation (PoB: quadruple); the host also cleans up while idle.
+collectgarbage("setpause", 220)
 return "bridge ready"

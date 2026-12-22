@@ -218,6 +218,7 @@ The AI coach uses **Claude Sonnet 5.5** by default. Set `POE2_HELPER_MODEL=claud
 
 ```
 rust/src/pob.rs           child process host: PoB's LuaJIT running HeadlessWrapper + bridge.lua, JSON over pipes
+pob-bridge/boot.lua       runs before PoB starts: skips loading its item browser's database
 pob-bridge/bridge.lua     glue calling PoB internals: load / equip / compare / evaluateSlots / nodeImpact / uniques …
 rust/src/assistant.rs     sequences PoB calls into one analysis (plan vs you, divergence, slot values)
 rust/src/engine.rs        item engine: mod templates, tiers per item level, realistic rares, bases, runes
