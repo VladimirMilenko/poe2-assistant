@@ -1158,10 +1158,16 @@ function Bridge.evalPlan(a)
 		local prev = slot.selItemId
 		-- the skills the old item came with go with it (PoB only tidies its skill groups in a full calculation)
 		local old, brings = itemsTab.items[prev], {}
-		for _, s in ipairs(itemsTab.items[id] and itemsTab.items[id].grantedSkills or {}) do brings[s.skillId] = true end
+		for _, s in ipairs(itemsTab.items[id] and itemsTab.items[id].grantedSkills or {}) do brings[s.skillId] = s.level or true end
 		for i, g in ipairs(st.socketGroupList) do
 			local gem = g.gemList[1]
-			if old and g.sourceItem == old and g.enabled ~= false and i ~= build.mainSocketGroup and gem and not brings[gem.skillId] then
+			local new = gem and brings[gem.skillId]
+			if not old or not g.sourceItem or g.slot ~= slot.slotName or g.enabled == false or not gem then
+			elseif type(new) == "number" then -- the new one has it too, at its own level
+				local level, from = gem.level, gem.sourceLevel
+				undo[#undo + 1] = function() gem.level, gem.sourceLevel = level, from end
+				gem.level, gem.sourceLevel = new, from and new
+			elseif not new and i ~= build.mainSocketGroup then
 				undo[#undo + 1] = function() g.enabled = true end
 				g.enabled = false
 			end
@@ -1271,13 +1277,19 @@ function Bridge.applyPlan(case)
 		if raw ~= "" then items[slotName] = raw else build.itemsTab.slots[slotName]:SetSelItemId(0) end
 	end
 	local had = {}
-	for _, g in ipairs(st.socketGroupList) do had[g] = true end
+	for _, g in ipairs(st.socketGroupList) do
+		had[g] = true
+		if g.source and g.gemList[1] and g.gemList[1].skillId then had[g.gemList[1].skillId] = g end
+	end
 	Army.carryingOut = true
 	local ok, res = pcall(Bridge.equip, { items = items })
 	-- a buff that comes with a new item isn't in evalPlan's numbers: you turn it on yourself, if you have the spirit
 	for _, g in ipairs(ok and st.socketGroupList or {}) do
 		local e = g.gemList[1] and g.gemList[1].skillId and data.skills[g.gemList[1].skillId]
-		if not had[g] and g.source and e and e.skillTypes[SkillType.HasReservation] then g.enabled = false end
+		local before = e and had[g.gemList[1].skillId]
+		if had[g] or not g.source or not e then
+		elseif before then g.armyPart, g.armyDps, g.armyFit = before.armyPart, before.armyDps, before.armyFit
+		elseif e.skillTypes[SkillType.HasReservation] then g.enabled = false end
 	end
 	if ok then recalc(); res.stats = pick(build.calcsTab.mainOutput) end
 	Army.carryingOut = false
