@@ -356,8 +356,21 @@ impl PobEngine {
         *self.ready.lock().unwrap() = None;
     }
 
-    /// Call a Bridge function and get its raw JSON result.
+    /// Call a Bridge function and get its raw JSON result. POE2_TRACE=1 prints how long each call took.
     pub fn call_value(&self, f: &str, args: Value) -> Result<Value> {
+        let t = Instant::now();
+        let rec = std::env::var_os("POE2_RECORD").is_some().then(|| args.clone());
+        let r = self.call_inner(f, args);
+        if let (Some(a), Ok(v)) = (rec, &r) {
+            crate::golden::record(f, &a, v);
+        }
+        if std::env::var_os("POE2_TRACE").is_some() {
+            eprintln!("[pob] {f:<18} {:>8.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        r
+    }
+
+    fn call_inner(&self, f: &str, args: Value) -> Result<Value> {
         let _g = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure()?;
         let id = self.seq.fetch_add(1, Ordering::SeqCst) + 1;

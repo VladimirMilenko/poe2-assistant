@@ -780,6 +780,54 @@ function Bridge.misc()
 	return { respec = data.goldRespecPrices, utility = utility }
 end
 
+-- Hypotheticals, each measured on its own against the loaded character, which is left unchanged.
+-- a = { cases = { { add = {nodeIds}, remove = {nodeIds}, items = { [slot] = rawText | "" (empty slot) }, group = "PoB skill group text" }, ... } }
+-- Everything in one case applies together. `group` replaces the main skill's group. Returns { base = stats, results = { stats | false } }.
+function Bridge.whatIf(a)
+	local itemsTab, st = build.itemsTab, build.skillsTab
+	local base = pick((select(2, build.calcsTab:GetMiscCalculator())))
+	local out = {}
+	for i, case in ipairs(a.cases or {}) do
+		local undo = {}
+		local ok, res = pcall(function()
+			for slotName, raw in pairs(case.items or {}) do
+				local slot = itemsTab.slots[slotName]
+				local prev = slot.selItemId
+				local id = 0
+				if raw ~= "" then
+					local item, err = newItem(raw)
+					if not item then error(err) end
+					itemsTab:AddItem(item, true)
+					id = item.id
+				end
+				undo[#undo + 1] = function()
+					slot:SetSelItemId(prev)
+					if id ~= 0 then itemsTab:DeleteItem(itemsTab.items[id], true) end
+				end
+				slot:SetSelItemId(id)
+			end
+			if case.group then
+				local prevMain, before = build.mainSocketGroup, #st.socketGroupList
+				st:PasteSocketGroup(case.group)
+				if #st.socketGroupList == before then error("skill group not accepted") end
+				build.mainSocketGroup = #st.socketGroupList
+				undo[#undo + 1] = function()
+					table.remove(st.socketGroupList)
+					build.mainSocketGroup = prevMain
+				end
+			end
+			local add, remove = {}, {}
+			for _, id in ipairs(case.add or {}) do local n = build.spec.nodes[id]; if n then add[n] = true end end
+			for _, id in ipairs(case.remove or {}) do local n = build.spec.allocNodes[id]; if n then remove[n] = true end end
+			local calcFunc = build.calcsTab:GetMiscCalculator()
+			return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
+		end)
+		for j = #undo, 1, -1 do undo[j]() end
+		out[i] = ok and res or false
+	end
+	return { base = base, results = out }
+end
+
 -- Entry point used by the host: Bridge.call(name, jsonArgs) -> json
 function Bridge.call(name, json)
 	local args = dkjson.decode(json) or {}

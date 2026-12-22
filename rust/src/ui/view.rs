@@ -296,6 +296,14 @@ impl MainView {
     }
 }
 
+/// Screenshots of the lower part of a page: shift the content up (developer builds with `shots` only).
+fn shot_scroll(d: Div) -> Div {
+    #[cfg(feature = "shots")]
+    return d.mt(px(-(super::shots::SCROLL.load(std::sync::atomic::Ordering::Relaxed) as f32)));
+    #[cfg(not(feature = "shots"))]
+    d
+}
+
 pub fn ago(ms: i64) -> String {
     let s = (crate::account::now_ms() - ms) / 1000;
     match s {
@@ -330,7 +338,7 @@ impl Render for MainView {
                     Tab::Coach => self.coach_tab(cx),
                     Tab::Passives => unreachable!(),
                 };
-                div().id("content").flex_1().min_w_0().min_h_0().overflow_y_scrollbar().child(div().px_8().pb_8().max_w(px(1180.)).child(content)).into_any_element()
+                div().id("content").flex_1().min_w_0().min_h_0().overflow_y_scrollbar().child(div().px_8().pb_8().max_w(px(1180.)).map(shot_scroll).child(content)).into_any_element()
             }
         };
         div().min_w_0()

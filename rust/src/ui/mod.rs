@@ -1,5 +1,7 @@
 //! Native UI (GPUI + gpui-component): main window, in-game overlay, tray icon and global hotkeys.
 mod overlay;
+#[cfg(feature = "shots")]
+mod shots;
 mod store;
 mod tabs;
 mod tabs2;
@@ -199,6 +201,11 @@ pub fn run() {
         Theme::change(ThemeMode::Dark, None, cx);
         apply_theme(cx);
         let store = cx.new(|cx| Store::new(svc.clone(), cx));
+        #[cfg(feature = "shots")]
+        if std::env::args().any(|a| a == "--shots") {
+            shots::start(store, cx);
+            return;
+        }
 
         // centre on the primary screen, at most 90% of it
         let bounds = match cx.primary_display() {

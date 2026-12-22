@@ -22,7 +22,9 @@ mod journey;
 mod logfile;
 mod trade;
 mod update;
+mod brain;
 mod engine;
+mod golden;
 mod extras;
 mod shop;
 mod waystone;
@@ -77,6 +79,9 @@ fn main() {
             }
         }
         std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--replay") {
+        std::process::exit(golden::replay());
     }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(selftest::run());

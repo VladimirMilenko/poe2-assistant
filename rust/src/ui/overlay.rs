@@ -142,6 +142,13 @@ impl OverlayView {
         OverlayView { store, which, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: false, hwnd }
     }
 
+    /// A card that isn't tied to a desktop position (screenshots).
+    #[cfg(feature = "shots")]
+    pub fn preview(store: Entity<Store>, hud: bool, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        OverlayView { store, which: if hud { Card::Hud } else { Card::Verdict }, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: true, hwnd: 0 }
+    }
+
     /// Where the card goes on screen (logical px).
     fn pos(&self, cx: &App) -> (f32, f32) {
         let st = &self.store.read(cx).st;

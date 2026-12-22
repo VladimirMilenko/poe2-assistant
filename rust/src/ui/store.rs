@@ -79,6 +79,9 @@ pub struct Store {
     pub st: AppState,
     pub analysis: Option<Arc<Analysis>>,
     pub busy: bool,
+    /// the ordered plan for `analysis` (computed after it, in the background)
+    pub brain: Option<Arc<crate::brain::BrainPlan>>,
+    pub brain_busy: bool,
     pending: bool,
     pub error: Option<String>,
     pub check: Option<Check>,
@@ -174,6 +177,8 @@ impl Store {
             st,
             analysis: None,
             busy: false,
+            brain: None,
+            brain_busy: false,
             pending: false,
             error: None,
             check: None,
@@ -417,6 +422,7 @@ impl Store {
                         }
                         s.analysis = Some(a);
                         s.coach = None;
+                        s.think(cx);
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
                         s.load_misc(cx);
@@ -438,6 +444,45 @@ impl Store {
                 }
                 if std::mem::take(&mut s.pending) {
                     s.analyze(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Work out the ordered plan for the current analysis in the background. The last plan stays up until the new one is ready.
+    pub fn think(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = self.analysis.clone().filter(|a| a.you.is_some()) else {
+            self.brain = None;
+            return;
+        };
+        #[cfg(feature = "shots")]
+        if std::env::var_os("POE2_DEMO_PLAN").is_some() {
+            self.brain = Some(Arc::new(crate::brain::demo(&a)));
+            return;
+        }
+        let key = a.key.clone();
+        let ctx = crate::brain::Context {
+            unspent: crate::journey::points_check(&a, &self.st.act, &self.rewards_done()).map_or(0, |p| p.unspent),
+            owned: crate::extras::backpack_items().into_iter().chain(self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER").map(|h| h.raw.clone())).collect(),
+            ssf: self.ssf_mode(),
+            gold_per_point: self.misc.as_ref().map_or(0.0, |m| m.gold_per_point(a.level())),
+        };
+        self.brain_busy = true;
+        let (svc, req) = (self.svc.clone(), self.request());
+        let rx = bg(move || crate::brain::think(&svc, &req, &a, &ctx).map_err(|e| format!("{e:#}")));
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                // the character changed meanwhile: a newer run is on its way
+                if s.analysis.as_ref().and_then(|a| a.key.clone()) != key {
+                    return;
+                }
+                s.brain_busy = false;
+                match r {
+                    Ok(p) => s.brain = Some(Arc::new(p)),
+                    Err(e) => crate::logfile::log(format!("plan: {e}")),
                 }
                 cx.notify();
             });
