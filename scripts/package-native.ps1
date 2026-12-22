@@ -46,6 +46,8 @@ $stage = Join-Path $env:TEMP ("poe2-pack-" + [guid]::NewGuid())
 $sdir = Join-Path $stage "PoE2 Assistant"
 New-Item -ItemType Directory -Force (Join-Path $sdir "data") | Out-Null
 Copy-Item $exe, (Join-Path $out "README.txt"), (Join-Path $out "version.txt") $sdir
+Copy-Item (Join-Path $root "LICENSE") (Join-Path $sdir "LICENSE.txt")
+Copy-Item (Join-Path $root "THIRD-PARTY-NOTICES.md") $sdir
 Get-ChildItem (Join-Path $out "data") -File | Where-Object { $_.Name -in @("gamedata.json", "README.txt") } | Copy-Item -Destination (Join-Path $sdir "data")
 Compress-Archive -Path $sdir -DestinationPath $zip
 Remove-Item -Recurse -Force $stage

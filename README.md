@@ -1,6 +1,47 @@
 # PoE2 Assistant
 
-A local, in-game companion for Path of Exile 2. It compares your character with your target build. When you copy an item in game, it tells you right away whether to equip it and what changes. It also shows where you're drifting from the build. Every number comes from **Path of Building Community (PoE2)'s own calculation engine**, running headless on your computer.
+A levelling companion for Path of Exile 2, for Windows. It looks at your character, tells you the next thing that makes it stronger, and says how much it gives. Copy an item in the game and you see right away whether to wear it.
+
+Every number comes from **Path of Building Community (PoE2)'s own calculation engine**, running on your computer.
+
+![Home: the plan, with what each step gives](docs/screenshots/home.png)
+
+**[Download the latest version](https://github.com/VladimirMilenko/poe2-assistant/releases/latest)**: unzip it and run `PoE2 Assistant.exe`. You need [Git](https://git-scm.com/downloads/win), because the app fetches Path of Building on first start. The app isn't signed, so Windows may warn you the first time.
+
+## What it looks like
+
+**Is this item better?** Press Ctrl+C on it in the game. The answer shows over the game, and the app has the details.
+
+![Check an item](docs/screenshots/item.png)
+
+| Over the game: what to do next | Over the game: the item you just copied |
+|---|---|
+| ![Overlay with the next step](docs/screenshots/overlay.png) | ![Overlay with an item check](docs/screenshots/overlay-item.png) |
+
+**Which passives next?** The path to take, what it gives, and what your build takes later.
+
+![Passive tree](docs/screenshots/tree.png)
+
+**What's weak in your gear?** What a better item would add in each slot, and a search for what's for sale within your budget.
+
+![Gear](docs/screenshots/gear.png)
+
+<details>
+<summary><b>More pictures</b>: the next boss, skills, campaign rewards</summary>
+
+**The next boss:** what it hits with, and a plan to get ready for it.
+
+![The next boss](docs/screenshots/boss.png)
+
+**Skills:** gems to level up and support sockets left empty.
+
+![Skills](docs/screenshots/skills.png)
+
+**Journey:** the permanent campaign rewards you haven't picked up.
+
+![Journey](docs/screenshots/journey.png)
+
+</details>
 
 ## Quick start (Windows)
 
@@ -280,6 +321,13 @@ The value of a change is `ln(DPS ratio) + w·ln(EHP ratio) + 1.5·Δmovement spe
 ## Development
 
 - `cd rust && cargo test`: unit tests.
+- Pictures for this page (`docs/screenshots`): `cargo run --release --features shots -- --shots <folder> --wait 60 --tabs home,item,gear,tree,skills,journey,hud,verdict` draws every page to a file, without a visible window. Look at them before you publish them: they show your own character.
 - `poe2-helper.exe --selftest --regress [--net]`: the full pipeline on the fixture character (see Testing and packaging).
 - Network check of build links: `POE2_BUILD_URLS="url1 url2" cargo test live_links -- --ignored --nocapture`.
 - Put your own plan and character in `test/fixtures/target.build` and `test/fixtures/user-build.txt` (both git-ignored) to run the self-test on them.
+
+## Licence
+
+[MIT](LICENSE). What comes from Path of Building and others is listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+This product isn't affiliated with or endorsed by Grinding Gear Games in any way.

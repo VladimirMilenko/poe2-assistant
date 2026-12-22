@@ -2,6 +2,7 @@
 name = "poe2-helper"
 version = "0.6.0"
 edition = "2021"
+license = "MIT"
 description = "PoE2 Assistant — Path of Building powered in-game helper (native, GPUI)"
 
 [dependencies]
