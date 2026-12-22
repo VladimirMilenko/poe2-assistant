@@ -16,7 +16,42 @@ pub struct Place {
     /// areas whose boss is beaten if you've been inside. Fewer than `after` where the story takes you there before the fight
     pub proves: &'static [&'static str],
 }
-pub const PLACES: &[Place] = &[];
+const WEST: &str = "MapUniqueReactor_01";
+const EAST: &str = "MapUniqueReactor_03";
+const GEONOR: &str = "MapUberBoss_IronCitadel_Quest";
+const DORYANI: &str = "MapUberBoss_StoneCitadel_Quest";
+const MONOLITH: &str = "MapUberBoss_Monolith";
+const PHYX: &str = "MapMothersoul_Male_Quest";
+const PHYA: &str = "MapMothersoul_Female_Quest";
+const TOWER: &str = "MapUberBoss_Divinity";
+const FIVE: &[&str] = &[WEST, EAST, GEONOR, DORYANI, MONOLITH];
+/// From the areas' own "Complete X to access" and the steps of the quest. It takes you to the Burning Monolith before the fragments
+/// and to the Origin Tower before the Halls, so being there says less than winning there.
+pub const PLACES: &[Place] = &[
+    Place { area: WEST, stage: 1, after: &[], proves: &[] },
+    Place { area: EAST, stage: 1, after: &[], proves: &[] },
+    Place { area: GEONOR, stage: 2, after: &[WEST], proves: &[WEST] },
+    Place { area: DORYANI, stage: 2, after: &[EAST], proves: &[EAST] },
+    Place { area: MONOLITH, stage: 3, after: &[WEST, EAST, GEONOR, DORYANI], proves: &[] },
+    Place { area: PHYX, stage: 4, after: FIVE, proves: FIVE },
+    Place { area: PHYA, stage: 4, after: FIVE, proves: FIVE },
+    Place { area: TOWER, stage: 5, after: &[WEST, EAST, GEONOR, DORYANI, MONOLITH, PHYX, PHYA], proves: FIVE },
+];
+/// A path boss's place, by any name the log may have for it. (The Citadels without "_Quest" are other places: maps for later.)
+fn place(code: &str) -> Option<&'static Place> {
+    PLACES.iter().find(|x| x.area == code || x.area.strip_suffix("_Quest").map_or(false, |a| a == code && a.starts_with("MapMothersoul")))
+}
+fn boss_of(area: &str) -> Option<&'static Boss> {
+    crate::boss::all().iter().find(|b| b.area_id == area)
+}
+
+const MINUTE: i64 = 60_000;
+/// In a boss's area for less, you only had a look.
+const FOUGHT: i64 = MINUTE;
+/// Out alive after less, the map wasn't played. After more, the app missed how it ended.
+const PLAYED: std::ops::RangeInclusive<i64> = 2 * MINUTE..=120 * MINUTE;
+const DAY: i64 = 24 * 60 * MINUTE;
+const DEATHS: usize = 10;
 
 /// What the log and the player said about maps. Saved with `Progress`, per character. What it has of maps and deaths is a lower
 /// bound: the app isn't always running.
@@ -68,45 +103,133 @@ impl Goal {
     }
 }
 
-/// `level`: as the log says it. (Map ids stand for hideouts in the campaign, too.)
-pub fn is_map(_code: &str, _level: u32) -> bool {
-    false
+/// `level`: as the log says it. (An area of act 4 is called "Map…" too.)
+pub fn is_map(code: &str, level: u32) -> bool {
+    code.starts_with("Map") && level >= 65
 }
 /// The act an area belongs to, 7 = maps; None for hideouts and trials.
-pub fn act_of(code: &str, _level: u32) -> Option<u32> {
-    crate::extras::act_of_area(code)
+pub fn act_of(code: &str, level: u32) -> Option<u32> {
+    if is_map(code, level) || code.eq_ignore_ascii_case("G_Endgame_Town") { Some(7) } else { crate::extras::act_of_area(code) }
 }
 /// An area of the campaign where monsters are: only there does your level against the area's say something.
 pub fn in_campaign(code: &str) -> bool {
-    crate::extras::act_of_area(code).is_some()
+    crate::extras::act_of_area(code).is_some() && !code.to_ascii_lowercase().ends_with("_town")
+}
+/// Opened with something else than a waystone: dying there costs nothing, and living says nothing about maps.
+fn arena(code: &str) -> bool {
+    code.starts_with("MapUberBoss_") && !code.contains("Citadel")
 }
 /// The path's bosses, in order.
 pub fn path() -> Vec<&'static Boss> {
-    vec![]
+    PLACES.iter().filter_map(|x| boss_of(x.area)).collect()
 }
+
 /// You entered an area, any area; before `Progress::enter`. `new`: the character wasn't in maps until now.
-pub fn step(_p: &mut Progress, _code: &str, _level: u32, _now: i64, _new: bool) {}
-/// You died.
-pub fn died(_p: &mut Progress, _now: i64) {}
-pub fn goal(_p: &Progress) -> Goal {
-    Goal::Done
+pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool) {
+    leave(p, now);
+    if code.eq_ignore_ascii_case("G_Endgame_Town") {
+        p.trail.fresh |= new;
+    }
+    if !is_map(code, level) {
+        return;
+    }
+    p.trail.fresh = false;
+    if let Some(x) = place(code) {
+        past(p, x.proves);
+    }
+    // the same map after a hideout or a town is the same stay, with a death in it and all
+    if let Some(i) = p.trail.inside.as_mut().filter(|i| i.area == code && i.level == level) {
+        i.since = now;
+        return;
+    }
+    let before = p.trail.inside.replace(Inside { area: code.into(), level, since: now, ..Default::default() });
+    if let Some(i) = before.filter(|i| !i.died && PLAYED.contains(&i.spent) && !arena(&i.area)) {
+        p.trail.through = p.trail.through.max(i.level);
+        p.trail.deaths.retain(|d| d.1 > i.level);
+    }
 }
-/// For `Maps::level`: 69, 74 or 79. Never the area you're in, so walking around calculates nothing.
+/// Out of the map you were in, if you were. How it went is settled once you enter another one.
+fn leave(p: &mut Progress, now: i64) {
+    let Some(i) = p.trail.inside.as_mut().filter(|i| i.since > 0) else { return };
+    i.spent += (now - i.since).max(0);
+    i.since = 0;
+    let Some(b) = place(&i.area).filter(|_| i.spent >= FOUGHT).filter(|x| open_here(p, x)).and_then(|x| boss_of(x.area)) else { return };
+    let level = p.trail.inside.as_ref().map_or(b.level, |i| i.level);
+    p.seen.retain(|s| s.0 != b.area_id);
+    p.seen.push((b.area_id.clone(), level));
+}
+/// You died.
+pub fn died(p: &mut Progress, now: i64) {
+    let Some(i) = p.trail.inside.as_mut().filter(|i| i.since > 0) else { return };
+    i.died = true;
+    if !arena(&i.area) {
+        p.trail.deaths.insert(0, (now, i.level));
+        p.trail.deaths.truncate(DEATHS);
+    }
+}
+
+fn beaten(p: &Progress, area: &str) -> bool {
+    boss_of(area).map_or(false, |b| is_beaten(p, b))
+}
+/// Not beaten, and everything before it is: you can be there for the fight.
+fn open_here(p: &Progress, x: &Place) -> bool {
+    !beaten(p, x.area) && x.after.iter().all(|a| beaten(p, a))
+}
+/// The first one that isn't beaten.
+fn next(p: &Progress) -> Option<&'static Boss> {
+    path().into_iter().find(|b| !is_beaten(p, b))
+}
+pub fn goal(p: &Progress) -> Goal {
+    if p.trail.fresh {
+        return Goal::First;
+    }
+    if let Some(b) = place(&p.area).filter(|x| open_here(p, x)).and_then(|x| boss_of(x.area)) {
+        return Goal::Boss(b);
+    }
+    // the one you were at last
+    let was = p.seen.iter().rev().filter_map(|s| place(&s.0)).find(|x| open_here(p, x));
+    match was.and_then(|x| boss_of(x.area)) {
+        Some(b) => Goal::Ask(b),
+        None => next(p).map_or(Goal::Done, Goal::Boss),
+    }
+}
+/// For `Maps::level`: 69, 74 or 79, the level of the first boss that isn't beaten, or more if you've come through more. Never the
+/// area you're in, so walking around calculates nothing.
 pub fn aim_level(p: &Progress) -> u32 {
-    goal(p).level()
+    let to = if p.trail.fresh { Goal::First } else { next(p).map_or(Goal::Done, Goal::Boss) }.level();
+    let from = match p.trail.through {
+        0..=69 => 69,
+        70..=74 => 74,
+        _ => 79,
+    };
+    to.max(from)
 }
 pub fn is_beaten(p: &Progress, b: &Boss) -> bool {
     p.past.contains(&b.key())
 }
+fn past(p: &mut Progress, areas: &[&str]) {
+    p.past.extend(areas.iter().filter_map(|a| boss_of(a)).map(Boss::key));
+    p.seen.retain(|s| !areas.contains(&s.0.as_str()));
+}
 /// It, and everything before it.
-pub fn beat(_p: &mut Progress, _b: &Boss) {}
-/// Not beaten after all: it, and every later stage.
-pub fn unbeat(_p: &mut Progress, _b: &Boss) {}
-/// "Not yet", when asked: it stays the goal and isn't asked about until you've been there again.
-pub fn not_yet(_p: &mut Progress, _b: &Boss) {}
+pub fn beat(p: &mut Progress, b: &Boss) {
+    let Some(x) = place(&b.area_id) else { return };
+    past(p, x.after);
+    past(p, &[x.area]);
+    p.trail.fresh = false;
+}
+/// Not beaten after all: it, and everything you only get to through it.
+pub fn unbeat(p: &mut Progress, b: &Boss) {
+    let gone = PLACES.iter().filter(|x| x.area == b.area_id || x.after.contains(&b.area_id.as_str())).filter_map(|x| boss_of(x.area));
+    gone.for_each(|b| { p.past.remove(&b.key()); });
+}
+/// "Not yet", when asked: it isn't asked about until you've been there again.
+pub fn not_yet(p: &mut Progress, b: &Boss) {
+    p.seen.retain(|s| s.0 != b.area_id);
+}
 /// Deaths in maps of this level or lower in the last day that you haven't made up for since.
-pub fn died_lately(_p: &Trail, _level: u32, _now: i64) -> usize {
-    0
+pub fn died_lately(t: &Trail, level: u32, now: i64) -> usize {
+    t.deaths.iter().filter(|d| d.1 <= level && now - d.0 < DAY).count()
 }
 
 #[cfg(test)]
@@ -121,5 +244,211 @@ mod tests {
         let t = serde_json::to_string(&p).unwrap();
         assert!(t.contains(r#""choice":"damage""#));
         assert_eq!(serde_json::from_str::<Progress>(&t).unwrap(), p);
+    }
+
+    const HOME: (&str, u32) = ("HideoutFelled", 65);
+    /// Walks through areas, a number of seconds in each.
+    struct Walk(Progress, i64);
+    impl Walk {
+        fn new() -> Walk {
+            Walk(Progress::default(), 1_000_000)
+        }
+        fn to(&mut self, (code, level): (&str, u32), secs: i64) -> &mut Walk {
+            step(&mut self.0, code, level, self.1, false);
+            self.0.enter(code, level);
+            self.1 += secs * 1000;
+            self
+        }
+        /// there, and home again
+        fn visit(&mut self, area: (&str, u32), secs: i64) -> &mut Walk {
+            self.to(area, secs).to(HOME, 10)
+        }
+        fn beat(&mut self, area: &str) -> &mut Walk {
+            beat(&mut self.0, boss_of(area).unwrap());
+            self
+        }
+        fn next(&self) -> String {
+            match goal(&self.0) {
+                Goal::First => "first map".into(),
+                Goal::Boss(b) => b.name.clone(),
+                Goal::Ask(b) => format!("{}?", b.name),
+                Goal::Done => "done".into(),
+            }
+        }
+        fn beaten(&self) -> usize {
+            path().into_iter().filter(|b| is_beaten(&self.0, b)).count()
+        }
+    }
+
+    #[test]
+    fn the_table_is_sound() {
+        assert_eq!(path().len(), PLACES.len());
+        assert!(PLACES.windows(2).all(|w| w[0].stage <= w[1].stage));
+        for x in PLACES {
+            assert!(x.proves.iter().all(|a| x.after.contains(a)), "{}", x.area);
+            // what comes before what's before it comes before it, too
+            assert!(x.after.iter().filter_map(|a| place(a)).all(|b| b.stage < x.stage && b.after.iter().all(|a| x.after.contains(a))), "{}", x.area);
+        }
+        assert!(crate::boss::all().iter().filter(|b| b.act == 7).all(|b| place(&b.area_id).is_some()));
+    }
+    #[test]
+    fn what_the_log_calls_a_map() {
+        assert!(is_map("MapLoftySummit", 80) && is_map("MapUniqueReactor_01", 69) && is_map("MapHideoutFarmlands", 65));
+        assert!(!is_map("MapHideoutShoreline_Claimable", 46) && !is_map("HideoutFelled", 65) && !is_map("G1_4", 4));
+        let act = |c, l| act_of(c, l);
+        assert_eq!([act("MapLoftySummit", 65), act("G_Endgame_Town", 65), act("G_endgame_town", 65)], [Some(7); 3]);
+        assert_eq!([act("MapHideoutShoreline_Claimable", 46), act("HideoutFelled", 65), act("Sanctum_1", 22)], [None; 3]);
+        assert_eq!([act("G2_town", 16), act("C_G1_4", 50)], [Some(2), Some(1)]);
+        assert!(in_campaign("G1_4") && in_campaign("G6_6_2"));
+        assert!(["G2_town", "G3_Town", "G_Endgame_Town", "HideoutFelled", "MapLoftySummit"].iter().all(|c| !in_campaign(c)));
+    }
+    #[test]
+    fn from_the_campaign_to_the_last_boss() {
+        let mut w = Walk::new();
+        step(&mut w.0, "G_Endgame_Town", 65, w.1, true);
+        w.0.enter("G_Endgame_Town", 65);
+        assert_eq!((w.next().as_str(), aim_level(&w.0)), ("first map", 69));
+        w.to(("MapSteppe", 65), 300);
+        assert_eq!(w.next(), "Precursor Separator");
+        // the town again isn't the start again
+        w.to(("G_Endgame_Town", 65), 30);
+        assert_eq!(w.next(), "Precursor Separator");
+        // the quest shows you the Monolith first
+        w.to((MONOLITH, 74), 300);
+        assert_eq!((w.next().as_str(), w.beaten()), ("Precursor Separator", 0));
+        w.to(HOME, 10);
+        assert_eq!(w.next(), "Precursor Separator");
+        // either side first
+        w.visit((EAST, 69), 200);
+        assert_eq!(w.next(), "Precursor Refiner?");
+        w.beat(EAST).visit((WEST, 69), 200).beat(WEST);
+        assert_eq!((w.next().as_str(), aim_level(&w.0)), ("Count Geonor", 74));
+        w.to((DORYANI, 74), 20);
+        assert_eq!(w.next(), "Doryani, Royal Thaumaturge");
+        w.to(HOME, 10);
+        assert_eq!(w.next(), "Count Geonor");
+        w.beat(DORYANI).beat(GEONOR);
+        w.to((MONOLITH, 74), 200);
+        assert_eq!(w.next(), "The Arbiter of Ash");
+        w.to(HOME, 10);
+        assert_eq!(w.next(), "The Arbiter of Ash?");
+        // the tower comes before the Halls: it proves the Monolith, and nothing about the Halls
+        w.to((TOWER, 79), 300);
+        assert_eq!((w.next().as_str(), w.beaten()), ("Phyx, Sentinel of the Spark", 5));
+        w.to(HOME, 10);
+        assert_eq!((w.next().as_str(), aim_level(&w.0)), ("Phyx, Sentinel of the Spark", 79));
+        w.visit(("MapMothersoul_Female", 79), 200);
+        assert_eq!(w.next(), "Phya, Sentinel of the Cradle?");
+        w.beat(PHYA).beat(PHYX).to((TOWER, 79), 300);
+        assert_eq!(w.next(), "The Arbiter of Divinity");
+        w.to(HOME, 10).beat(TOWER);
+        assert_eq!((w.next().as_str(), w.beaten(), aim_level(&w.0)), ("done", 8, 79));
+    }
+    #[test]
+    fn being_somewhere_proves_what_opens_it() {
+        let mut w = Walk::new();
+        w.to((GEONOR, 74), 5);
+        assert!(beaten(&w.0, WEST) && w.beaten() == 1);
+        // he's next while you're there, although the other gateway is still open
+        assert_eq!(w.next(), "Count Geonor");
+        w.to(HOME, 5);
+        assert_eq!((w.next().as_str(), aim_level(&w.0)), ("Precursor Refiner", 69));
+        w.to(("MapMothersoul_Male", 79), 5);
+        assert_eq!((w.beaten(), w.next().as_str()), (5, "Phyx, Sentinel of the Spark"));
+        // a Citadel isn't its story twin
+        let mut w = Walk::new();
+        w.visit(("MapUberBoss_IronCitadel", 80), 300);
+        assert_eq!((w.beaten(), w.next().as_str()), (0, "Precursor Separator"));
+        // the last boss beaten, and all before it
+        assert_eq!(Walk::new().beat(TOWER).beaten(), 8);
+    }
+    #[test]
+    fn asks_once_until_you_were_there_again() {
+        let mut w = Walk::new();
+        w.visit((WEST, 69), 40);
+        assert_eq!(w.next(), "Precursor Separator");
+        // out for a moment and back in: it adds up
+        w.visit((WEST, 69), 40);
+        assert_eq!(w.next(), "Precursor Separator?");
+        w.to(("MapSteppe", 66), 300);
+        assert_eq!(w.next(), "Precursor Separator?");
+        not_yet(&mut w.0, boss_of(WEST).unwrap());
+        w.visit(("MapSteppe", 66), 300);
+        assert_eq!(w.next(), "Precursor Separator");
+        w.to((WEST, 70), 90);
+        assert_eq!(w.next(), "Precursor Separator");
+        w.to(HOME, 5);
+        assert_eq!(w.next(), "Precursor Separator?");
+        // both gateways: the last one first
+        w.visit((EAST, 69), 90);
+        assert_eq!(w.next(), "Precursor Refiner?");
+        w.beat(EAST);
+        assert_eq!(w.next(), "Precursor Separator?");
+        // inside the next place there's nothing to ask
+        w.to((GEONOR, 74), 5);
+        assert_eq!(w.next(), "Count Geonor");
+        w.to(HOME, 5);
+        assert_eq!(w.next(), "Count Geonor");
+    }
+    #[test]
+    fn unticking_takes_what_depends_on_it() {
+        let mut w = Walk::new();
+        w.beat(PHYX);
+        assert_eq!(w.beaten(), 6);
+        unbeat(&mut w.0, boss_of(WEST).unwrap());
+        assert!(beaten(&w.0, EAST) && beaten(&w.0, DORYANI) && w.beaten() == 2);
+        assert_eq!(w.next(), "Precursor Separator");
+    }
+    #[test]
+    fn a_map_counts_once_you_came_out_of_it_alive() {
+        let through = |w: &Walk| w.0.trail.through;
+        let mut w = Walk::new();
+        w.visit(("MapSteppe", 70), 300);
+        assert_eq!(through(&w), 0); // you may go back in
+        w.to(("MapBluff", 68), 60).to(("MapSteppe", 72), 9000).to(("MapBluff", 69), 1);
+        assert_eq!((through(&w), aim_level(&w.0)), (70, 74)); // too short, and too long to know how it ended
+        // two visits of a minute and a bit are one of more than two
+        w.visit(("MapSteppe", 75), 70).visit(("MapSteppe", 75), 70).to(("MapBluff", 69), 1);
+        assert_eq!((through(&w), aim_level(&w.0)), (75, 79));
+        // an arena without a waystone says nothing about maps
+        w.visit((TOWER, 79), 300).to(("MapBluff", 69), 1);
+        assert_eq!(through(&w), 75);
+        w.visit(("MapUberBoss_StoneCitadel", 80), 300).to(("MapBluff", 69), 1);
+        assert_eq!(through(&w), 80);
+        // the app was closed in a map
+        w.to(("MapSteppe", 81), 100_000).to(("MapBluff", 69), 1);
+        assert_eq!(through(&w), 80);
+    }
+    #[test]
+    fn a_death_stays_with_its_map() {
+        let mut w = Walk::new();
+        w.to(("MapSteppe", 70), 60);
+        died(&mut w.0, w.1);
+        // back in, for three minutes: still the map you died in
+        w.to(HOME, 20).to(("MapSteppe", 70), 180).to(("G_Endgame_Town", 65), 20).to(("MapSteppe", 70), 180).to(("MapBluff", 69), 60);
+        assert_eq!((w.0.trail.through, died_lately(&w.0.trail, 70, w.1)), (0, 1));
+        died(&mut w.0, w.1);
+        assert_eq!([69, 70, 68].map(|l| died_lately(&w.0.trail, l, w.1)), [1, 2, 0]);
+        assert_eq!(died_lately(&w.0.trail, 70, w.1 + DAY), 0);
+        // outside of maps, and where it costs nothing
+        w.to(HOME, 20);
+        died(&mut w.0, w.1);
+        w.to((MONOLITH, 74), 20);
+        died(&mut w.0, w.1);
+        assert_eq!(w.0.trail.deaths.len(), 2);
+        // made up for: the lower one is, the higher one isn't
+        w.to(("MapBluff", 69), 300).to(HOME, 5).to(("MapSteppe", 70), 5);
+        assert_eq!((w.0.trail.through, w.0.trail.deaths.iter().map(|d| d.1).collect::<Vec<_>>()), (69, vec![70]));
+    }
+    #[test]
+    fn maps_and_the_campaign_dont_mix() {
+        let mut w = Walk::new();
+        w.to(("G6_6_2", 64), 300);
+        let before = w.0.clone();
+        assert_eq!(before.trail, Trail::default());
+        w.visit((WEST, 69), 200).to(("G1_4", 4), 60);
+        // an area of the campaign isn't "past" the gateway, and the question stays
+        assert_eq!(w.next(), "Precursor Separator?");
+        assert!(w.0.seen.contains(&("G6_6_2".to_string(), 64)));
     }
 }

@@ -94,7 +94,7 @@ pub struct Store {
     pub st: AppState,
     pub analysis: Option<Arc<Analysis>>,
     /// what `analysis` was asked for
-    made_from: Option<Request>,
+    pub(super) made_from: Option<Request>,
     pub busy: bool,
     /// the ordered plan for `analysis` (computed after it, in the background)
     pub brain: Option<Arc<crate::brain::BrainPlan>>,
@@ -175,6 +175,8 @@ pub struct Store {
     pub(super) boss_who: String,
     /// a character the app hasn't seen before: its act is still a guess
     act_unknown: bool,
+    /// maps: the other way to plan (see ui/boss.rs)
+    pub(super) ways: super::boss::Ways,
     /// what the shopping list and the uniques were tried on (`Analysis::key`)
     shop_key: String,
     uniques_key: String,
@@ -299,6 +301,7 @@ impl Store {
             game_running: false,
             boss_who: String::new(),
             act_unknown: false,
+            ways: Default::default(),
             shop_key: String::new(),
             uniques_key: String::new(),
         };
@@ -515,7 +518,7 @@ impl Store {
             act: self.st.act.clone(),
             combat: CombatReq { mode: self.st.combat_mode.clone(), overrides: self.st.combat_overrides.clone() },
             boss: self.boss_aim().map(|b| b.fight()),
-            maps: None,
+            maps: self.maps_now(),
         }
     }
 
@@ -533,6 +536,7 @@ impl Store {
         (self.track, self.replanning) = (None, false);
         self.toasts.retain(|t| t.undo.is_none());
         self.plan_no += 1;
+        self.ways.forget();
         (self.coach, self.shop, self.uniques) = (None, None, None);
         self.slot_finds.clear();
         self.shop_auto_at = None; // the list for this one hasn't run yet
@@ -581,6 +585,8 @@ impl Store {
         self.follow_act();
         let req = self.request();
         self.make_room(&req);
+        self.stop_waiting();
+        self.ways.outdated();
         if self.unread() {
             self.analysis = None;
             if !self.syncing {
@@ -673,6 +679,11 @@ impl Store {
 
     /// Work out the ordered plan for the current analysis in the background. The last plan stays up until the new one is ready.
     pub fn think(&mut self, cx: &mut Context<Self>) {
+        // (the plan on screen isn't the way that was just taken)
+        if self.stop_waiting() {
+            return self.analyze(cx);
+        }
+        self.ways.outdated();
         self.plan_no += 1;
         let no = self.plan_no;
         let (Some(a), Some(req)) = (self.analysis.clone().filter(|a| a.you.is_some()), self.made_from.clone()) else {
@@ -705,12 +716,17 @@ impl Store {
         let rx = bg(move || {
             ctx.market.prices = league.and_then(|l| crate::prices::known(&l));
             // first how the last plan's steps turned out: what it says needs the character as it is loaded now
-            let news = known.last().map_or(Ok(vec![]), |l| crate::learn::judge(&svc, &a, &l)).unwrap_or_else(|e| {
+            let news = known.last().map_or(Ok(vec![]), |l| {
+                let _maps = crate::maps::aim(req.maps);
+                crate::maps::look(&a.you().state.stats);
+                crate::learn::judge(&svc, &a, &l)
+            });
+            let news = news.unwrap_or_else(|e| {
                 crate::logfile::log(format!("results: {e:#}"));
                 vec![]
             });
             ctx.gold_per_point = svc.assistant.misc().map_or(0.0, |m| m.gold_per_point(a.level()));
-            crate::brain::think(&svc, &req, &a, &ctx).map(|p| (p, news)).map_err(|e| format!("{e:#}"))
+            crate::brain::think(&svc, &req, &a, &ctx).map(|p| (p, news, ctx)).map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
@@ -721,7 +737,7 @@ impl Store {
                 }
                 s.brain_busy = false;
                 match r {
-                    Ok((p, news)) => {
+                    Ok((p, news, ctx)) => {
                         s.plan_tries = 0;
                         s.replanning = false;
                         if let Some(t) = s.st.learn.get_mut(Some(&track)) {
@@ -730,6 +746,8 @@ impl Store {
                         }
                         s.brain = Some(Arc::new(p));
                         s.offers_into_plan();
+                        s.ways.asked = Some(ctx);
+                        s.think_of_other(cx);
                     }
                     Err(e) => {
                         crate::logfile::log(format!("plan: {e}"));
@@ -849,9 +867,12 @@ impl Store {
                         }
                         let craft = v.as_ref().map(|v| s.svc.assistant.drop_craft(&raw, a.level(), &v.slot, v.kind.is_upgrade() || v.kind == crate::assess::VerdictKind::KeepForLater)).unwrap_or_default();
                         let new = s.analysis.as_ref().map_or(true, |x| x.key != a.key);
-                        s.adopt(a, req, cx);
-                        if new && !s.busy {
-                            s.think(cx); // the running plan, if any, was for the analysis before
+                        // (the other way was taken meanwhile: what's on screen is the newer one)
+                        if req.maps == s.maps_now() {
+                            s.adopt(a, req, cx);
+                            if new && !s.busy {
+                                s.think(cx); // the running plan, if any, was for the analysis before
+                            }
                         }
                         let upgrade = v.as_ref().map_or(false, |v| v.kind.is_upgrade());
                         if from_game && upgrade && s.st.upgrade_alert {
@@ -932,7 +953,7 @@ impl Store {
         }
         self.coach_busy = true;
         cx.notify();
-        let known = self.known_advice();
+        let known = self.known_advice() + &self.maps_for_coach(&a);
         let owner = self.request().owner();
         let rx = bg(move || ai::coach(&key, &(ai::analysis_context(&a) + &known)).map_err(|e| e.to_string()));
         cx.spawn(async move |this, cx| {
@@ -1383,10 +1404,13 @@ impl Store {
     // ───────── acts (from the game log) ─────────
 
     fn on_area_code(&mut self, code: &str, area_level: u32, cx: &mut Context<Self>) {
-        let act = if code.starts_with("Map") { Some(7) } else { crate::extras::act_of_area(code) };
+        let act = crate::road::act_of(code, area_level);
         // you play another character than the one shown here: it's that one that got on
         if let Some(who) = self.someone_else() {
-            self.st.bosses.entry(who.clone()).or_default().enter(code, area_level);
+            let new = self.st.acts.get(&who).map_or(false, |r| r.act == "6");
+            let p = self.st.bosses.entry(who.clone()).or_default();
+            crate::road::step(p, code, area_level, now_ms(), new);
+            p.enter(code, area_level);
             if let Some(act) = act {
                 if let Some(r) = self.st.acts.get_mut(&who).filter(|r| act > crate::journey::act_num(&r.act)) {
                     r.act = act_word(act);
@@ -1616,7 +1640,12 @@ impl Store {
         if !mine {
             return;
         }
-        let cause = self.analysis.as_ref().map(|a| crate::journey::post_mortem(a, self.area_level)).unwrap_or_default();
+        // (another character of yours is in the game: it died there)
+        let who = self.someone_else().filter(|w| *w == name).unwrap_or_else(|| self.boss_who.clone());
+        crate::road::died(self.st.bosses.entry(who).or_default(), now_ms());
+        // your level only says something in the campaign
+        let level = self.area_level.filter(|_| self.area_code.as_deref().map_or(false, crate::road::in_campaign));
+        let cause = self.analysis.as_ref().map(|a| crate::journey::post_mortem(a, level)).unwrap_or_default();
         let d = crate::journey::DeathEntry {
             at: now_ms(),
             area: self.area.clone().unwrap_or_default(),
@@ -1885,7 +1914,7 @@ impl Store {
         self.save(cx);
         let svc = self.svc.clone();
         let req = self.request();
-        let ctx = ai::analysis_context(&a) + &self.known_advice();
+        let ctx = ai::analysis_context(&a) + &self.known_advice() + &self.maps_for_coach(&a);
         let rx = bg(move || ai::chat(&key, &ctx, &history, &question, &|name, input| crate::coach::run_tool(&svc, &req, name, input)).map_err(|e| e.to_string()));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
@@ -2013,5 +2042,5 @@ mod tests {
 
 /// What a new act changes for you.
 fn act_note(act: u32) -> String {
-    if act >= 7 { "The campaign is done. Your resistances are at their lowest from here on.".into() } else { format!("Act {act}. Your resistances are lower from here on.") }
+    if act >= 7 { "The campaign is done. Fire, cold and lightning resistance are at their lowest from here on. The plan now gets you ready for maps.".into() } else { format!("Act {act}. Your resistances are lower from here on.") }
 }
