@@ -29,6 +29,9 @@ pub struct TreeView {
     selected: Option<i64>,
     drag: Option<(Point<Pixels>, f32, f32, bool)>,
     pending_focus: Option<i64>,
+    /// passives a step of the plan asks for: lit up and brought into view
+    asked: Vec<i64>,
+    pending_fit: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -160,11 +163,18 @@ fn color_of(c_: Cls) -> Hsla {
 impl TreeView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        TreeView { store, cam: Default::default(), hover: None, selected: None, drag: None, pending_focus: None }
+        TreeView { store, cam: Default::default(), hover: None, selected: None, drag: None, pending_focus: None, asked: vec![], pending_fit: false }
     }
     pub fn focus(&mut self, id: i64, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.pending_focus = Some(id);
+        cx.notify();
+    }
+    /// Light up these passives and bring them into view (a step of the plan: "Show on the tree").
+    pub fn show(&mut self, ids: Vec<i64>, cx: &mut Context<Self>) {
+        self.selected = ids.last().copied();
+        self.asked = ids;
+        self.pending_fit = true;
         cx.notify();
     }
     fn to_screen(cam: &Cam, b: &Bounds<Pixels>, x: f64, y: f64) -> Point<Pixels> {
@@ -190,10 +200,35 @@ impl TreeView {
 }
 
 impl Render for TreeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.store.read(cx);
         let Some(tree) = s.tree.clone() else { return div().into_any_element() };
-        let m = Rc::new(marks(s.analysis.as_deref()));
+        let mut m = marks(s.analysis.as_deref());
+        for id in &self.asked {
+            if m.cls.get(id) != Some(&Cls::Yours) {
+                m.cls.insert(*id, Cls::Win);
+            }
+        }
+        let m = Rc::new(m);
+        // all asked-for passives in view, as large as fits (needs the size measured by an earlier frame)
+        if self.pending_fit {
+            let pts: Vec<(f32, f32)> = tree.nodes.iter().filter(|n| self.asked.contains(&n.id)).map(|n| (n.x as f32, n.y as f32)).collect();
+            let mut cam = self.cam.borrow_mut();
+            match (cam.bounds, pts.is_empty()) {
+                (_, true) => self.pending_fit = false,
+                (None, _) => window.request_animation_frame(),
+                (Some(b), _) => {
+                    let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+                    let (y0, y1) = pts.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+                    cam.cx = (x0 + x1) / 2.0;
+                    cam.cy = (y0 + y1) / 2.0;
+                    let fit = (f32::from(b.size.width) / (x1 - x0 + 1200.0)).min(f32::from(b.size.height) / (y1 - y0 + 1200.0));
+                    cam.zoom = fit.clamp(0.05, 0.4);
+                    cam.fitted = true;
+                    self.pending_fit = false;
+                }
+            }
+        }
         if let Some(id) = self.pending_focus.take() {
             if let Some(n) = tree.nodes.iter().find(|n| n.id == id) {
                 let mut cam = self.cam.borrow_mut();
@@ -235,7 +270,7 @@ impl Render for TreeView {
             move |b, _, window, _| {
                 let cam = cam.borrow();
                 let idx: HashMap<i64, &crate::model::TreeNode> = tree2.nodes.iter().map(|n| (n.id, n)).collect();
-                window.paint_quad(fill(b, c(0x0a0908)));
+                window.paint_quad(fill(b, c(BG)));
                 let z = cam.zoom;
                 let w0 = (z * 7.0).clamp(0.7, 3.2);
 
@@ -334,12 +369,12 @@ impl Render for TreeView {
                             let hr = r * 1.45;
                             window.paint_quad(fill(disc(hr), ca(tone_hex_of(cls), 0.16)).corner_radii(px(hr)));
                         }
-                        window.paint_quad(fill(disc(r), c(0x0d0b09)).corner_radii(px(r)));
+                        window.paint_quad(fill(disc(r), c(BG)).corner_radii(px(r)));
                         let ir = r * 0.84;
                         let _ = window.paint_image(disc(ir), disc(ir), Corners::all(px(ir)), ri.clone(), 0, cls == Cls::Other);
                         if cls == Cls::Other {
                             // dim unrelated art so the build reads first
-                            window.paint_quad(fill(disc(ir), ca(0x0a0908, 0.45)).corner_radii(px(ir)));
+                            window.paint_quad(fill(disc(ir), ca(BG, 0.45)).corner_radii(px(ir)));
                         }
                         let bw = (r * 0.13).clamp(1.0, 3.5);
                         window.paint_quad(quad(disc(r), px(r), transparent_black(), px(bw), ring_col, BorderStyle::Solid));

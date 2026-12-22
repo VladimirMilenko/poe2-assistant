@@ -1397,6 +1397,10 @@ impl Store {
         if self.update.checking || !crate::paths::pob_installed() {
             return;
         }
+        #[cfg(feature = "shots")]
+        if std::env::args().any(|a| a == "--shots") {
+            return; // screenshots stay offline
+        }
         self.update.checking = true;
         let rx = bg(crate::update::check);
         cx.spawn(async move |this, cx| {

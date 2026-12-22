@@ -1,8 +1,7 @@
-//! Main window: header, tabs, content, toasts.
+//! Main window: the rail, the page, toasts, and what's opened on a page.
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
 #[allow(unused_imports)]
@@ -12,7 +11,6 @@ use super::store::Store;
 use super::tree::TreeView;
 use super::*;
 use crate::assess::Tab;
-use crate::combat::dps_of;
 
 pub struct MainView {
     pub store: Entity<Store>,
@@ -28,42 +26,26 @@ pub struct MainView {
     pub chat_input: Entity<TextareaState>,
     pub profile_input: Entity<InputState>,
     pub update_input: Entity<InputState>,
+    /// what the player opened, by key: a slot name, "step-…", "shop", … (survives re-renders and page changes)
     pub expanded: std::collections::HashSet<String>,
+    opened_at: std::collections::HashMap<String, std::time::Instant>,
 }
 
-pub const NAV: &[(&str, &[Tab])] = &[
-    ("Play", &[Tab::Home, Tab::Item, Tab::Journey, Tab::Coach]),
-    ("Character", &[Tab::Gear, Tab::Skills, Tab::Passives, Tab::Combat, Tab::Stats]),
-    ("App", &[Tab::Setup]),
-];
+/// The rail: what you do while playing, then your character, then the app.
+const NAV: &[&[Tab]] = &[&[Tab::Home, Tab::Item, Tab::Journey, Tab::Coach], &[Tab::Gear, Tab::Skills, Tab::Passives, Tab::Stats], &[Tab::Setup]];
 
-pub fn tab_icon(t: Tab) -> Ico {
-    match t {
-        Tab::Home => Ico::House,
-        Tab::Item => Ico::ScanSearch,
-        Tab::Journey => Ico::Map,
-        Tab::Coach => Ico::MessageCircle,
-        Tab::Gear => Ico::Shield,
-        Tab::Skills => Ico::Sparkles,
-        Tab::Passives => Ico::Waypoints,
-        Tab::Combat => Ico::Swords,
-        Tab::Stats => Ico::ChartColumn,
-        Tab::Setup => Ico::Settings,
-    }
-}
-pub fn tab_blurb(t: Tab) -> &'static str {
-    match t {
-        Tab::Home => "Where your character stands and what to do next.",
-        Tab::Item => "Copy an item in game (Ctrl+C) to see if it's an upgrade.",
-        Tab::Journey => "Campaign rewards, passive points, what's coming up and your journal.",
-        Tab::Coach => "Ask anything — answers are checked with Path of Building on your character.",
-        Tab::Gear => "Every slot compared with the build, what each stat is worth, and how to improve it.",
-        Tab::Skills => "Your skills and supports against the build, within the sockets you have.",
-        Tab::Passives => "Your tree against the build. Highlighted nodes are the best next points.",
-        Tab::Combat => "How your damage and defences actually work.",
-        Tab::Stats => "Your numbers next to the build's at your level.",
-        Tab::Setup => "Your build, your character, the loot filter and app settings.",
-    }
+/// Opening line of the pages that don't write their own yet.
+fn default_head(t: Tab) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        Tab::Item => ("Is it better than what you wear?", "Copy an item in game with Ctrl+C to find out."),
+        Tab::Journey => ("Your journey", "Campaign rewards, passive points, what's coming up and your journal."),
+        Tab::Coach => ("Ask anything", "Answers are checked on your own character."),
+        Tab::Skills => ("Your skills", "Your skills and supports against the build, within the sockets you have."),
+        Tab::Combat => ("How you fight", "How your damage and defences actually work."),
+        Tab::Stats => ("Your numbers", "Next to the build's at your level."),
+        Tab::Setup => ("Setup", "Your build, your character, the loot filter and the app."),
+        Tab::Home | Tab::Gear | Tab::Passives => return None,
+    })
 }
 
 impl MainView {
@@ -89,180 +71,175 @@ impl MainView {
         let chat_input = ta("Ask anything about your character, gear, skills or the build — or paste an item and ask about it", "", window, cx);
         let profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name for this setup"));
         let update_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo on GitHub, or a folder with a newer build").default_value(crate::selfupdate::source().unwrap_or_default()));
-        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default() }
+        MainView { store, plan_input, char_input, item_input, key_input, session_input, log_input, level_input, gear_input, tree_view, chat_input, profile_input, update_input, expanded: Default::default(), opened_at: Default::default() }
     }
 
-    /// Left navigation: brand, character card, grouped pages, status + overlay toggle at the bottom.
-    fn sidebar(&self, s: &Store) -> impl IntoElement {
-        let store = self.store.clone();
-        let you = s.analysis.as_ref().and_then(|a| a.you.as_ref());
-        let brand = row()
-            .gap_2p5()
-            .px_2()
-            .child(div().size(px(28.)).rounded(px(7.)).bg(ca(GOLD, 0.16)).flex().items_center().justify_center().child(icon(Ico::Gem, 16., c(GOLD))))
-            .child(col().gap_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child("PoE2 Assistant")).child(div().text_xs().text_color(c(FAINT)).child("Levelling companion")));
+    // ───────── what's open ─────────
+    pub fn is_open(&self, key: &str) -> bool {
+        self.expanded.contains(key)
+    }
+    pub fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(key) {
+            self.open(key);
+        }
+        cx.notify();
+    }
+    pub fn open(&mut self, key: &str) {
+        self.expanded.insert(key.to_string());
+        self.opened_at.insert(key.to_string(), std::time::Instant::now());
+    }
+    /// Click handler that opens / closes `key`. `me` is `cx.entity()`.
+    pub fn toggler(me: &Entity<Self>, key: &str) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let (me, key) = (me.clone(), key.to_string());
+        move |_, _, cx| me.update(cx, |this, cx| this.toggle(&key, cx))
+    }
+    /// Content that was just opened fades in; content that was already open is simply there.
+    pub fn reveal(&self, key: &str, content: impl IntoElement) -> AnyElement {
+        let d = div().min_w_0().child(content);
+        match self.opened_at.get(key) {
+            Some(t) if t.elapsed() < REVEAL * 2 => d.with_animation(SharedString::from(format!("reveal-{key}")), Animation::new(REVEAL).with_easing(ease_out_quint()), |d, t| d.opacity(t)).into_any_element(),
+            _ => d.into_any_element(),
+        }
+    }
+    /// A row that opens: a name, a few words about what's inside, and the content under it.
+    pub fn fold(&self, key: &str, name: impl IntoElement, about: impl IntoElement, content: impl FnOnce() -> AnyElement, me: &Entity<Self>) -> Div {
+        let open = self.is_open(key);
+        col()
+            .gap(px(0.))
+            .child(
+                press_row(SharedString::from(format!("fold-{key}")))
+                    .child(body(name).w(px(200.)).flex_none())
+                    .child(div().flex_1().min_w_0().child(about))
+                    .child(chevron(open))
+                    .on_click(Self::toggler(me, key)),
+            )
+            .when(open, |d| d.child(self.reveal(key, div().pt(px(S8)).pb(px(S24)).child(content()))))
+    }
 
-        let who: AnyElement = match you {
+    /// The rail: who you are, the pages, and at the bottom the overlay and whether the numbers are current.
+    fn rail(&self, s: &Store, me: &Entity<Self>) -> impl IntoElement {
+        let store = self.store.clone();
+        let item = |id: SharedString| div().id(id).flex().flex_row().items_center().gap(px(S8)).h(px(32.)).px(px(BLEED)).rounded(px(R_CTRL)).cursor_pointer().text_size(px(T_BODY)).hover(|d| d.bg(wash()).text_color(c(INK)));
+
+        // who you are; with several saved setups, also the way to switch between them
+        let several = s.st.profiles.len() >= 2;
+        let (name, about) = match s.analysis.as_ref().and_then(|a| a.you.as_ref()) {
             Some(y) => {
-                let plan = s.analysis.as_ref().and_then(|a| a.plan.as_ref()).map(|p| p.name.clone());
-                div()
-                    .p_3()
-                    .rounded(px(R_CARD))
-                    .bg(c(PANEL))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(row().justify_between().child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(y.state.who().to_string())).child(pill(format!("Lv {}", y.state.level), Tone::Gold)))
-                    .child(
-                        row()
-                            .gap_3()
-                            .child(row().gap_1().child(icon(Ico::Swords, 12., c(MUTED))).child(div().text_xs().text_color(c(MUTED)).child(crate::assess::fmt_num(Some(dps_of(&y.state.stats)), 0))))
-                            .child(row().gap_1().child(icon(Ico::Heart, 12., c(MUTED))).child(div().text_xs().text_color(c(MUTED)).child(crate::assess::fmt_num(y.state.stats.get("Life"), 0)))),
-                    )
-                    .children(plan.map(|p| div().min_w_0().text_xs().text_color(c(FAINT)).truncate().child(format!("Following {p}"))))
-                    .into_any_element()
+                let plan = s.analysis.as_ref().and_then(|a| a.plan.as_ref()).map(|p| format!(", following {}", p.name)).unwrap_or_default();
+                (y.state.who().to_string(), format!("Level {}{plan}", y.state.level))
             }
-            None => div().px_2().child(muted("No character yet")).into_any_element(),
+            None => ("PoE2 Assistant".to_string(), if s.busy { "Reading your character…" } else { "No character yet" }.to_string()),
         };
-        // quick switch between saved setups
-        let profiles: Option<AnyElement> = (s.st.profiles.len() >= 2).then(|| {
-            let mut r = col().gap_0p5().child(div().px_2().pb_1().child(eyebrow("Setups")));
-            for p in &s.st.profiles {
-                let active = s.st.active_profile == p.name;
-                let n = p.name.clone();
-                let st2 = store.clone();
-                r = r.child(
-                    div()
-                        .id(SharedString::from(format!("sb-pf-{}", p.name)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1()
-                        .rounded(px(R_CTRL))
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(if active { c(TEXT) } else { c(MUTED) })
-                        .when(!active, |d| d.hover(|d| d.bg(c(PANEL))))
-                        .child(icon(Ico::Users, 12., if active { c(GOLD) } else { c(FAINT) }))
-                        .child(div().flex_1().min_w_0().truncate().child(p.name.clone()))
-                        .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.switch_profile(&n, cx))),
-                );
-            }
-            r.into_any_element()
+        let open = several && self.is_open("setups");
+        let who = div()
+            .id("who")
+            .px(px(BLEED))
+            .py(px(S8))
+            .rounded(px(R_CTRL))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(row().justify_between().child(body(name).flex_1().font_weight(FontWeight::MEDIUM)).when(several, |r| r.child(chevron(open))))
+            .child(label(about))
+            .when(several, |d| d.cursor_pointer().hover(|d| d.bg(wash())).on_click(Self::toggler(me, "setups")));
+        let setups = open.then(|| {
+            self.reveal(
+                "setups",
+                col().gap(px(0.)).children(s.st.profiles.iter().map(|p| {
+                    let (n, st2) = (p.name.clone(), store.clone());
+                    let on = s.st.active_profile == p.name;
+                    item(SharedString::from(format!("setup-{}", p.name)))
+                        .h_auto()
+                        .py(px(5.))
+                        .text_color(if on { c(INK) } else { c(SOFT) })
+                        .child(div().flex_1().min_w_0().text_size(px(T_SMALL)).line_height(px(20.)).child(p.name.clone()))
+                        .when(on, |d| d.child(icon(Ico::Check, 14., c(SOFT))))
+                        .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.switch_profile(&n, cx)))
+                })),
+            )
         });
 
-        let mut nav = col().gap_0p5();
-        for (group, tabs) in NAV {
-            nav = nav.child(div().px_2().pt_4().pb_1().child(eyebrow(*group)));
-            for &t in *tabs {
-                let active = s.tab == t;
+        let mut nav = col().gap(px(20.));
+        for group in NAV {
+            nav = nav.child(col().gap(px(1.)).children(group.iter().map(|&t| {
+                // Stats and Combat are two views of one page
+                let active = s.tab == t || (t == Tab::Stats && s.tab == Tab::Combat);
                 let st2 = store.clone();
                 let badge = match t {
                     Tab::Journey => s.analysis.as_ref().and_then(|a| crate::journey::points_check(a, &s.st.act, &s.rewards_done())).filter(|p| p.unspent > 0).map(|p| p.unspent.to_string()),
                     _ => None,
                 };
-                nav = nav.child(
-                    div()
-                        .id(SharedString::from(format!("nav-{}", t.label())))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2p5()
-                        .px_2p5()
-                        .py(px(7.))
-                        .rounded(px(R_CTRL))
-                        .cursor_pointer()
-                        .text_sm()
-                        .when(active, |d| d.bg(ca(GOLD, 0.10)).text_color(c(TEXT)).font_weight(FontWeight::MEDIUM))
-                        .when(!active, |d| d.text_color(c(MUTED)).hover(|d| d.bg(c(PANEL)).text_color(c(TEXT))))
-                        .child(icon(tab_icon(t), 16., if active { c(GOLD) } else { c(FAINT) }))
-                        .child(div().flex_1().min_w_0().child(t.label()))
-                        .children(badge.map(|b| pill(b, Tone::Orange)))
-                        .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.set_tab(t, cx))),
-                );
-            }
+                item(SharedString::from(format!("nav-{}", t.label())))
+                    .text_color(if active { c(INK) } else { c(SOFT) })
+                    .when(active, |d| d.bg(ca(0xffffff, 0.07)))
+                    .child(div().flex_1().min_w_0().child(t.label()))
+                    .when_some(badge, |d, b| {
+                        d.child(div().flex_none().text_size(px(T_SMALL)).text_color(c(INK)).child(b)).tooltip(|_, cx| cx.new(|_| TipView("Passive points you can still spend".into())).into())
+                    })
+                    .on_click(move |_, _, cx| st2.update(cx, |s, cx| s.set_tab(t, cx)))
+            })));
         }
 
-        let status: AnyElement = if s.busy {
-            row().child(Spinner::new().small()).child(div().text_xs().text_color(c(MUTED)).child("Calculating…")).into_any_element()
-        } else if let Some(e) = &s.error {
-            row().items_start().child(dot(Tone::Red)).child(div().min_w_0().text_xs().text_color(tone(Tone::Red)).child(e.chars().take(90).collect::<String>())).into_any_element()
-        } else if s.analysis.is_some() {
-            let acct = (s.svc.account.connected() && s.st.use_account).then(|| s.svc.account.poe().last_sync.map(ago)).flatten();
-            row().child(dot(Tone::Green)).child(div().min_w_0().text_xs().text_color(c(MUTED)).child(match acct {
-                Some(t) => format!("Up to date · synced {t}"),
-                None => "Up to date".into(),
-            })).into_any_element()
+        let linked = s.svc.account.connected() && s.st.use_account;
+        let working = s.busy || s.syncing;
+        let status = if s.syncing {
+            "Reading your character…".to_string()
+        } else if s.busy {
+            "Calculating…".to_string()
+        } else if s.error.is_some() {
+            "Couldn't calculate".to_string()
+        } else if s.brain_busy {
+            "Working out your plan…".to_string()
+        } else if s.analysis.is_none() {
+            "Not set up yet".to_string()
         } else {
-            row().child(dot(Tone::Orange)).child(div().text_xs().text_color(c(MUTED)).child("Not set up yet")).into_any_element()
+            match linked.then(|| s.svc.account.poe().last_sync.map(ago)).flatten() {
+                Some(t) => format!("Updated {t}"),
+                None => "Up to date".to_string(),
+            }
         };
-        let st_ov = store.clone();
-        let overlay = div()
-            .id("nav-overlay")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2p5()
-            .px_2p5()
-            .py(px(7.))
-            .rounded(px(R_CTRL))
+        let refresh = Button::new("refresh")
+            .ghost()
+            .icon(icon(Ico::RefreshCw, 15., c(SOFT)))
             .cursor_pointer()
-            .text_sm()
-            .text_color(c(MUTED))
-            .hover(|d| d.bg(c(PANEL)).text_color(c(TEXT)))
-            .child(icon(if s.overlay_visible { Ico::Eye } else { Ico::EyeOff }, 16., c(FAINT)))
-            .child(div().flex_1().whitespace_nowrap().child(if s.overlay_visible { "Overlay on" } else { "Overlay off" }))
-            .child(div().text_xs().text_color(c(FAINT)).child("Ctrl+Shift+Space"))
-            .on_click(move |_, _, cx| st_ov.update(cx, |s, cx| s.toggle_overlay(cx)));
+            .busy(working)
+            .tooltip(if linked { "Update from the game and recalculate" } else { "Recalculate" })
+            .on_click(super::tabs::on(&store, move |s, cx| {
+                if linked {
+                    s.sync_now(cx);
+                }
+                s.analyze(cx);
+            }));
+        let overlay = row()
+            .px(px(BLEED))
+            .justify_between()
+            .child(col().gap(px(0.)).child(body("Overlay").text_color(c(SOFT))).child(label("Ctrl+Shift+Space")))
+            .child(gpui_kit::component::switch::Switch::new("nav-overlay").cursor_pointer().checked(s.overlay_visible).on_click(super::tabs::on(&store, |s, cx| s.toggle_overlay(cx))));
+        let foot = col()
+            .gap(px(S8))
+            .child(overlay)
+            .child(row().pl(px(BLEED)).pr(px(S4)).justify_between().child(label(status).when(s.error.is_some(), |d| d.text_color(c(BAD)))).child(refresh));
 
         div()
-            .id("sidebar")
-            .w(px(236.))
+            .id("rail")
+            .w(px(208.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .bg(c(SIDEBAR))
-            .border_r_1()
-            .border_color(c(BORDER))
-            .px_3()
-            .pt_4()
-            .pb_3()
-            .gap_4()
-            .child(brand)
-            .child(who)
-            .children(profiles)
+            .pl(px(S16))
+            .pr(px(S8))
+            .pt(px(S32))
+            .pb(px(S16))
+            .gap(px(S24))
+            .child(col().gap(px(S4)).flex_none().child(who).children(setups))
             .child(div().id("nav-scroll").flex_1().min_w_0().min_h_0().overflow_y_scroll().child(nav))
-            .child(col().gap_2().pt_3().border_t_1().border_color(c(BORDER)).child(overlay).child(div().px_2p5().child(status)))
-    }
-
-    /// Page title, one-line description and the page's actions.
-    fn page_header(&self, s: &Store) -> impl IntoElement {
-        let store = self.store.clone();
-        let mut actions = row().flex_none();
-        if s.svc.account.connected() && s.st.use_account {
-            let st2 = store.clone();
-            actions = actions.child(Button::new("sync").cursor_pointer().small().outline().icon(Ico::RefreshCw).label(if s.syncing { "Updating…" } else { "Update from game" }).loading(s.syncing).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.sync_now(cx))));
-        }
-        let st2 = store.clone();
-        actions = actions.child(Button::new("recalc").cursor_pointer().small().ghost().label("Recalculate").loading(s.busy).on_click(move |_, _, cx| st2.update(cx, |s, cx| s.analyze(cx))));
-        row()
-            .justify_between()
-            .items_end()
-            .px_8()
-            .pt_6()
-            .pb_4()
-            .child(col().flex_1().gap_1().child(div().min_w_0().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(s.tab.label())).child(muted(tab_blurb(s.tab))))
-            .child(actions)
+            .child(foot.flex_none())
     }
 
     fn toasts(&self, s: &Store) -> impl IntoElement {
         let store = self.store.clone();
-        div().absolute().bottom_4().right_4().flex().flex_col().gap_2().w(px(380.)).children(s.toasts.iter().map(|t| {
+        div().absolute().bottom(px(S24)).right(px(S24)).flex().flex_col().gap(px(S8)).w(px(360.)).children(s.toasts.iter().map(|t| {
             // long messages (errors from the trade site, file paths) wrap inside the card and are capped
             let mut msg: String = t.text.chars().take(260).collect();
             if t.text.chars().count() > 260 {
@@ -270,21 +247,14 @@ impl MainView {
             }
             let id = t.id;
             let st2 = store.clone();
-            row()
-                .items_start()
-                .gap_3()
+            note(t.tone, msg)
                 .w_full()
-                .px_4()
-                .py_3()
+                .px(px(S16))
+                .py(px(S12))
                 .rounded(px(R_CARD))
-                .bg(c(PANEL2))
-                .border_1()
-                .border_color(c(BORDER_STRONG))
+                .bg(c(RAISED))
                 .shadow_lg()
-                .overflow_hidden()
                 .cursor_pointer()
-                .child(div().pt(px(6.)).flex_none().child(dot(t.tone)))
-                .child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).line_height(px(20.)).child(msg))
                 .id(t.id as usize)
                 .on_click(move |_, _, cx| {
                     st2.update(cx, |s, cx| {
@@ -317,39 +287,50 @@ pub fn ago(ms: i64) -> String {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
-        let s = store.read(cx);
-        let tab = s.tab;
-        let sidebar = self.sidebar(s).into_any_element();
-        let s = store.read(cx);
-        let page_header = self.page_header(s).into_any_element();
-        let toasts = self.toasts(s).into_any_element();
-        let body: AnyElement = match tab {
-            Tab::Passives => div().flex_1().min_w_0().min_h_0().px_8().pb_6().child(self.passives(window, cx)).into_any_element(),
-            _ => {
-                let content = match tab {
-                    Tab::Home => self.home(cx),
-                    Tab::Item => self.item_tab(cx),
-                    Tab::Combat => self.combat_tab(cx),
-                    Tab::Gear => self.gear_tab(cx),
-                    Tab::Skills => self.skills_tab(cx),
-                    Tab::Stats => self.stats_tab(cx),
-                    Tab::Setup => self.setup_tab(cx),
-                    Tab::Journey => self.journey_tab(cx),
-                    Tab::Coach => self.coach_tab(cx),
-                    Tab::Passives => unreachable!(),
-                };
-                div().id("content").flex_1().min_w_0().min_h_0().overflow_y_scrollbar().child(div().px_8().pb_8().max_w(px(1180.)).map(shot_scroll).child(content)).into_any_element()
-            }
+        let tab = store.read(cx).tab;
+        let content = match tab {
+            Tab::Home => self.home(cx),
+            Tab::Item => self.item_tab(cx),
+            Tab::Combat => self.combat_tab(cx),
+            Tab::Gear => self.gear_tab(cx),
+            Tab::Skills => self.skills_tab(cx),
+            Tab::Stats => self.stats_tab(cx),
+            Tab::Setup => self.setup_tab(cx),
+            Tab::Journey => self.journey_tab(cx),
+            Tab::Coach => self.coach_tab(cx),
+            Tab::Passives => self.passives(window, cx),
         };
-        div().min_w_0()
-            .size_full()
-            .relative()
-            .flex()
-            .flex_row()
-            .bg(c(BG))
-            .text_color(c(TEXT))
-            .child(sidebar)
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(page_header).child(body))
-            .child(toasts)
+        let body: AnyElement = if tab == Tab::Passives {
+            div().flex_1().min_w_0().h_full().px(px(S24)).pt(px(S24)).pb(px(S24)).child(content).into_any_element()
+        } else {
+            let views = matches!(tab, Tab::Stats | Tab::Combat).then(|| {
+                let st2 = store.clone();
+                row().child(segmented("stats-view", &[(Tab::Stats, "Your numbers"), (Tab::Combat, "In a fight")], &tab, move |t, _, cx| st2.update(cx, |s, cx| s.set_tab(*t, cx))))
+            });
+            let head = default_head(tab).map(|(l, n)| page_head(lead(l), n));
+            // each page has its own scroll position
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scrollbar()
+                .id(SharedString::from(format!("page-{}", tab.label())))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN + 2. * MARGIN))
+                        .mx_auto()
+                        .px(px(MARGIN))
+                        .pt(px(MARGIN))
+                        .pb(px(80.))
+                        .map(shot_scroll)
+                        .child(col().gap(px(S32)).children(views).children(head).child(content)),
+                )
+                .into_any_element()
+        };
+        let s = store.read(cx);
+        let rail = self.rail(s, &cx.entity()).into_any_element();
+        let toasts = self.toasts(store.read(cx)).into_any_element();
+        div().size_full().min_w_0().relative().flex().flex_row().bg(c(BG)).text_color(c(INK)).font_family(text_font()).child(rail).child(body).child(toasts)
     }
 }

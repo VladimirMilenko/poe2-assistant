@@ -221,7 +221,7 @@ impl OverlayView {
 
 /// Overlay card: opaque dark body with a soft wash of the accent colour at the top, accent-tinted hairline border.
 fn glass(width: f32, accent: u32) -> Div {
-    const BASE: u32 = 0x110f0d;
+    const BASE: u32 = BG;
     div()
         .flex()
         .flex_col()
@@ -251,7 +251,7 @@ fn stat(ic: Ico, value: String, label: &str, tn: Tone) -> Div {
         .px_2()
         .py(px(7.))
         .rounded(px(8.))
-        .bg(c(mix(0x110f0d, h, 0.1)))
+        .bg(c(mix(BG, h, 0.1)))
         .child(row().gap_1().child(icon(ic, 12., c(h))).child(div().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(value)))
         .child(div().min_w_0().text_xs().text_color(c(MUTED)).child(label.to_string()))
 }
@@ -275,7 +275,7 @@ impl Render for OverlayView {
         let store = self.store.clone();
         let s = store.read(cx);
         let _ = window;
-        let root = div().bg(c(0x110f0d));
+        let root = div().bg(c(BG));
         *self.rect.borrow_mut() = None;
         if !self.visible(cx) {
             return root;
