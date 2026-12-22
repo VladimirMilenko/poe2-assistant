@@ -165,6 +165,17 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         check(same && store.read_with(cx, |s, _| fits(s)), &format!("item checks answer the same {what}"));
     }
     let _ = until(store, cx, idle).await;
+    // one of them waits for resistances: looked at again when they change, and shown when it fits
+    let better = format!("{}\n+300 to maximum Life\n+25% to Fire Resistance\n", own.trim_end());
+    store.update(cx, |s, _| s.st.history.insert(0, crate::config::HistoryEntry { at: 0, name: "Waits".into(), rarity: "RARE".into(), slot: "Ring 1".into(), verdict: "KEEP FOR LATER".into(), impact: String::new(), raw: better.clone(), waits: true }));
+    put_on(9, cx);
+    let _ = until(store, cx, |s| !s.busy && idle(s)).await;
+    check(store.read_with(cx, |s, _| s.bulk.is_none() && s.st.history.iter().any(|h| h.waits)), "an item that waits for resistances: new gear without any says nothing about it");
+    store.update(cx, |s, cx| { s.st.gear.insert("Ring 1".into(), format!("{}\n+10% to Fire Resistance\n", own.trim_end())); s.analyze(cx) });
+    let ok = until(store, cx, |s| !s.bulk_busy && s.bulk.is_some()).await;
+    check(ok && store.read_with(cx, |s, _| s.bulk.iter().any(|b| b.rows.iter().all(|r| r.raw == better && r.kind.map_or(false, |k| k.is_upgrade()))) && !s.st.history.iter().any(|h| h.waits)), "with other resistances it fits, and is shown");
+    store.update(cx, |s, _| s.bulk = None);
+    let _ = until(store, cx, |s| !s.busy && idle(s)).await;
     // several items, and the way changes in the middle: the engine ends on the old one, the page doesn't
     store.update(cx, |s, cx| s.check_many((60..75).map(ring).collect(), "pasted".into(), cx));
     wait(30, cx).await;
@@ -211,15 +222,23 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     check(store.read_with(cx, |s, _| s.death.as_ref().map_or(false, |d| !d.0.cause.join(" ").contains("campaign"))), "and what killed you isn't about the campaign");
     store.update(cx, |s, _| { s.boss_who = "Me".into(); s.st.bosses.insert("Me".into(), s.st.bosses.get("").cloned().unwrap_or_default()); s.st.acts.insert("Other".into(), Default::default()) });
     play("Other", cx);
-    let mine = store.read_with(cx, |s, _| s.trail());
+    let mut mine = store.read_with(cx, |s, _| s.trail());
     go("MapCrypt", 70, cx);
     die("Other", cx);
+    // (that Other died says how the first one's last map went isn't known)
+    mine.inside.iter_mut().for_each(|i| i.missed = true);
     check(store.read_with(cx, |s, _| s.trail() == mine && s.st.bosses.get("Other").map_or(false, |p| p.trail.deaths.len() == 1)), "another character of yours: it's their map and their death");
     // back on the first one, which doesn't level up any more: nobody is given bosses, and a death says who it is
     go("MapUberBoss_Divinity", 79, cx);
     check(store.read_with(cx, |s, _| s.st.bosses["Other"].past.is_empty() && s.st.bosses["Me"].past == mine_past(s)), "a boss's area while it isn't certain who plays: nobody's bosses are ticked");
+    go("MapCrypt", 79, cx);
+    store.update(cx, |s, _| if let Some(i) = s.st.bosses.get_mut("Other").and_then(|p| p.trail.inside.as_mut()) { i.since -= 600_000 });
     die("Me", cx);
     check(store.read_with(cx, |s, _| s.someone_else().is_none()), "a death names the one who plays");
+    play("Other", cx);
+    go("MapSteppe", 65, cx);
+    check(store.read_with(cx, |s, _| s.st.bosses["Other"].trail.through == 0), "and nobody else came through that map");
+    play("Me", cx);
     let deaths = |cx: &mut AsyncApp| store.read_with(cx, |s, _| s.trail().deaths.len());
     go("MapSteppe", 70, cx);
     let n = deaths(cx);

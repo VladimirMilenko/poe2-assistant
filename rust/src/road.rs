@@ -112,9 +112,11 @@ pub fn is_map(code: &str, level: u32) -> bool {
 pub fn act_of(code: &str, level: u32) -> Option<u32> {
     if is_map(code, level) || code.eq_ignore_ascii_case("G_Endgame_Town") { Some(7) } else { crate::extras::act_of_area(code) }
 }
-/// An area of the campaign where monsters are: only there does your level against the area's say something.
-pub fn in_campaign(code: &str) -> bool {
-    crate::extras::act_of_area(code).is_some() && !code.to_ascii_lowercase().ends_with("_town")
+/// An area of the campaign where monsters are, its trials and side areas too: only there does your level against the area's say
+/// something.
+pub fn in_campaign(code: &str, level: u32) -> bool {
+    let c = code.to_ascii_lowercase();
+    (crate::extras::act_of_area(code).is_some() || level < 65) && !c.ends_with("_town") && !c.contains("hideout")
 }
 /// Opened with something else than a waystone: dying there costs nothing, and living says nothing about maps.
 fn arena(code: &str) -> bool {
@@ -126,9 +128,17 @@ pub fn path() -> Vec<&'static Boss> {
 }
 
 /// The app just started. What happened since it last ran isn't known, so nobody is inside any more: `here` says so when it matters.
+/// Whoever was in a boss's area then may have beaten it: that's asked.
 pub fn restart(p: &mut Progress) {
-    if let Some(i) = p.trail.inside.as_mut().filter(|i| i.since > 0) {
-        (i.since, i.missed) = (0, true);
+    let Some(i) = p.trail.inside.as_mut().filter(|i| i.since > 0) else { return };
+    let since = i.since;
+    (i.missed, i.spent) = (true, i.spent.max(FOUGHT));
+    leave(p, since);
+}
+/// It turned out that someone else is playing: how the map went for them says nothing about this one.
+pub fn not_me(p: &mut Progress) {
+    if let Some(i) = p.trail.inside.as_mut() {
+        i.missed = true;
     }
 }
 /// The log's last area, for when you entered it before the app started. As long as it runs, `step` knows better.
@@ -142,7 +152,7 @@ pub fn here(p: &mut Progress, code: &str, level: u32, now: i64) {
     }
 }
 /// You entered an area, any area; before `Progress::enter`. `new`: the character wasn't in maps until now. `sure`: it's certain who is
-/// playing. If not, nobody's bosses are taken for beaten.
+/// playing. If not, nobody's bosses are taken for beaten, and nobody came through the map.
 pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool, sure: bool) {
     leave(p, now);
     if code.eq_ignore_ascii_case("G_Endgame_Town") {
@@ -158,9 +168,10 @@ pub fn step(p: &mut Progress, code: &str, level: u32, now: i64, new: bool, sure:
     // the same map after a hideout or a town is the same stay, with a death in it and all
     if let Some(i) = p.trail.inside.as_mut().filter(|i| i.area == code && i.level == level) {
         i.since = now;
+        i.missed |= !sure;
         return;
     }
-    let before = p.trail.inside.replace(Inside { area: code.into(), level, since: now, ..Default::default() });
+    let before = p.trail.inside.replace(Inside { area: code.into(), level, since: now, missed: !sure, ..Default::default() });
     if let Some(i) = before.filter(|i| !i.died && !i.missed && PLAYED.contains(&i.spent) && !arena(&i.area)) {
         p.trail.through = p.trail.through.max(i.level);
         p.trail.deaths.retain(|d| d.1 > i.level);
@@ -316,8 +327,8 @@ mod tests {
         assert_eq!([act("MapLoftySummit", 65), act("G_Endgame_Town", 65), act("G_endgame_town", 65)], [Some(7); 3]);
         assert_eq!([act("MapHideoutShoreline_Claimable", 46), act("HideoutFelled", 65), act("Sanctum_1", 22)], [None; 3]);
         assert_eq!([act("G2_town", 16), act("C_G1_4", 50)], [Some(2), Some(1)]);
-        assert!(in_campaign("G1_4") && in_campaign("G6_6_2"));
-        assert!(["G2_town", "G3_Town", "G_Endgame_Town", "HideoutFelled", "MapLoftySummit"].iter().all(|c| !in_campaign(c)));
+        assert!([("G1_4", 4), ("G6_6_2", 64), ("G3_10", 38), ("Sanctum_1", 45), ("Sanctum_2_Foyer_1", 22)].iter().all(|a| in_campaign(a.0, a.1)));
+        assert!([("G2_town", 16), ("G3_Town", 33), ("G_Endgame_Town", 65), ("HideoutFelled", 60), ("MapHideoutShoreline_Claimable", 46), ("MapLoftySummit", 65), ("Sanctum_1", 75)].iter().all(|a| !in_campaign(a.0, a.1)));
     }
     #[test]
     fn from_the_campaign_to_the_last_boss() {
@@ -492,6 +503,38 @@ mod tests {
         let before = w.0.clone();
         here(&mut w.0, "MapBluff", 71, w.1);
         assert_eq!(w.0, before);
+    }
+    #[test]
+    fn a_fight_the_app_saw_the_start_of_is_asked_about() {
+        let mut w = Walk::new();
+        w.to((WEST, 69), 480);
+        restart(&mut w.0);
+        w.1 += 5 * MINUTE;
+        w.to(HOME, 10);
+        assert_eq!((w.next().as_str(), w.0.trail.through), ("Precursor Separator?", 0));
+        // once: the next start has nothing new to ask
+        not_yet(&mut w.0, boss_of(WEST).unwrap());
+        restart(&mut w.0);
+        assert_eq!(w.next(), "Precursor Separator");
+    }
+    #[test]
+    fn nobody_comes_through_a_map_someone_else_played() {
+        let to = |p: &mut Progress, area: (&str, u32), now: i64, sure: bool| step(p, area.0, area.1, now * MINUTE, false, sure);
+        // it wasn't certain who plays
+        let mut p = Progress::default();
+        to(&mut p, ("MapCrypt", 79), 1, false);
+        to(&mut p, ("MapSteppe", 65), 20, false);
+        assert_eq!(p.trail.through, 0);
+        // back in, for certain now: what happened before still isn't known
+        to(&mut p, ("MapSteppe", 65), 30, true);
+        to(&mut p, ("MapBluff", 66), 40, true);
+        assert_eq!(p.trail.through, 0);
+        to(&mut p, ("MapSteppe", 65), 50, true);
+        assert_eq!(p.trail.through, 66);
+        // it was, and then a death says otherwise
+        not_me(&mut p);
+        to(&mut p, ("MapBluff", 66), 60, true);
+        assert_eq!((p.trail.through, p.trail.inside.as_ref().unwrap().missed), (66, false));
     }
     #[test]
     fn nobody_beats_a_boss_when_its_not_known_who_plays() {

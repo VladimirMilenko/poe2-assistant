@@ -154,8 +154,7 @@ impl Memory {
         let grown = || self.tracks.iter().position(|t| pasted && t.pasted && t.build == build && t.class == class && t.last.as_ref().map_or(false, |l| l.grew_into(&you.details)));
         let i = same.or_else(grown).unwrap_or_else(|| {
             // (the same one with another target build chose already)
-            let known = |t: &&Track| pasted && t.pasted && (t.who == who || t.class == class && t.last.as_ref().map_or(false, |l| l.grew_into(&you.details)));
-            let choice = self.tracks.iter().find(known).and_then(|t| t.choice);
+            let choice = self.tracks.iter().find(|t| pasted && t.pasted_like(&who, &class, &you.details)).and_then(|t| t.choice);
             self.tracks.push(Track { id: hash(&format!("{who}\n{build}\n{now}")), build, class, pasted, choice, ..Default::default() });
             self.tracks.len() - 1
         });
@@ -176,6 +175,11 @@ impl Memory {
         }
         t.choice
     }
+    /// A pasted character chose, whatever target build it has at the moment.
+    pub fn choose(&mut self, id: &str, c: crate::maps::Choice, you: &Details) {
+        let Some((who, class)) = self.get(Some(id)).map(|t| (t.who.clone(), t.class.clone())) else { return };
+        self.tracks.iter_mut().filter(|t| t.id == id || t.pasted_like(&who, &class, you)).for_each(|t| t.choice = Some(c));
+    }
     pub fn get(&self, id: Option<&str>) -> Option<&Track> {
         self.tracks.iter().find(|t| Some(t.id.as_str()) == id)
     }
@@ -195,6 +199,10 @@ impl Last {
     }
 }
 impl Track {
+    /// Pasted, and the same character: the same code, or it can be this one a little earlier.
+    fn pasted_like(&self, who: &str, class: &str, d: &Details) -> bool {
+        self.pasted && (self.who == who || self.class == class && self.last.as_ref().map_or(false, |l| l.grew_into(d)))
+    }
     pub fn turn_down(&mut self, d: Declined) {
         self.declined.retain(|x| x.id != d.id);
         self.declined.insert(0, d);
@@ -875,6 +883,11 @@ mod tests {
         assert_eq!((m.choice_of(&one, Some(Resistances)), m.choice_of(&two, None)), (Some(Damage), Some(Resistances)));
         let later = m.track_for(&paste("code 1", "build 2"), &analysis(who()), 3);
         assert_eq!(m.choice_of(&later, None), Some(Damage));
+        // it changes its mind there: back to the first build that counts, too, and the other one keeps its own
+        m.choose(&later, Resistances, &who());
+        assert_eq!([&later, &one].map(|t| m.choice_of(t, None)), [Some(Resistances); 2]);
+        m.choose(&one, Damage, &who());
+        assert_eq!([&later, &one, &two].map(|t| m.choice_of(t, None)), [Some(Damage), Some(Damage), Some(Resistances)]);
     }
     #[test]
     fn what_a_result_says() {

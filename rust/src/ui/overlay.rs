@@ -357,7 +357,7 @@ fn area_danger(s: &Store, a: &crate::model::Analysis) -> Option<String> {
         return crate::mapwords::danger(st, level, s.trail().through).filter(|_| !known);
     }
     let above = level as f64 - a.level();
-    (above >= 3.0 && crate::road::in_campaign(code)).then(|| format!("This area is {above:.0} levels above you. Play carefully."))
+    (above >= 3.0 && crate::road::in_campaign(code, level)).then(|| format!("This area is {above:.0} levels above you. Play carefully."))
 }
 
 /// The HUD, most urgent first: what just killed you, the next thing to do, your numbers, what's wrong.

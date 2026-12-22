@@ -400,7 +400,7 @@ fn say(both: &Outcomes, now: &Stats) -> String {
 /// The characters in maps of test/fixtures (`--selftest --maps`; `POE2_FIXTURES`: where the files are), each both ways, with and without
 /// trading, also in hardcore. The first three follow the target build when it's there, the others are guide builds.
 pub fn over_fixtures(svc: &crate::service::Services, plan: &str) -> usize {
-    use crate::brain::{think, think_aside, Context};
+    use crate::brain::{think_aside, think_checked, Context};
     let dir = std::env::var_os("POE2_FIXTURES").map(std::path::PathBuf::from).unwrap_or_else(|| crate::paths::root().join("test").join("fixtures"));
     let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "xml") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("maps-"))).collect();
     files.sort();
@@ -420,8 +420,8 @@ pub fn over_fixtures(svc: &crate::service::Services, plan: &str) -> usize {
         let req = Request { plan: if ours { plan.into() } else { String::new() }, character: std::fs::read_to_string(file).unwrap_or_default(), act: "endgame".into(), maps: Some(Maps::new(69, None)), ..Default::default() };
         let other = Request { maps: Some(Maps::new(69, Some(Choice::Damage))), ..req.clone() };
         let ctx = Context { ssf, market: crate::craftplan::Market { budget: 10.0, prices: None }, ..Default::default() };
-        let made = svc.assistant.analyze(&req).and_then(|a| Ok((think(svc, &req, &a, &ctx)?, think_aside(svc, &a, &other, &ctx, &|| false)?)));
-        let (p, w) = match made {
+        let made = svc.assistant.analyze(&req).and_then(|a| Ok((think_checked(svc, &req, &a, &ctx)?, think_aside(svc, &a, &other, &ctx, &|| false)?)));
+        let ((p, left_open), w) = match made {
             Ok((p, Some(w))) => (p, w),
             Ok(_) => {
                 check(false, "the other way was given up");
@@ -434,6 +434,9 @@ pub fn over_fixtures(svc: &crate::service::Services, plan: &str) -> usize {
         };
         steps_hold(&p, &mut check);
         check(!ours || ssf || plan.is_empty() || missing(&p.full) <= ROUNDING, "resistances don't get to 75%");
+        if let Some(slot) = left_open {
+            check(false, &format!("a resistance stays short, and a rare could close it for a slot the plan leaves alone ({slot})"));
+        }
         // (alone, more slots are looked at until nothing is short)
         check(p.evals as f64 <= if ssf { 2.0 } else { 1.25 } * w.plan.evals as f64, "it takes many more calculations");
         let both = Outcomes::of(Maps::new(69, None), &p, &w.plan);

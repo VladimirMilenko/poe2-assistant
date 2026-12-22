@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::account::{now_ms, CharEntry};
 use crate::ai::{self, Coach, ItemOpinion};
-use crate::assess::{drop_verdict, impact_text, DropVerdict, Tab, Tone};
+use crate::assess::{drop_verdict, DropVerdict, Tab, Tone};
 use crate::assistant::{CombatReq, Request};
 use crate::config::{self, AppState, HistoryEntry};
 use crate::model::{Analysis, CompareResult, TreeLayout};
@@ -72,6 +72,7 @@ pub struct BulkRow {
     pub value: f64,
     pub impact: String,
     pub req_level: f64,
+    pub waits: bool,
 }
 pub struct Bulk {
     pub source: String,
@@ -460,6 +461,9 @@ impl Store {
                 cx.notify();
             }
             Event::Level { character, level } => {
+                if self.yours(&character) {
+                    self.plays(&character);
+                }
                 self.st.journal.add_level(now_ms(), level);
                 self.st.save();
                 // (kept items are looked at again when the analysis has the new level: see `adopt`)
@@ -571,7 +575,11 @@ impl Store {
         if old.as_ref().map_or(true, |o| o.key != a.key) {
             self.plan_tries = 0;
         }
-        // a new level: something kept for later may fit now
+        // a new level: something kept for later may fit now. Other resistances: something that waited for them may
+        let asks = |a: &Analysis| a.you.as_ref().map(|y| (crate::maps::short(&y.state.stats), a.maps.map(|m| m.caps)));
+        if old.as_ref().map_or(false, |o| asks(o) != asks(&a)) {
+            self.recheck_waiting(cx);
+        }
         if old.map_or(false, |o| a.level() > o.level()) {
             self.recheck_kept(a.level(), cx);
         }
@@ -882,8 +890,9 @@ impl Store {
                                     rarity: c.item.rarity.clone(),
                                     slot: v.slot.clone(),
                                     verdict: if flask.as_ref().map_or(false, |f| f.kind.is_none()) { String::new() } else { v.kind.code().into() },
-                                    impact: flask.as_ref().map(|f| f.impact()).unwrap_or_else(|| impact_text(&v.delta)),
+                                    impact: flask.as_ref().map(|f| f.impact()).unwrap_or_else(|| v.impact.clone()),
                                     raw: raw.clone(),
+                                    waits: v.waits && flask.is_none(),
                                 },
                             );
                             s.st.history.truncate(30);
@@ -1512,8 +1521,9 @@ impl Store {
                                 slot: v.as_ref().map(|v| v.slot.clone()).unwrap_or_default(),
                                 kind: if let Some(f) = flask { f.kind } else { v.as_ref().map(|v| v.kind) },
                                 value: v.as_ref().map(|v| v.delta.value).unwrap_or(-1.0),
-                                impact: flask_impact.or_else(|| v.as_ref().map(|v| impact_text(&v.delta))).unwrap_or_default(),
+                                impact: flask_impact.or_else(|| v.as_ref().map(|v| v.impact.clone())).unwrap_or_default(),
                                 req_level: c.item.req.level,
+                                waits: v.as_ref().map_or(false, |v| v.waits),
                                 raw: raw.clone(),
                             });
                             done = true;
@@ -1559,6 +1569,7 @@ impl Store {
                                     if let Some(k) = r.kind {
                                         h.verdict = k.code().into();
                                         h.impact = r.impact.clone();
+                                        h.waits = r.waits;
                                     }
                                 }
                             }
@@ -1586,18 +1597,56 @@ impl Store {
         let items = crate::extras::backpack_items();
         self.check_many(items, "backpack".into(), cx);
     }
-    /// Items you own that were better than what you wore, but needed a higher level. (Listings copied from the trade site aren't yours.)
+    /// Items you own that were better than what you wore, but needed a higher level, or took resistance you needed. (Listings copied from
+    /// the trade site aren't yours.)
     pub fn kept(&self) -> Vec<String> {
         self.st.history.iter().filter(|h| h.verdict == "KEEP FOR LATER" && crate::extras::asking_price(&h.raw).is_none()).map(|h| h.raw.clone()).collect()
     }
     /// After a level-up: items you kept "for later" that you can now wear.
     fn recheck_kept(&mut self, level: f64, cx: &mut Context<Self>) {
-        let raws: Vec<String> = self.kept().into_iter().filter(|raw| {
+        let waits: Vec<String> = self.st.history.iter().filter(|h| h.waits).map(|h| h.raw.clone()).collect();
+        let raws: Vec<String> = self.kept().into_iter().filter(|raw| !waits.contains(raw)).filter(|raw| {
             self.svc.assistant.gd.read().unwrap().as_ref().and_then(|gd| crate::engine::parse_item(raw, gd)).and_then(|i| i.req_level).map_or(false, |r| r <= level)
         }).collect();
         if !raws.is_empty() {
             self.check_many(raws, "kept".into(), cx);
         }
+    }
+    /// Your resistances changed: items that waited for them, looked at quietly. Only what you can wear now is shown.
+    pub(super) fn recheck_waiting(&mut self, cx: &mut Context<Self>) {
+        let raws: Vec<String> = self.kept().into_iter().filter(|raw| self.st.history.iter().any(|h| h.waits && h.raw == *raw)).collect();
+        if raws.is_empty() {
+            return;
+        }
+        let (svc, req) = (self.svc.clone(), self.request());
+        let owner = req.owner();
+        let rx = bg(move || {
+            let look = |raw: String| {
+                let a = svc.assistant.analyze(&req).ok()?;
+                let c = svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw).ok().filter(|c| c.error.is_none())?;
+                Some((raw, drop_verdict(&c, &a)?))
+            };
+            raws.into_iter().filter_map(look).filter(|x| !x.1.waits).collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(new) = rx.recv_async().await else { return };
+            let _ = this.update(cx, |s, cx| {
+                if s.request().owner() != owner {
+                    return;
+                }
+                let (fits, rest): (Vec<_>, Vec<_>) = new.into_iter().partition(|x| x.1.kind.is_upgrade());
+                for (raw, v) in rest {
+                    if let Some(h) = s.st.history.iter_mut().find(|h| h.raw == raw) {
+                        (h.verdict, h.impact, h.waits) = (v.kind.code().into(), v.impact, false);
+                    }
+                }
+                s.st.save();
+                if !fits.is_empty() {
+                    s.check_many(fits.into_iter().map(|x| x.0).collect(), "kept".into(), cx);
+                }
+            });
+        })
+        .detach();
     }
     /// All items you kept for later, re-checked now.
     pub fn recheck_all_kept(&mut self, cx: &mut Context<Self>) {
@@ -1684,7 +1733,7 @@ impl Store {
             crate::road::died(p, now_ms());
         }
         // your level only says something in the campaign
-        let level = self.area_level.filter(|_| self.area_code.as_deref().map_or(false, crate::road::in_campaign));
+        let level = self.area_level.filter(|l| self.area_code.as_deref().map_or(false, |c| crate::road::in_campaign(c, *l)));
         let cause = self.analysis.as_ref().map(|a| crate::journey::post_mortem(a, level)).unwrap_or_default();
         let d = crate::journey::DeathEntry {
             at: now_ms(),

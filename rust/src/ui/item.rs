@@ -125,19 +125,25 @@ fn can_price(ch: &Check, s: &Store) -> bool {
     !s.ssf_mode() && matches!(ch.compare.item.rarity.as_str(), "RARE" | "UNIQUE")
 }
 /// The two or three numbers that decide it: (value, what, is it a gain).
-fn numbers(ch: &Check, d: &Delta) -> Vec<(String, &'static str, bool)> {
+fn numbers(ch: &Check, d: &Delta) -> Vec<(String, String, bool)> {
     let pct = |v: f64| format!("{}{:.0}%", if v > 0.0 { "+" } else { "−" }, v.abs().round());
     if let Some(f) = &ch.flask {
-        return f.change.map(|(p, what)| (pct(p), what, p > 0.0)).into_iter().collect();
+        return f.change.map(|(p, what)| (pct(p), what.to_string(), p > 0.0)).into_iter().collect();
     }
     // next to a big change, a percent or two is noise
     let top = d.dps_pct.abs().max(d.ehp_pct.abs());
     let least = if top >= 10.0 { CRUMB } else { 1.0 };
-    let mut v: Vec<(f64, &'static str)> = [(d.dps_pct, "damage"), (d.ehp_pct, "tankiness"), (d.ms_pct, "movement speed")].into_iter().filter(|x| x.0.abs() >= least).collect();
-    let mut res: Vec<(f64, &'static str)> = d.res.iter().copied().zip(["fire resistance", "cold resistance", "lightning resistance", "chaos resistance"]).filter(|x| x.0.abs() >= 3.0).collect();
+    let mut v: Vec<(f64, String)> = [(d.dps_pct, "damage"), (d.ehp_pct, "tankiness"), (d.ms_pct, "movement speed")].into_iter().filter(|x| x.0.abs() >= least).map(|(x, what)| (x, what.to_string())).collect();
+    // (as in `phrases`)
+    v.extend(d.fight.iter().filter(|f| f.1 >= 1.0 && d.dps_pct < 1.0 && d.ehp_pct < 1.0).map(|f| (f.1, format!("{} hit you survive", f.0))));
+    let mut res: Vec<(f64, String)> = d.res.iter().copied().zip(["fire resistance", "cold resistance", "lightning resistance", "chaos resistance"].map(String::from)).filter(|x| x.0.abs() >= 3.0).collect();
     res.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
     v.extend(res);
     v.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+    // (what is better about it is one of the three, however small)
+    if let Some(i) = v.iter().position(|x| x.0 > 0.0).filter(|i| *i > 2) {
+        v.swap(2, i);
+    }
     v.truncate(3);
     v.into_iter().map(|(x, what)| (pct(x), what, x > 0.0)).collect()
 }
@@ -273,7 +279,8 @@ impl MainView {
         }
         let kept = s.kept().len();
         if kept > 0 {
-            ways.push(action_row("Kept for later", format!("{} you couldn't wear yet.", plural(kept, "item")), quiet("recheck-kept", "Check again").blocked(s.bulk_busy).on_click(on(&store, |s, cx| s.recheck_all_kept(cx)))).into_any_element());
+            let why = if s.st.history.iter().any(|h| h.waits) { "that aren't right for you yet" } else { "you couldn't wear yet" };
+            ways.push(action_row("Kept for later", format!("{} {why}.", plural(kept, "item")), quiet("recheck-kept", "Check again").blocked(s.bulk_busy).on_click(on(&store, |s, cx| s.recheck_all_kept(cx)))).into_any_element());
         }
         let ways = rows(ways);
         let mut out = page();

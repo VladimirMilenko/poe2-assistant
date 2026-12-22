@@ -405,7 +405,9 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     save(&was.name, level + 1.0);
     store.update(cx, |s, cx| {
         s.st.level = level;
-        s.st.history.insert(0, crate::config::HistoryEntry { at: 0, name: "Kept".into(), rarity: "RARE".into(), slot: "Weapon 1".into(), verdict: "KEEP FOR LATER".into(), impact: String::new(), raw: kept });
+        s.st.history.insert(0, crate::config::HistoryEntry { at: 0, name: "Kept".into(), rarity: "RARE".into(), slot: "Weapon 1".into(), verdict: "KEEP FOR LATER".into(), impact: String::new(), raw: kept.clone(), waits: false });
+        // (this one waits for resistances: a level changes nothing about it)
+        s.st.history.insert(0, crate::config::HistoryEntry { name: "Waits".into(), raw: kept.clone() + "+5 to maximum Life\n", waits: true, ..s.st.history[0].clone() });
         s.on_event(event(&was.name), cx);
     });
     while store.read_with(cx, |s, _| s.busy) {
@@ -415,7 +417,8 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     store.update(cx, |s, cx| s.check_item(own.clone(), true, cx));
     let done = settle(store, 60, cx).await;
     check(done && store.read_with(cx, |s, _| fits(s) && s.analysis.as_ref().map_or(false, |a| a.level() == level + 1.0)), "level-up and item check while planning: the new plan arrives");
-    check(store.read_with(cx, |s, _| s.bulk.iter().any(|b| b.source == "kept" && b.rows.iter().any(|r| r.kind.map_or(false, |k| k.is_upgrade())))), "the level-up: an item kept for this level can be worn now");
+    check(store.read_with(cx, |s, _| s.bulk.iter().any(|b| b.source == "kept" && b.rows.len() == 1 && b.rows[0].raw == kept && b.rows[0].kind.map_or(false, |k| k.is_upgrade()))), "the level-up: an item kept for this level can be worn now, and one that waits for resistances isn't looked at");
+    store.update(cx, |s, _| s.st.history.retain(|h| !h.waits));
 
     // ── the engine dies: before an item check, and in the middle of a plan ──
     let answer = |s: &Store| s.check.as_ref().map(|c| (c.compare.base.g("Life"), c.compare.base.g("CombinedDPS"), c.verdict.as_ref().map(|v| v.kind)));

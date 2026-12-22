@@ -227,8 +227,9 @@ fn way_taken(w: &MapChoice, store: &Entity<Store>) -> Div {
 }
 /// Your level against the area's, in the campaign. (A map's level is what its waystone says, and hideouts have none.)
 pub(super) fn level_gap(s: &Store, a: &Analysis) -> Option<(String, crate::assess::Tone)> {
-    s.area_code.as_deref().filter(|c| crate::road::in_campaign(c))?;
-    crate::extras::level_gap(a.level(), s.area_level?)
+    let level = s.area_level?;
+    s.area_code.as_deref().filter(|c| crate::road::in_campaign(c, level))?;
+    crate::extras::level_gap(a.level(), level)
 }
 
 impl MainView {

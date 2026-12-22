@@ -1310,6 +1310,52 @@ fn most_useful(lab: &mut Lab, on: &Change, slot: &str, i: &IdealItem, with: &Sta
     by.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
     Ok(by.iter().map(|x| affix_words(&i.affixes[x.1])).collect())
 }
+/// The rares for a slot that make most of the character with `on`: what is worth most, and the same with the resistances that are still
+/// needed before everything else. With the character that has each on.
+fn rares_for(lab: &mut Lab, a: &Analysis, on: &Change, slot: &str) -> anyhow::Result<Vec<(IdealItem, Stats)>> {
+    let level = a.level();
+    let Some((e, base)) = a.items.as_ref().and_then(|l| l.slots.get(slot)).and_then(|e| Some((e, &e.by_itself()?.base))) else { return Ok(vec![]) };
+    let text = |k: &[usize]| Change::item(slot, &crate::engine::rare_text(base, &k.iter().map(|k| &e.choice[*k]).collect::<Vec<_>>(), level));
+    let cases: Vec<Change> = std::iter::once(text(&[])).chain((0..e.choice.len()).map(|k| text(&[k]))).collect();
+    let mut res = lab.measure(on, &cases)?.into_iter();
+    let Some(bare) = res.next().flatten() else { return Ok(vec![]) };
+    let each: Vec<Option<Stats>> = res.collect();
+    let of = |f: &dyn Fn(&Stats) -> f64| each.iter().map(|s| s.as_ref().map_or(0.0, f)).collect::<Vec<f64>>();
+    let prefix: Vec<bool> = e.choice.iter().map(|x| x.ty == "Prefix").collect();
+    let fill = |s: &Stats| crate::maps::closed(s, &bare);
+    let tries: Vec<IdealItem> = [of(&|s| worth(s, &bare)), of(&|s| worth(s, &bare) + if fill(s) >= 1.0 { 1.0 + fill(s) } else { 0.0 })]
+        .iter()
+        .map(|w| IdealItem { base: base.clone(), affixes: crate::engine::best_stats(w, &prefix).0.into_iter().map(|k| e.choice[k].clone()).collect() })
+        .collect();
+    let res = lab.measure(on, &tries.iter().map(|i| Change::item(slot, &ideal_text(i, level))).collect::<Vec<_>>())?;
+    Ok(tries.into_iter().zip(res).filter_map(|(i, r)| Some((i, r?))).collect())
+}
+/// Still short, and none of the rares on offer helps: each was chosen for what the character misses today, and where several resistances
+/// are equally low they all bring the same ones. So the slots that are left get theirs chosen again, on top of everything so far. The
+/// one worth most of those that close something, which goes into `rares` with the character that has it alone. None of `taken`, and
+/// with `gentle` only what is `cheap`.
+fn closing(lab: &mut Lab, a: &Analysis, on: &Change, now: &Stats, taken: &[String], gentle: bool, rares: &mut BTreeMap<String, (IdealItem, Stats)>) -> anyhow::Result<Option<(String, Target, Change)>> {
+    let level = a.level();
+    let open: Vec<&String> = a.items.iter().flat_map(|l| &l.slots).filter(|(s, e)| !taken.contains(s) && !lab.no.rare(s) && e.by_itself().map_or(false, |i| i.base.req_level <= level)).map(|x| x.0).collect();
+    let mut best: Option<(f64, &String, IdealItem, Stats)> = None;
+    for slot in open {
+        for (i, r) in rares_for(lab, a, on, slot)? {
+            let v = worth(&r, now);
+            if v >= 0.03 && best.as_ref().map_or(true, |b| v > b.0) && crate::maps::closes_some(&r, now) && (!gentle || cheap(&r, now)) && !breaks(&r, now) && crate::boss::holds_up(&r, now) {
+                best = Some((v, slot, i, r));
+            }
+        }
+    }
+    let Some((_, slot, i, r)) = best else { return Ok(None) };
+    let raw = ideal_text(&i, level);
+    lab.one(on, &Change::item(slot, &raw))?;
+    let c = put_on(slot, &raw, lab.off_hand_off.first().copied().unwrap_or(false));
+    let want = most_useful(lab, on, slot, &i, &r, level)?;
+    if let Some(s) = lab.one(&Change::default(), &c)? {
+        rares.insert(slot.clone(), (i.clone(), s));
+    }
+    Ok(Some((slot.clone(), Target::Rare(i, want), c)))
+}
 /// In maps each rare was chosen for what the character misses today, so all of them together bring more resistance than counts.
 /// Chosen again, one at a time with the others on: where they cover a resistance already, there's room for another stat. What they
 /// close together stays closed. Returns the ones that changed, and the character with each of them alone.
@@ -1321,29 +1367,11 @@ fn share_out(lab: &mut Lab, a: &Analysis, st: &State, picks: &mut [(String, Targ
         let mut best: Option<(f64, usize, IdealItem, Stats)> = None;
         for n in left.iter().copied() {
             let (Target::Rare(old, _), slot) = (&picks[n].1, &picks[n].0) else { continue };
-            let Some(e) = a.items.as_ref().and_then(|l| l.slots.get(slot)) else { continue };
             let others = picks.iter().enumerate().filter(|x| x.0 != n).fold(st.on.clone(), |c, x| c.and(&x.1 .2));
-            let text = |k: &[usize]| crate::engine::rare_text(&old.base, &k.iter().map(|k| &e.choice[*k]).collect::<Vec<_>>(), level);
-            let mut cases = vec![Change::item(slot, &ideal_text(old, level)), Change::item(slot, &text(&[]))];
-            cases.extend((0..e.choice.len()).map(|k| Change::item(slot, &text(&[k]))));
-            let mut res = lab.measure(&others, &cases)?.into_iter();
-            let (Some(with), Some(bare)) = (res.next().flatten(), res.next().flatten()) else { continue };
-            if crate::maps::wasted(&with) < crate::maps::CLEAR {
-                continue;
-            }
-            let each: Vec<Option<Stats>> = res.collect();
-            let of = |f: &dyn Fn(&Stats) -> f64| each.iter().map(|s| s.as_ref().map_or(0.0, f)).collect::<Vec<f64>>();
-            let prefix: Vec<bool> = e.choice.iter().map(|x| x.ty == "Prefix").collect();
-            let fill = |s: &Stats| crate::maps::closed(s, &bare);
-            // what is worth most, and the same with the resistances that are still needed before everything else
-            let tries: Vec<IdealItem> = [of(&|s| worth(s, &bare)), of(&|s| worth(s, &bare) + if fill(s) >= 1.0 { 1.0 + fill(s) } else { 0.0 })]
-                .iter()
-                .map(|w| IdealItem { base: old.base.clone(), affixes: crate::engine::best_stats(w, &prefix).0.into_iter().map(|k| e.choice[k].clone()).collect() })
-                .collect();
-            let res = lab.measure(&others, &tries.iter().map(|i| Change::item(slot, &ideal_text(i, level))).collect::<Vec<_>>())?;
-            for (i, r) in tries.into_iter().zip(res).filter_map(|(i, r)| Some((i, r.filter(|r| !breaks(r, &with) && crate::boss::holds_up(r, &with))?))) {
+            let Some(with) = lab.one(&others, &Change::item(slot, &ideal_text(old, level)))?.filter(|w| crate::maps::wasted(w) >= crate::maps::CLEAR) else { continue };
+            for (i, r) in rares_for(lab, a, &others, slot)? {
                 let v = worth(&r, &with);
-                if v >= 0.01 && best.as_ref().map_or(true, |b| v > b.0) {
+                if v >= 0.01 && best.as_ref().map_or(true, |b| v > b.0) && !breaks(&r, &with) && crate::boss::holds_up(&r, &with) {
                     best = Some((v, n, i, r));
                 }
             }
@@ -1380,7 +1408,7 @@ struct Draft {
     wish: Option<Change>,
     /// what gear_ways has to say about it, for the note
     said: Option<String>,
-    /// only there for a resistance that's short: see `earns`
+    /// only there for a resistance that's short: see `earns`, and `cheap` for a rare
     resist: bool,
 }
 impl Draft {
@@ -1472,9 +1500,27 @@ pub fn points_step(svc: &crate::service::Services, a: &Analysis, n: usize) -> an
 }
 /// Also returns what the engine was asked for the final numbers (`Bridge.evalPlan` cases: now, then after each step).
 pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
-    make(svc, req, a, ctx, None)
+    let (p, all) = make(svc, req, a, ctx, None)?;
+    Ok((p, all.iter().map(|c| c.json(&a.you().details, None)).collect()))
 }
-fn make(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context, stop: Option<&dyn Fn() -> bool>) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+/// For the self-test: the plan, and the slot it leaves alone although a rare there would still close a resistance on top of it.
+pub fn think_checked(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Option<String>)> {
+    let (p, all) = make(svc, req, a, ctx, None)?;
+    let _maps = crate::maps::aim(req.maps);
+    crate::maps::look(&p.now);
+    let on = all.last().cloned().unwrap_or_default();
+    let taken: Vec<String> = on.items.keys().cloned().collect();
+    if !crate::maps::on() || crate::maps::gaps(&p.full).is_empty() {
+        return Ok((p, None));
+    }
+    let mut lab = Lab::new(svc, a)?;
+    let left = match closing(&mut lab, a, &on, &p.full, &taken, true, &mut BTreeMap::new())? {
+        Some((slot, _, c)) => lab.one(&on, &c)?.map(|r| format!("{slot}: {}", crate::assess::summary(&crate::assess::delta(&r, &p.full)))),
+        None => None,
+    };
+    Ok((p, left))
+}
+fn make(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context, stop: Option<&dyn Fn() -> bool>) -> anyhow::Result<(BrainPlan, Vec<Change>)> {
     let mut lab = Lab::new(svc, a)?;
     lab.stop = stop;
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), ctx.clone()));
@@ -1482,7 +1528,7 @@ fn make(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Ana
     set_latest(&lab.key, &Arc::new(r.0.clone()));
     Ok(r)
 }
-fn plan(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+fn plan(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Change>)> {
     let _aim = crate::boss::aim(ctx.boss.as_ref());
     let _maps = crate::maps::aim(req.maps);
     lab.no = No::new(&ctx.declined);
@@ -1542,7 +1588,6 @@ fn plan(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, ctx: &Cont
 
     let (mut plan, all) = assemble(lab, a, &base, out, ctx)?;
     waits.extend(has_to_wait(lab, a, all.last().unwrap_or(&none), &plan)?);
-    let cases: Vec<Value> = all.iter().map(|c| c.json(lab.you, None)).collect();
     plan.maps = req.maps;
     luck_note(&mut plan, ctx.luck);
     if let Some(f) = &ctx.boss {
@@ -1560,7 +1605,7 @@ fn plan(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, ctx: &Cont
     if trace {
         eprintln!("[brain] longest engine call {:.0} ms", lab.longest_ms);
     }
-    Ok((plan, cases))
+    Ok((plan, all))
 }
 
 /// The other way to plan in maps, worked out in full: enough to switch to it without calculating.
@@ -1983,6 +2028,8 @@ fn has_to_wait(lab: &mut Lab, a: &Analysis, on: &Change, p: &BrainPlan) -> anyho
 /// Slots to find something for in one plan, and with resistances still short for maps after that.
 const MOST_GEAR: usize = 4;
 const MOST_GEAR_SHORT: usize = 8;
+/// Steps in a plan that still has a resistance to close.
+const LONG_PLAN: usize = 12;
 const SECOND_RING: &str = "Find a second ring";
 /// To find: gear.
 fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut Drafts) -> anyhow::Result<()> {
@@ -1995,51 +2042,20 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
     let mut picks = gear(lab, &on, &now, a, if one_by_one { 1 } else { MOST_GEAR }, &[])?;
     if crate::maps::on() && !one_by_one {
         // still short after those: more slots, as long as they close something
-        while picks.len() >= MOST_GEAR && picks.len() < MOST_GEAR_SHORT {
+        while picks.len() < MOST_GEAR_SHORT {
             let all = picks.iter().fold(st.on.clone(), |c, p| c.and(&p.2));
             let Some(with) = lab.one(&all, &Change::default())?.filter(short) else { break };
             let taken: Vec<String> = picks.iter().map(|p| p.0.clone()).collect();
-            let Some(next) = gear(lab, &all, &with, a, 1, &taken)?.pop() else { break };
-            if !lab.one(&all, &next.2)?.map_or(false, |s| crate::maps::closes_some(&s, &with)) {
-                break;
-            }
+            let Some(next) = next_closing(lab, a, &all, &with, &taken, &mut out.rares)? else { break };
             picks.push(next);
         }
-        out.rares = share_out(lab, a, st, &mut picks)?;
+        let shared = share_out(lab, a, st, &mut picks)?;
+        out.rares.extend(shared);
     }
     let mut picks = std::collections::VecDeque::from(picks);
     let mut taken = vec![];
-    while let Some((slot, t, c)) = picks.pop_front() {
-        let mut how = vec![];
-        let ty = match &t {
-            Target::Rare(i, want) => {
-                how.push(format!("Look for {} with these, most useful first:", if i.base.n.ends_with('s') { i.base.n.clone() } else { article(&i.base.n) }));
-                how.extend(want.iter().cloned());
-                i.base.ty.clone()
-            }
-            Target::Unique(u) => {
-                how.push(if ctx.ssf { format!("Keep an eye out for {} ({})", u.display_name(), u.base_name) } else { format!("Buy {} ({})", u.display_name(), u.base_name) });
-                u.ty.clone()
-            }
-        };
-        how.extend(take_off(a, st, &c));
-        let word = slot_word(&slot, Some(&ty));
-        let title = match (&t, worn(a, st, &slot)) {
-            (Target::Unique(u), _) => format!("Get {}, your build's {word}", u.display_name()),
-            // two hands: say which ring
-            (_, Some(n)) if word == "ring" => format!("Find a better ring than {n}"),
-            (_, Some(_)) => format!("Find {} {word}", if plural(&word) { "better" } else { "a better" }),
-            _ if word == "ring" && ["Ring 1", "Ring 2"].iter().any(|s| worn(a, st, s).is_some()) => SECOND_RING.into(),
-            _ => format!("Find {}", if plural(&word) { word.clone() } else { article(&word) }),
-        };
-        let mut d = draft(format!("gear-{slot}"), StepKind::Gear, Cost::Find, Tab::Gear, title, String::new(), how, c.clone());
-        match &t {
-            Target::Unique(u) => d.about = vec![Part::new(format!("unique-{}", u.display_name()), &d.step.title)],
-            Target::Rare(..) => d.wish = Some(c),
-        }
-        // (what you own and put on first gave it up already)
-        d.step.add_note(gives_up(a, &slot).filter(|_| !st.wears.contains_key(&slot)).map(|t| t + "."));
-        d.step.slot = Some(slot);
+    while let Some(pick) = picks.pop_front() {
+        let mut d = find_step(a, ctx, st, pick);
         // alone, what you can make decides when it comes, not the best there could be
         if ctx.ssf && d.wish.is_some() {
             gear_ways(lab, a, &st.on, &mut d, ctx, &mut essences, false)?;
@@ -2049,7 +2065,11 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
             on = on.and(&d.change);
             now = lab.one(&on, &Change::default())?.unwrap_or(now);
             if taken.len() < if short(&now) { MOST_GEAR_SHORT } else { MOST_GEAR } {
-                picks.extend(gear(lab, &on, &now, a, 1, &taken)?);
+                let next = if short(&now) { next_closing(lab, a, &on, &now, &taken, &mut out.rares)? } else { None };
+                match next {
+                    Some(p) => picks.push_back(p),
+                    None => picks.extend(gear(lab, &on, &now, a, 1, &taken)?),
+                }
             }
         }
         out.find.push(d);
@@ -2096,14 +2116,62 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
     Ok(())
 }
 
+/// The next thing to find that closes a resistance: what is on offer anyway, or a rare chosen for what is still missing.
+fn next_closing(lab: &mut Lab, a: &Analysis, on: &Change, now: &Stats, taken: &[String], rares: &mut BTreeMap<String, (IdealItem, Stats)>) -> anyhow::Result<Option<(String, Target, Change)>> {
+    if let Some(p) = gear(lab, on, now, a, 1, taken)?.pop() {
+        if lab.one(on, &p.2)?.map_or(false, |s| crate::maps::closes_some(&s, now)) {
+            return Ok(Some(p));
+        }
+    }
+    closing(lab, a, on, now, taken, false, rares)
+}
+/// The step that asks for a find.
+fn find_step(a: &Analysis, ctx: &Context, st: &State, (slot, t, c): (String, Target, Change)) -> Draft {
+    let mut how = vec![];
+    let ty = match &t {
+        Target::Rare(i, want) => {
+            how.push(format!("Look for {} with these, most useful first:", if i.base.n.ends_with('s') { i.base.n.clone() } else { article(&i.base.n) }));
+            how.extend(want.iter().cloned());
+            i.base.ty.clone()
+        }
+        Target::Unique(u) => {
+            how.push(if ctx.ssf { format!("Keep an eye out for {} ({})", u.display_name(), u.base_name) } else { format!("Buy {} ({})", u.display_name(), u.base_name) });
+            u.ty.clone()
+        }
+    };
+    how.extend(take_off(a, st, &c));
+    let word = slot_word(&slot, Some(&ty));
+    let title = match (&t, worn(a, st, &slot)) {
+        (Target::Unique(u), _) => format!("Get {}, your build's {word}", u.display_name()),
+        // two hands: say which ring
+        (_, Some(n)) if word == "ring" => format!("Find a better ring than {n}"),
+        (_, Some(_)) => format!("Find {} {word}", if plural(&word) { "better" } else { "a better" }),
+        _ if word == "ring" && ["Ring 1", "Ring 2"].iter().any(|s| worn(a, st, s).is_some()) => SECOND_RING.into(),
+        _ => format!("Find {}", if plural(&word) { word.clone() } else { article(&word) }),
+    };
+    let mut d = draft(format!("gear-{slot}"), StepKind::Gear, Cost::Find, Tab::Gear, title, String::new(), how, c.clone());
+    match &t {
+        Target::Unique(u) => d.about = vec![Part::new(format!("unique-{}", u.display_name()), &d.step.title)],
+        Target::Rare(..) => d.wish = Some(c),
+    }
+    // (what you own and put on first gave it up already)
+    d.step.add_note(gives_up(a, &slot).filter(|_| !st.wears.contains_key(&slot)).map(|t| t + "."));
+    d.step.slot = Some(slot);
+    d
+}
+/// A resistance for less than a tenth of your damage and tankiness. More is too much for something only luck brings, or for a step that
+/// is there for nothing else.
+fn cheap(after: &Stats, before: &Stats) -> bool {
+    let d = crate::assess::delta(after, before);
+    d.dps_pct.min(d.ehp_pct) > -10.0
+}
 /// No craft for this slot is worth it next to the others, but the rare itself would close resistances: then it's one to watch for, and
 /// it counts like every other rare that can't be made, with its best stats. (More damage counts it that way too, so the two ways can
-/// be compared.) Not for a tenth of your damage or tankiness: that's too much for something only luck brings.
+/// be compared.) Only if it's `cheap`.
 fn to_find(lab: &mut Lab, on: &Change, now: &Stats, d: &Draft) -> anyhow::Result<Option<Change>> {
     let Some(w) = d.wish.as_ref().filter(|w| w.items != d.change.items) else { return Ok(None) };
     let Some(with) = lab.one(on, w)? else { return Ok(None) };
-    let gain = crate::assess::delta(&with, now);
-    let fits = crate::maps::closes_some(&with, now) && gain.dps_pct.min(gain.ehp_pct) > -10.0 && worth(&with, now) >= 0.01;
+    let fits = crate::maps::closes_some(&with, now) && cheap(&with, now) && worth(&with, now) >= 0.01;
     Ok(fits.then(|| w.clone()))
 }
 /// Free steps first, then everything that takes something: the most useful first, with a head start for what is easy to get
@@ -2111,6 +2179,11 @@ fn to_find(lab: &mut Lab, on: &Change, now: &Stats, d: &Draft) -> anyhow::Result
 /// more from scratch, so every gain is on top of the steps before it. Returns the plan, and the changes up to each step.
 fn next_points(d: &Draft) -> bool {
     d.step.kind == StepKind::Points && d.step.cost == Cost::Later
+}
+/// With resistances first: it takes about as much as it gives, or more, so an item like it wouldn't be an upgrade when you check it
+/// (`assess::drop_verdict`). A requirement you come closer to counts for the plan, but nobody gives up a third of their speed for that.
+fn costs_more(after: &Stats, before: &Stats) -> bool {
+    crate::maps::on() && value_of(after, before) + crate::maps::worth_of_maps(after, before) < 0.02
 }
 /// With resistances first other things count than the numbers shown: gear that only takes away there, or does nothing, has no
 /// place in the plan.
@@ -2133,9 +2206,9 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
         StepKind::Gear if s.id.starts_with("craft-") => 2.0, // a little currency, and no luck
         StepKind::Gear => if ctx.ssf { 0.5 } else { 1.0 },
     };
-    let rares = d.rares;
+    let mut rares = d.rares;
     let paid: Vec<Draft> = d.gems.into_iter().chain(d.gold).chain(d.later).chain(d.find).collect();
-    for (mut group, max, max_short) in [(d.free, 5, 5), (paid, 8, 12)] {
+    for (mut group, max, max_short) in [(d.free, 5, 5), (paid, 8, LONG_PLAN)] {
         group.retain(|d| !lab.no.all(&d.about));
         let mut took = 0;
         // (a long plan still has room for what closes a resistance that is short)
@@ -2150,7 +2223,16 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
             let rank = |x: &(usize, f64, Stats)| x.1 * ease(&group[x.0].step) * group[x.0].weight * if group[x.0].rare() { luck } else { 1.0 };
             let waits = |d: &Draft| d.after.map_or(false, |id| !drafts.iter().any(|x| x.step.id == id));
             let top = v.into_iter().filter(|x| !(respec && next_points(&group[x.0])) && !waits(&group[x.0])).max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0)));
-            let Some((i, gain, r)) = top else { break };
+            let Some((i, gain, r)) = top else {
+                // (what can be crafted has no place next to the others: then the rares themselves)
+                let mut found = false;
+                for d in group.iter_mut().filter(|_| short && !crate::maps::gaps(&now).is_empty()) {
+                    if let Some(w) = to_find(lab, &on, &now, d)? {
+                        (d.change, found) = (w, true);
+                    }
+                }
+                if found { continue } else { break }
+            };
             let d = group.remove(i);
             // going after a new item for one fight takes a clear gain in it
             let one_fight = d.wish.is_some() && lasting(&r, &now) < 0.01 && !crate::boss::clear_gain(&r, &now);
@@ -2185,7 +2267,22 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
     let mut essences = None;
     let mut steps: Vec<Draft> = vec![];
     let mut other = false; // some gear isn't what the order was worked out with any more
-    for mut d in drafts {
+    let mut drafts = std::collections::VecDeque::from(drafts);
+    let mut tried: Vec<String> = vec![];
+    loop {
+        let mut d = match drafts.pop_front() {
+            Some(d) => d,
+            // some of it didn't come to what it was picked for: what is short after all of it is looked for once more
+            None if short && steps.len() < LONG_PLAN => {
+                let on = cum.last().unwrap().clone();
+                let Some(n) = lab.one(&on, &none)?.filter(|n| !crate::maps::gaps(n).is_empty()) else { break };
+                let taken: Vec<String> = on.items.keys().chain(&tried).cloned().collect();
+                let Some(p) = closing(lab, a, &on, &n, &taken, true, &mut rares)? else { break };
+                tried.push(p.0.clone());
+                Draft { resist: true, ..find_step(a, ctx, &State { on, now: n, wears: BTreeMap::new() }, p) }
+            }
+            None => break,
+        };
         if d.step.kind == StepKind::Gear {
             if let Some(craft) = gear_ways(lab, a, cum.last().unwrap(), &mut d, ctx, &mut essences, false)? {
                 let on = cum.last().unwrap().and(&craft.change);
@@ -2193,7 +2290,7 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
                 cum.push(on);
                 steps.push(craft);
                 // (what you wear just got better: not another one for one fight alone)
-                if !matches!((now, then), (Some(n), Some(t)) if worth(&t, &n) >= 0.03 && lasting(&t, &n) >= 0.03 && crate::boss::holds_up(&t, &n)) {
+                if !matches!((now, then), (Some(n), Some(t)) if worth(&t, &n) >= 0.03 && lasting(&t, &n) >= 0.03 && crate::boss::holds_up(&t, &n) && crate::maps::keeps_caps(&t, &n)) {
                     continue;
                 }
                 gear_ways(lab, a, cum.last().unwrap(), &mut d, ctx, &mut essences, true)?;
@@ -2203,8 +2300,13 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
             other = true;
             // it was picked for the best there could be: what you can really expect has to be worth it too
             let on = cum.last().unwrap().clone();
-            if !matches!((lab.one(&on, &none)?, lab.one(&on, &d.change)?), (Some(n), Some(t)) if worth(&t, &n) >= 0.01 && !breaks(&t, &n) && !crate::assess::phrases(&crate::assess::delta(&t, &n), true).0.is_empty()) {
-                continue;
+            let Some(n) = lab.one(&on, &none)? else { continue };
+            if !matches!(lab.one(&on, &d.change)?, Some(t) if worth(&t, &n) >= 0.01 && !breaks(&t, &n) && !costs_more(&t, &n) && (!d.resist || d.earns(&t, &n) && cheap(&t, &n)) && !crate::assess::phrases(&crate::assess::delta(&t, &n), true).0.is_empty()) {
+                let rare = if short && !crate::maps::gaps(&n).is_empty() { to_find(lab, &on, &n, &d)? } else { None };
+                let Some(w) = rare else { continue };
+                d.change = w;
+                d.said = Some(WATCH_FOR.into());
+                d.step.ways.retain(|w| w.kind != WayKind::CraftNew);
             }
         } else if other && d.step.cost != Cost::Free {
             let on = cum.last().unwrap().clone();
@@ -2261,6 +2363,7 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context)
     Ok((plan, cum))
 }
 
+const WATCH_FOR: &str = "Making one yourself from a white item would rarely beat yours, so watch for it in drops and at vendors.";
 const STAYS_ON: &str = "It stays on this item when you replace it later, so don't spend much.";
 /// How to get the rare a gear step asks for (`craftplan`), each way measured on top of `on`. When the best way is a sure
 /// craft on the item you wear, that is returned as a step of its own to do first: its gain is what you really get. When it's making a
@@ -2304,7 +2407,7 @@ fn gear_ways(lab: &mut Lab, a: &Analysis, on: &Change, d: &mut Draft, ctx: &Cont
     let typical = found.first_mut().and_then(|f| f.typical.take());
     let mut ways: Vec<Way> = found.into_iter().map(|f| f.way).collect();
     let Some(text) = sure else {
-        d.said = (ways.is_empty() && level >= 5.0).then(|| "Making one yourself from a white item would rarely beat yours, so watch for it in drops and at vendors.".into());
+        d.said = (ways.is_empty() && level >= 5.0).then(|| WATCH_FOR.into());
         if let Some(t) = typical {
             d.change.items.insert(slot, t);
             d.said = Some(format!("The gain counts with what a good craft typically gives. One with all the best stats would give {}.", crate::assess::summary(&crate::assess::delta(&with_target, &now))));

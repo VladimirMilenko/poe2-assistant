@@ -533,10 +533,12 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>, boss: Option<&crate
     let in_maps = boss.filter(|b| b.act >= 7);
     // (in the campaign everyone aims for 75%)
     let limit = |i: usize| if in_maps.is_some() { crate::maps::limits(s)[i] } else { 75.0 };
-    let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().enumerate().filter(|(i, e)| deals(e) && s.g(&format!("{e}Resist")) < limit(*i)).map(|(_, e)| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
+    let below: Vec<(usize, &str)> = ["Fire", "Cold", "Lightning"].into_iter().enumerate().filter(|(i, e)| deals(e) && s.g(&format!("{e}Resist")) < limit(*i)).collect();
+    let than = if below.iter().all(|x| limit(x.0) >= 75.0) { "75%" } else { "your limit" };
+    let low: Vec<String> = below.iter().map(|(_, e)| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
     let elemental = ["Fire", "Cold", "Lightning"].iter().any(|e| deals(e));
     if elemental {
-        out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { if in_maps.is_some() { "At the limit." } else { "At the 75% limit for this act." }.into() } else if known { format!("Below 75% for what it hits with: {}.", low.join(", ")) } else { format!("Below 75%: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
+        out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { if in_maps.is_some() { "At the limit." } else { "At the 75% limit for this act." }.into() } else if known { format!("Below {than} for what it hits with: {}.", low.join(", ")) } else { format!("Below {than}: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
     }
     let hits: Vec<(&str, f64)> = [("physical", "PhysicalMaximumHitTaken"), ("fire", "FireMaximumHitTaken"), ("cold", "ColdMaximumHitTaken"), ("lightning", "LightningMaximumHitTaken"), ("chaos", "ChaosMaximumHitTaken")]
         .iter()
@@ -583,6 +585,20 @@ mod tests {
         assert_eq!(super::asking_price("Rarity: Rare\nGale Core"), None);
     }
     use super::*;
+    #[test]
+    fn a_lower_limit_isnt_called_75() {
+        let refiner = crate::boss::all().iter().find(|b| b.area_id == "MapUniqueReactor_03").unwrap();
+        let says = |x: &[(&str, f64)], boss| {
+            let mut a = crate::model::Analysis { you: Some(Default::default()), ..Default::default() };
+            a.you.as_mut().unwrap().state.stats = crate::model::Stats(x.iter().map(|(k, v)| (k.to_string(), *v)).collect());
+            boss_prep(&a, None, boss).into_iter().find(|c| c.label == "Resistances").map(|c| c.text).unwrap()
+        };
+        let own = [("FireResist", 70.0), ("ColdResist", 60.0), ("LightningResist", 70.0), ("FireResistLimit", 70.0), ("ColdResistLimit", 70.0), ("LightningResistLimit", 70.0)];
+        assert_eq!(says(&own, Some(refiner)), "Below your limit for what it hits with: cold 60%.");
+        assert!(says(&own[..3], Some(refiner)).starts_with("Below 75% for what it hits with: "));
+        // (the campaign as ever)
+        assert!(says(&own, None).starts_with("Below 75%: fire 70%, cold 60%"));
+    }
     #[test]
     fn act_from_area_code() {
         assert_eq!(act_of_area("G1_4"), Some(1));

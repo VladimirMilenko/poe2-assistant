@@ -6,7 +6,7 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::assess::{drop_verdict, impact_text, VerdictKind};
+use crate::assess::{drop_verdict, VerdictKind};
 use crate::assistant::{Assistant, Request};
 
 /// Listings tried per slot (one fetch request returns up to 10; each is a Path of Building comparison). The search
@@ -228,7 +228,7 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         price,
         asked,
         value: v.delta.value,
-        impact: impact_text(&v.delta),
+        impact: v.impact,
         delta: v.delta,
         kind: v.kind,
         whisper: l["listing"]["whisper"].as_str().unwrap_or("").to_string(),
@@ -343,7 +343,7 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
         if !v.kind.is_upgrade() || v.delta.value <= 0.02 {
             continue;
         }
-        picks.push(UniquePick { name: u.name, base: u.base, slot: v.slot.clone(), req: u.req, value: v.delta.value, impact: impact_text(&v.delta), kind: v.kind, price: None, listed: 0, url: None });
+        picks.push(UniquePick { name: u.name, base: u.base, slot: v.slot.clone(), req: u.req, value: v.delta.value, impact: v.impact, kind: v.kind, price: None, listed: 0, url: None });
     }
     picks.sort_by(|x, y| y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal));
     // one name once (variants), at most 8

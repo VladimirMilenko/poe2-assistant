@@ -202,7 +202,7 @@ mod selftest {
             match s.assistant.compare(a.key.as_deref().unwrap_or(""), &it.raw) {
                 Ok(c) => {
                     let v = drop_verdict(&c, &a);
-                    println!("compare {slot}: {:?}", v.map(|v| (v.kind.code(), v.slot, impact_text(&v.delta))));
+                    println!("compare {slot}: {:?}", v.map(|v| (v.kind.code(), v.slot, v.impact)));
                 }
                 Err(e) => println!("FAIL compare: {e:#}"),
             }

@@ -190,8 +190,8 @@ impl Store {
     /// Take a way. Also folds the rows, when it's the one in use.
     pub fn choose_way(&mut self, c: Choice, cx: &mut Context<Self>) {
         self.boss_progress_mut().trail.choice = Some(c);
-        if let Some(t) = self.st.learn.get_mut(self.track.as_deref()).filter(|_| self.boss_who.is_empty()) {
-            t.choice = Some(c);
+        if let (true, Some(t), Some(a)) = (self.boss_who.is_empty(), self.track.as_deref(), self.analysis.as_ref()) {
+            self.st.learn.choose(t, c, &a.you().details);
         }
         self.ways.open = false;
         self.save(cx);
@@ -304,6 +304,7 @@ impl Store {
         self.offers_into_plan();
         self.refresh_filter(false, cx);
         self.take_over(cx);
+        self.recheck_waiting(cx); // (with more damage nothing waits for resistances)
     }
     fn on_screen(&self) -> Option<Worked> {
         Some(Worked { req: self.made_from.clone()?, analysis: self.analysis.clone()?, plan: self.brain.clone()?, ctx: self.ways.asked.clone()? })
@@ -340,8 +341,9 @@ impl Store {
         (!name.is_empty() && self.boss_who == name) || self.chars.iter().any(|c| c.name == name) || self.st.acts.contains_key(name)
     }
     /// The game's log names whoever levels up, which is rare in maps. Something else showed that this one is being played.
-    pub(super) fn plays(&self, name: &str) {
+    pub(super) fn plays(&mut self, name: &str) {
         self.svc.log.status.lock().unwrap().character = Some(name.to_string());
+        self.st.bosses.iter_mut().filter(|b| !b.0.is_empty() && b.0 != name).for_each(|b| road::not_me(b.1));
     }
     /// The character the app shows. (Reads a file: kept in `boss_who`.)
     pub(super) fn playing(&self) -> String {

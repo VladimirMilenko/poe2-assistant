@@ -59,6 +59,9 @@ pub struct HistoryEntry {
     pub verdict: String,
     pub impact: String,
     pub raw: String,
+    /// kept because it takes resistance maps ask for, not for its level (`DropVerdict::waits`)
+    #[serde(default)]
+    pub waits: bool,
 }
 
 /// App setup: target build, act, pasted gear, item history, fight mode. Saved in .cache/app-state.json.
