@@ -2873,6 +2873,14 @@ mod tests {
         assert_eq!(mana_lasts(&army), 20.0);
     }
     #[test]
+    fn a_resistance_says_what_it_costs() {
+        let gap = |element| crate::maps::Gap { element, has: 40.0, limit: 75.0 };
+        let d = |dps_pct, ehp_pct| Delta { dps_pct, ehp_pct, ..Default::default() };
+        assert_eq!(price_of_resistance(&[gap("cold")], &d(3.0, -23.0)).as_deref(), Some("It costs 23% tankiness, which cold resistance is worth in maps."));
+        assert_eq!(price_of_resistance(&[gap("fire"), gap("cold")], &d(-12.0, -10.0)).as_deref(), Some("It costs 12% damage and 10% tankiness, which fire and cold resistance are worth in maps."));
+        assert!(price_of_resistance(&[gap("cold")], &d(-9.0, 5.0)).is_none() && price_of_resistance(&[], &d(-20.0, 5.0)).is_none());
+    }
+    #[test]
     fn an_item_cant_carry_itself() {
         let st = |x: &[(&str, f64)]| Stats(x.iter().map(|(k, v)| (k.to_string(), *v)).collect());
         let now = st(&[("Str", 7.0), ("CombinedDPS", 100.0), ("Life", 100.0)]);

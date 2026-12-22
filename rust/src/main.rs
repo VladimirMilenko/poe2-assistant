@@ -366,6 +366,9 @@ mod selftest {
             fails += regress(&s, &a, std::env::args().any(|x| x == "--update"));
             fails += crate::army::regress(&s, std::env::args().any(|x| x == "--update"));
         }
+        if std::env::args().any(|x| x == "--maps") {
+            fails += crate::maps::over_fixtures(&s, &req.plan);
+        }
         if fails > 0 {
             println!("SELFTEST FAILED ({fails}) in {} ms", t0.elapsed().as_millis());
             return 1;

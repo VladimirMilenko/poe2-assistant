@@ -305,6 +305,68 @@ pub fn keeps_caps(after: &Stats, before: &Stats) -> bool {
 
 // ───────── self-test ─────────
 
+/// What a plan with resistances first must never do.
+fn steps_hold(p: &BrainPlan, check: &mut dyn FnMut(bool, &str)) {
+    let mut before = &p.now;
+    for s in &p.steps {
+        check(drops(&s.after, before).is_empty(), &format!("{} costs a resistance", s.id));
+        check(missing(&s.after) <= missing(before) + ROUNDING, &format!("{} leaves more resistance missing", s.id));
+        let (up, (good, bad)) = (raised(&s.after, before), crate::assess::phrases(&s.gain, true));
+        check(!good.is_empty() || bad.is_empty(), &format!("{} only takes away", s.id));
+        check(up.is_empty() || s.gain.dps_pct.min(s.gain.ehp_pct) > -10.0 || s.why.contains("It costs"), &format!("{} doesn't say what it costs", s.id));
+        before = &s.after;
+    }
+    check(dps_of(&p.full) >= 0.9 * dps_of(&p.now), "the plan ends with less damage than now");
+}
+fn say(r: &Outcome, d: &Outcome, now: &Stats) -> String {
+    let one = |o: &Outcome| format!("{} / {} / {} fire, cold, lightning, {:.0} damage, {:.0} tankiness", o.resist[0], o.resist[1], o.resist[2], o.damage, o.tanky);
+    let both = Outcomes { resistances: r.clone(), damage: d.clone() };
+    format!("resistances first: {}\n      more damage: {}\n  something to decide: {}{}", one(r), one(d), both.matter(now), if r.finds || d.finds { ", with rares to find" } else { "" })
+}
+/// The characters in maps of test/fixtures (`--selftest --maps`; `POE2_FIXTURES`: where the files are), each both ways, with and without
+/// trading. The first three follow the target build when it's there, the others are guide builds.
+pub fn over_fixtures(svc: &crate::service::Services, plan: &str) -> usize {
+    use crate::brain::{think, think_aside, Context};
+    let dir = std::env::var_os("POE2_FIXTURES").map(std::path::PathBuf::from).unwrap_or_else(|| crate::paths::root().join("test").join("fixtures"));
+    let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "xml") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("maps-"))).collect();
+    files.sort();
+    let mut fails = usize::from(files.is_empty());
+    for (file, ssf) in files.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let name = format!("{}{}", file.file_stem().unwrap_or_default().to_string_lossy(), if ssf { ", without trading" } else { "" });
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                println!("FAIL maps: {name}: {what}");
+                fails += 1;
+            }
+        };
+        let ours = ["maps-65", "maps-75", "maps-88"].iter().any(|n| file.ends_with(format!("{n}.xml")));
+        let req = Request { plan: if ours { plan.into() } else { String::new() }, character: std::fs::read_to_string(file).unwrap_or_default(), act: "endgame".into(), maps: Some(Maps::new(69, None)), ..Default::default() };
+        let other = Request { maps: Some(Maps::new(69, Some(Choice::Damage))), ..req.clone() };
+        let ctx = Context { ssf, market: crate::craftplan::Market { budget: 10.0, prices: None }, ..Default::default() };
+        let made = svc.assistant.analyze(&req).and_then(|a| Ok((think(svc, &req, &a, &ctx)?, think_aside(svc, &req, &other, &ctx, &|| false)?)));
+        let (p, w) = match made {
+            Ok((p, Some(w))) => (p, w),
+            Ok(_) => {
+                check(false, "the other way was given up");
+                continue;
+            }
+            Err(e) => {
+                check(false, &format!("{e:#}"));
+                continue;
+            }
+        };
+        steps_hold(&p, &mut check);
+        check(!ours || ssf || plan.is_empty() || missing(&p.full) <= ROUNDING, "resistances don't get to 75%");
+        check(p.evals as f64 <= 1.15 * w.plan.evals as f64, "it takes many more calculations");
+        println!("{name}: {:?} for tier 1, {:?} for tier 15; {} and {} calculations, {} and {} ms\n{}", ready(&p.now, 65), ready(&p.now, 79), p.evals, w.plan.evals, p.ms, w.plan.ms, say(&Outcome::of(&p), &Outcome::of(&w.plan), &p.now));
+        for s in &p.steps {
+            println!("    {}: {}. {}", s.title, crate::assess::summary(&s.gain), s.why);
+        }
+        p.insights.iter().filter(|i| i.title.ends_with("has to wait")).for_each(|i| println!("    ! {}: {}", i.title, i.text));
+    }
+    println!("characters in maps: {}", if fails == 0 { "ok" } else { "FAILED" });
+    fails
+}
 /// A plan in maps (`p`, just made from `req`) and the other way to plan, worked out as the app does it: next to the shown one, with item
 /// checks in between.
 pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brain::Context, p: &BrainPlan) -> usize {
@@ -318,15 +380,9 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brai
             fails += 1;
         }
     };
-    let mut before = &p.now;
-    for s in p.steps.iter().filter(|_| m.caps) {
-        check(drops(&s.after, before).is_empty(), &format!("{} costs a resistance", s.id));
-        check(missing(&s.after) <= missing(before) + ROUNDING, &format!("{} leaves more resistance missing", s.id));
-        let (good, bad) = crate::assess::phrases(&s.gain, true);
-        check(!good.is_empty() || bad.is_empty() || !raised(&s.after, before).is_empty(), &format!("{} only takes away", s.id));
-        before = &s.after;
+    if m.caps {
+        steps_hold(p, &mut check);
     }
-
     let (key, other) = (req.key(), Request { maps: Some(Maps { caps: !m.caps, ..m }), ..req.clone() });
     let a = match svc.assistant.analyze(req) {
         Ok(a) => a,
@@ -378,9 +434,8 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brai
     check(shown(), "the shown plan isn't the latest any more");
 
     let (one, two) = (Outcome::of(p), Outcome::of(&w.plan));
-    let both = if m.caps { Outcomes { resistances: one, damage: two } } else { Outcomes { resistances: two, damage: one } };
-    let say = |o: &Outcome| format!("{} / {} / {} fire, cold, lightning, {:.0} damage, {:.0} tankiness", o.resist[0], o.resist[1], o.resist[2], o.damage, o.tanky);
-    println!("resistances first: {}\n      more damage: {}\n  something to decide: {}{}", say(&both.resistances), say(&both.damage), both.matter(&p.now), if both.get(Choice::Resistances).finds || both.get(Choice::Damage).finds { ", with rares to find" } else { "" });
+    let (r, d) = if m.caps { (one, two) } else { (two, one) };
+    println!("{}", say(&r, &d, &p.now));
 
     // given up at once when it's not wanted any more, and when something else was calculated
     let calls = std::cell::Cell::new(0);
@@ -411,6 +466,7 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brai
         }
         Err(e) => check(false, &format!("{e:#}")),
     }
+    let _ = svc.assistant.analyze(req); // as it was
     println!("maps checks: {}", if fails == 0 { "ok" } else { "FAILED" });
     fails
 }
@@ -432,5 +488,105 @@ mod tests {
         assert_ne!(of(Some(first(69))).key(), of(Some(first(74))).key());
         assert_ne!(of(Some(first(69))).key(), of(Some(damage(69))).key());
         assert_eq!(of(Some(damage(69))).key(), of(Some(damage(74))).key());
+    }
+
+    fn st(res: [f64; 3], hits: [f64; 5]) -> Stats {
+        let mut s = Stats([("CombinedDPS".to_string(), 1000.0), ("TotalEHP".to_string(), 5000.0)].into());
+        ELEMENTS.iter().zip(res).for_each(|(e, r)| drop(s.0.insert(format!("{}Resist", e.0), r)));
+        ["Physical", "Fire", "Cold", "Lightning", "Chaos"].iter().zip(hits).filter(|x| x.1 > 0.0).for_each(|(t, h)| drop(s.0.insert(format!("{t}MaximumHitTaken"), h)));
+        s
+    }
+    fn with(mut s: Stats, k: &str, v: f64) -> Stats {
+        s.0.insert(k.into(), v);
+        s
+    }
+    const HIT: [f64; 5] = [2000.0; 5];
+
+    #[test]
+    fn the_tables_are_path_of_buildings() {
+        let Ok(t) = std::fs::read_to_string(crate::paths::pob_src().join("Data").join("Misc.lua")) else { return };
+        for (name, ours) in [("data.monsterDamageTable = {", DAMAGE), ("data.monsterLifeTable = {", LIFE)] {
+            let all: Vec<f64> = t.split_once(name).unwrap().1.split_once('}').unwrap().0.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            for (i, x) in ours.iter().enumerate() {
+                assert!((all[LEVEL as usize - 1 + i] - x).abs() < 0.01, "{name} level {}", LEVEL as usize + i);
+            }
+        }
+        assert!((more_life(65, 65), more_life(1, 200)) == (1.0, 36012.0 / 6203.0));
+    }
+    #[test]
+    fn how_you_stand() {
+        // short comes before thin, the lowest first, and a point or two isn't worth a word
+        let gap = |element, has| Gap { element, has, limit: 75.0 };
+        assert_eq!(ready(&st([58.0, 75.0, -6.0], [100.0; 5]), 69), Some(Ready::Short(vec![gap("lightning", -6.0), gap("fire", 58.0)])));
+        assert_eq!(ready(&st([71.0, 75.0, 75.0], HIT), 69), Some(Ready::Fine));
+        assert_eq!(short(&st([71.0, 80.0, 75.0], HIT)), [4.0, 0.0, 0.0]);
+        // 240.4 at level 69: under 961.6 is frail, under 1,442.4 is thin
+        let hit = |h: f64| ready(&st([75.0; 3], [h, 5000.0, 5000.0, 5000.0, 5000.0]), 69);
+        assert_eq!(hit(961.0), Some(Ready::Frail { ty: "physical", hit: 961.0 }));
+        assert_eq!(hit(1442.0), Some(Ready::Thin { ty: "physical", hit: 1442.0 }));
+        assert_eq!(hit(1443.0), Some(Ready::Fine));
+        // chaos counts for 0.4, and an immune one not at all
+        assert_eq!(ready(&st([75.0; 3], [2000.0, 2000.0, 2000.0, 2000.0, 380.0]), 69), Some(Ready::Frail { ty: "chaos", hit: 380.0 }));
+        assert_eq!(ready(&st([75.0; 3], [2000.0, 2000.0, 2000.0, 2000.0, 0.0]), 69), Some(Ready::Fine));
+        assert_eq!(ready(&st([0.0; 3], [0.0; 5]), 69), None);
+        // your own limit is lower: 70 is all there is
+        let limited = with(st([70.0, 60.0, 75.0], HIT), "FireResistLimit", 70.0);
+        assert_eq!((limits(&limited), short(&limited)), ([70.0, 75.0, 75.0], [0.0, 15.0, 0.0]));
+    }
+    #[test]
+    fn how_risky_a_map_is() {
+        let hit = |h: f64| st([75.0; 3], [h; 5]);
+        assert_eq!([2000.0, 1300.0, 900.0].map(|h| risk(&hit(h), 69, 0)), [Some(Risk::Good), Some(Risk::Careful), Some(Risk::Risky)]);
+        // you've come through this level
+        assert_eq!([1300.0, 900.0].map(|h| risk(&hit(h), 69, 69)), [Some(Risk::Good), Some(Risk::Careful)]);
+        assert_eq!([1300.0, 900.0].map(|h| risk(&hit(h), 69, 68)), [Some(Risk::Careful), Some(Risk::Risky)]);
+        // resistances aren't forgiven, but a few points don't count
+        assert_eq!([(30.0, 65), (30.0, 74), (50.0, 74), (72.0, 74)].map(|(r, l)| risk(&st([r, 75.0, 75.0], HIT), l, 79)), [Some(Risk::Careful), Some(Risk::Risky), Some(Risk::Careful), Some(Risk::Good)]);
+        assert_eq!(risk(&st([30.0; 3], [0.0; 5]), 74, 0), None);
+    }
+    #[test]
+    fn only_counts_while_its_on() {
+        use crate::brain::worth;
+        let (now, more) = (st([40.0, 75.0, 75.0], HIT), st([60.0, 75.0, 75.0], HIT));
+        let plain = worth(&more, &now);
+        {
+            let _damage = aim(Some(Maps::new(69, Some(Choice::Damage))));
+            assert!(!on() && worth(&more, &now) == plain);
+        }
+        let _on = aim(Some(Maps::new(69, None)));
+        assert!((worth(&more, &now) - plain - 20.0 * POINT).abs() < 1e-9);
+        {
+            let _off = aim(None);
+            assert!(!on() && worth(&more, &now) == plain && keeps_caps(&now, &more));
+        }
+        assert!(on());
+        let (a, b) = (more.clone(), now.clone());
+        assert!(std::thread::spawn(move || !on() && worth(&a, &b) == plain).join().unwrap());
+        // a resistance at its limit stays there; between two short ones it may move, as long as less is missing in the end
+        assert!(!keeps_caps(&st([75.0, 60.0, 75.0], HIT), &now) && keeps_caps(&more, &now));
+        assert!(keeps_caps(&st([20.0, 50.0, 75.0], HIT), &st([40.0, 20.0, 75.0], HIT)) && !keeps_caps(&st([20.0, 35.0, 75.0], HIT), &st([40.0, 20.0, 75.0], HIT)));
+        assert_eq!(drops(&st([75.0, 60.0, 75.0], HIT), &now).iter().map(|g| g.element).collect::<Vec<_>>(), ["cold"]);
+        assert_eq!(raised(&more, &now).iter().map(|g| (g.element, g.has)).collect::<Vec<_>>(), [("fire", 40.0)]);
+        // thin: hits you survive count double
+        let tougher = st([40.0, 75.0, 75.0], [2600.0; 5]);
+        look(&st([75.0; 3], HIT));
+        let fine = worth(&tougher, &now);
+        look(&st([75.0; 3], [1200.0; 5]));
+        assert!((worth(&tougher, &now) - fine - 0.5 * tank_weight() * 1.3f64.ln()).abs() < 1e-9);
+        // getting ready for a boss: that fight says which hits count, resistances stay
+        let _boss = crate::boss::aim(Some(&crate::brain::BossFight { damage: vec![("Fire".into(), 1.0)], ..Default::default() }));
+        assert_eq!((worth_of_maps(&tougher, &now), worth_of_maps(&more, &now)), (0.0, 20.0 * POINT));
+    }
+    #[test]
+    fn when_theres_something_to_decide() {
+        let way = |resist, damage| Outcome { resist, limit: [75.0; 3], damage, ..Default::default() };
+        let both = |r: Outcome, d: Outcome| Outcomes { resistances: r, damage: d };
+        let short = st([-2.0, 7.0, -6.0], HIT);
+        let o = both(way([75.0; 3], 942.0), way([33.0, 25.0, -27.0], 1961.0));
+        assert!(o.matter(&short) && !o.matter(&st([75.0; 3], HIT)));
+        assert!(!both(way([75.0; 3], 942.0), way([33.0; 3], 1000.0)).matter(&short));
+        assert!(!both(way([75.0; 3], 942.0), way([75.0, 80.0, 71.0], 1961.0)).matter(&short));
+        // the damage can't be measured, or resistances first gives more of it as well
+        assert!(!both(way([75.0; 3], 0.0), way([33.0; 3], 0.0)).matter(&short) && !both(way([75.0; 3], 1961.0), way([33.0; 3], 942.0)).matter(&short));
     }
 }
