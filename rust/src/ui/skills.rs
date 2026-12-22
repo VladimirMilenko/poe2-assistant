@@ -121,6 +121,7 @@ impl MainView {
         if g.from_item {
             sub += ", from an item";
         }
+        sub += &s.analysis.as_ref().map_or(String::new(), |a| crate::army::of_skill(&a.you().state.army, g.index as f64));
         let end = match (free, with.len()) {
             (0, 0) => small("No supports").text_color(c(FAINT)),
             // each name stays whole

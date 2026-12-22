@@ -25,12 +25,7 @@ local function pick(out)
 	local t = {}
 	if not out then return t end
 	for _, k in ipairs(OUT_KEYS) do if finite(out[k]) then t[k] = out[k] end end
-	-- A minion skill: PoB keeps what the minion does apart (for one minion), and the player's own damage is zero or little.
-	local m = out.Minion
-	if m and finite(m.CombinedDPS) and m.CombinedDPS > (t.CombinedDPS or 0) then
-		for _, k in ipairs({ "CombinedDPS", "TotalDPS", "TotalDot" }) do t[k] = finite(m[k]) and m[k] or nil end
-		t.MinionDPS = m.CombinedDPS -- (these numbers are a minion's)
-	end
+	Army.apply(t, out) -- a minion skill: PoB keeps what one minion does apart
 	return t
 end
 
@@ -67,7 +62,7 @@ local pobMisc -- PoB's getMiscCalculator, unhooked
 function hookCalcs(calcs)
 	if hooked[calcs.buildOutput] then return calcs end
 	local buildOutput, buildActiveSkill, calcFullDPS = calcs.buildOutput, calcs.buildActiveSkill, calcs.calcFullDPS
-	local perform = calcs.perform
+	local perform, skillCount = calcs.perform, calcs.getActiveSkillCount
 	pobMisc = calcs.getMiscCalculator
 	local costPass = false
 	function calcs.buildOutput(b, mode)
@@ -86,13 +81,19 @@ function hookCalcs(calcs)
 		return buildActiveSkill(env, mode, skill, uuid, limited)
 	end
 	function calcs.calcFullDPS(b, mode, override, specEnv)
-		if plain or b ~= build or anyFullDPS() then return calcFullDPS(b, mode, override, specEnv) end
-		return { combinedDPS = 0, TotalDotDPS = 0, skills = {} } -- no skill is marked for it: always zero
+		if b ~= build then return calcFullDPS(b, mode, override, specEnv) end
+		local function sum() return calcFullDPS(b, mode, override, specEnv) end
+		return Army.full(calcs, anyFullDPS(), sum, mode, override, specEnv or {}) or plain and sum() or { combinedDPS = 0, TotalDotDPS = 0, skills = {} } -- no skill is marked for it: always zero
 	end
 	if not hooked[perform] then
 		function calcs.perform(env, skipEHP)
 			if not plain and env.build == build then env.buildBreakdown = false end
-			return perform(env, skipEHP)
+			perform(env, skipEHP)
+			if env.build == build then Army.count(env) end
+		end
+		function calcs.getActiveSkillCount(skill)
+			local n, enabled = skillCount(skill)
+			return Army.times(skill) or n, enabled
 		end
 		hooked[calcs.perform] = true
 	end
@@ -197,7 +198,11 @@ local function recalc()
 	wipeGlobalCache()
 	build.outputRevision = build.outputRevision + 1
 	build.buildFlag = false
+	Army.fresh()
 	build.calcsTab:BuildOutput()
+	if Army.choose(function() build.calcsTab:BuildOutput() end) then
+		build.calcsTab:BuildOutput()
+	end
 	build.configTab.calcFunc, build.configTab.calcBase = nil, nil
 	stale = false
 end
@@ -311,13 +316,14 @@ function Bridge.state()
 	return {
 		level = build.characterLevel, className = build.spec.curClassName, ascendancy = build.spec.curAscendClassName,
 		activeSpec = build.treeTab.activeSpec, specs = specs, itemSets = sets, activeItemSet = build.itemsTab.activeItemSetId,
-		mainSkill = mainSkill, stats = pick(build.calcsTab.mainOutput), equipped = equipped,
+		mainSkill = mainSkill, stats = pick(build.calcsTab.mainOutput), army = Army.report(build.calcsTab.mainOutput), equipped = equipped,
 		pointsUsed = build.spec.allocNodes and (function() local n = 0 for _ in pairs(build.spec.allocNodes) do n = n + 1 end return n end)() or nil,
 	}
 end
 
 function Bridge.load(a)
 	loadBuildFromXML(a.xml, "helper")
+	if build.calcsTab.mainOutput.Army then recalc() end -- which minions fight along
 	return Bridge.state()
 end
 
@@ -454,7 +460,8 @@ local function maxGemLevel(gemData, charLevel)
 	local best
 	for lvl, info in pairs(ge.levels) do
 		local req = info.levelRequirement or 0
-		if type(lvl) == "number" and req <= charLevel and (not best or lvl > best) then best = lvl end
+		-- (higher levels only come from "+1 to Level of ..." and corruption)
+		if type(lvl) == "number" and lvl <= (gemData.naturalMaxLevel or 20) and req <= charLevel and (not best or lvl > best) then best = lvl end
 	end
 	return best
 end
@@ -624,7 +631,8 @@ function Bridge.loadCharacter(a)
 	if char.level then build.characterLevel = char.level; build.characterLevelAutoMode = false end
 	recalc()
 	-- choose main skill by DPS
-	local dps, minions, skills = {}, 0, 0
+	Army.solo = true
+	local dps, minions, skills, own, theirs, many = {}, 0, 0, 0, 0, 0
 	for i, g in ipairs(build.skillsTab.socketGroupList) do
 		if g.enabled ~= false and not g.source and g.gemList and g.gemList[1] then
 			build.mainSocketGroup = i
@@ -632,12 +640,17 @@ function Bridge.loadCharacter(a)
 			local o = quick()
 			local d = (o.FullDPS and o.FullDPS > 0 and o.FullDPS) or o.CombinedDPS or o.TotalDPS or 0
 			dps[#dps + 1] = { i = i, dps = d, minion = o.MinionDPS }
+			if d == d then
+				if not o.MinionDPS then own = math.max(own, d)
+				else theirs = math.max(theirs, d); if o.MinionRoom then many = math.max(many, d) end end
+			end
 			if d > 0 then skills, minions = skills + 1, minions + (o.MinionDPS and 1 or 0) end
 		end
 	end
-	-- One minion's damage says little next to an attack's, and helpers can have long cooldowns. A character whose damaging skills
-	-- are mostly minions plays with those; for anyone else a minion is something on the side.
-	local weight = minions * 2 >= skills and 10 or 0.1
+	Army.solo = false
+	-- Minions are often helpers, with long cooldowns or a command to wait for. A character whose damaging skills are mostly minions
+	-- plays with those; for anyone else it takes a crowd that does clearly more than the character's own best skill.
+	local weight = (minions * 2 >= skills and theirs * 2 or many * 0.5) >= own and 1e6 or 1e-6
 	local best, bestDps = build.mainSocketGroup, -1
 	for _, s in ipairs(dps) do
 		local d = s.dps * (s.minion and weight or 1)
@@ -713,12 +726,13 @@ function Bridge.combat()
 		end
 	end
 	local types = {}
+	local hits = out.Army and out.Minion or out -- who does the damage
 	for _, t in ipairs({ "Physical", "Fire", "Cold", "Lightning", "Chaos" }) do
-		local v = out[t .. "StoredCombinedAvg"]
+		local v = hits[t .. "StoredCombinedAvg"]
 		if finite(v) then types[t] = v end
 	end
 	local ail = {}
-	for _, k in ipairs(AILMENT_KEYS) do if finite(out[k]) then ail[k] = out[k] end end
+	for _, k in ipairs(AILMENT_KEYS) do if finite(hits[k]) then ail[k] = hits[k] end end
 	local f = {}
 	for _, k in ipairs({ "attack", "spell", "projectile", "melee", "area", "hit", "duration", "totem", "trap", "mine", "minion", "brand" }) do f[k] = flags[k] and true or false end
 	return {
@@ -1142,6 +1156,22 @@ function Bridge.evalPlan(a)
 	end
 	local function wear(slot, id, undo)
 		local prev = slot.selItemId
+		-- the skills the old item came with go with it (PoB only tidies its skill groups in a full calculation)
+		local old, brings = itemsTab.items[prev], {}
+		for _, s in ipairs(itemsTab.items[id] and itemsTab.items[id].grantedSkills or {}) do brings[s.skillId] = s.level or true end
+		for i, g in ipairs(st.socketGroupList) do
+			local gem = g.gemList[1]
+			local new = gem and brings[gem.skillId]
+			if not old or not g.sourceItem or g.slot ~= slot.slotName or g.enabled == false or not gem then
+			elseif type(new) == "number" then -- the new one has it too, at its own level
+				local level, from = gem.level, gem.sourceLevel
+				undo[#undo + 1] = function() gem.level, gem.sourceLevel = level, from end
+				gem.level, gem.sourceLevel = new, from and new
+			elseif not new and i ~= build.mainSocketGroup then
+				undo[#undo + 1] = function() g.enabled = true end
+				g.enabled = false
+			end
+		end
 		undo[#undo + 1] = function() slot:SetSelItemId(prev) end
 		slot:SetSelItemId(id)
 	end
@@ -1246,7 +1276,25 @@ function Bridge.applyPlan(case)
 	for slotName, raw in pairs(case.items or {}) do
 		if raw ~= "" then items[slotName] = raw else build.itemsTab.slots[slotName]:SetSelItemId(0) end
 	end
-	return Bridge.equip({ items = items })
+	local had = {}
+	for _, g in ipairs(st.socketGroupList) do
+		had[g] = true
+		if g.source and g.gemList[1] and g.gemList[1].skillId then had[g.gemList[1].skillId] = g end
+	end
+	Army.carryingOut = true
+	local ok, res = pcall(Bridge.equip, { items = items })
+	-- a buff that comes with a new item isn't in evalPlan's numbers: you turn it on yourself, if you have the spirit
+	for _, g in ipairs(ok and st.socketGroupList or {}) do
+		local e = g.gemList[1] and g.gemList[1].skillId and data.skills[g.gemList[1].skillId]
+		local before = e and had[g.gemList[1].skillId]
+		if had[g] or not g.source or not e then
+		elseif before then g.armyPart, g.armyDps, g.armyFit = before.armyPart, before.armyDps, before.armyFit
+		elseif e.skillTypes[SkillType.HasReservation] then g.enabled = false end
+	end
+	if ok then recalc(); res.stats = pick(build.calcsTab.mainOutput) end
+	Army.carryingOut = false
+	if not ok then error(res, 0) end
+	return res
 end
 
 -- The part of the passive tree the character can reach within `maxDist` points, plus what is allocated (for connectivity).

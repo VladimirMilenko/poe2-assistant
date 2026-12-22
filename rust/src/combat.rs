@@ -182,14 +182,18 @@ pub fn probe_lines(c: &CombatProfile, stats: &Stats) -> Vec<String> {
             l.push(s)
         }
     };
-    for e in &els {
+    // (minions hit with their own damage and crits: what makes you hit harder does nothing for them)
+    let own = stats.get("MinionDPS").is_none();
+    for e in els.iter().filter(|_| own) {
         add(format!("25% increased {e} Damage"));
     }
-    if els.iter().any(|e| *e != "Physical" && *e != "Chaos") {
+    if own && els.iter().any(|e| *e != "Physical" && *e != "Chaos") {
         add("25% increased Elemental Damage".into());
     }
-    add("30% increased Critical Hit Chance".into());
-    add("20% increased Critical Damage Bonus".into());
+    if own {
+        add("30% increased Critical Hit Chance".into());
+        add("20% increased Critical Damage Bonus".into());
+    }
     if c.flag("attack") {
         add("10% increased Attack Speed".into());
         add("+100 to Accuracy Rating".into());
@@ -227,8 +231,7 @@ pub fn probe_lines(c: &CombatProfile, stats: &Stats) -> Vec<String> {
         add("20% increased Area of Effect".into());
     }
     if c.flag("minion") {
-        add("Minions deal 25% increased Damage".into());
-        add("+1 to Level of all Minion Skills".into());
+        crate::army::probe_lines().into_iter().for_each(|x| add(x.into()));
     }
     add("+50 to maximum Life".into());
     if stats.g("EnergyShield") > 20.0 {
@@ -256,7 +259,7 @@ pub fn probe_weights(lines: &[String], res: &Probes, gd: Option<&GameData>, leve
             continue; // resistances are handled by the capped-resistance model
         }
         let Some(r) = res.lines.get(i) else { continue };
-        let v = value_of(r, &res.base);
+        let v = value_of(r, &res.base) + crate::army::room(r, &res.base);
         let tv = if t.value != 0.0 { t.value } else { 1.0 };
         let rf = gd.and_then(|g| g.max_at(&t.key, None, level).or_else(|| g.max_at(&t.key, None, 100.0))).unwrap_or(tv);
         let u = v.max(0.0) * (rf / tv);

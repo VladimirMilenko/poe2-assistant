@@ -264,6 +264,7 @@ fn engine_id() -> String {
     let mut h = sha1::Sha1::new();
     h.update(crate::pob::BOOT_LUA);
     h.update(crate::pob::BRIDGE_LUA);
+    h.update(crate::pob::ARMY_LUA);
     format!("{}|{}|{}|{}", crate::paths::pob_version().unwrap_or_default(), crate::paths::pob_commit().unwrap_or_default(), hex::encode(&h.finalize()[..8]), env!("CARGO_PKG_VERSION"))
 }
 

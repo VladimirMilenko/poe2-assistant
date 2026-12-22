@@ -6,6 +6,7 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod account;
+mod army;
 mod ai;
 mod assess;
 mod art;
@@ -21,6 +22,7 @@ mod filter;
 mod journey;
 mod logfile;
 mod trade;
+mod travel;
 mod update;
 mod brain;
 mod engine;
@@ -342,6 +344,7 @@ mod selftest {
         }
         if std::env::args().any(|x| x == "--regress") {
             fails += regress(&s, &a, std::env::args().any(|x| x == "--update"));
+            fails += crate::army::regress(&s, std::env::args().any(|x| x == "--update"));
         }
         if fails > 0 {
             println!("SELFTEST FAILED ({fails}) in {} ms", t0.elapsed().as_millis());

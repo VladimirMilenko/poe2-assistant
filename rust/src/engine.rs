@@ -1321,12 +1321,20 @@ pub fn rare_text(base: &BaseInfo, affixes: &[&Affix], level: f64) -> String {
     let mut l = vec!["Rarity: RARE".to_string(), "Realistic Rare".into(), base.n.clone(), format!("Item Level: {}", level.max(1.0) as i64)];
     if !base.imp.is_empty() {
         l.push("Implicits: 1".into());
-        l.push(format!("{{range:0.5}}{}", base.imp));
+        l.push(format!("{{range:{}}}{}", implicit_roll(&base.imp, level), base.imp));
     }
     for a in affixes {
         l.extend(a.text.split(" / ").map(|t| format!("{{range:0.7}}{t}")));
     }
     l.join("\n")
+}
+/// An implicit rolls in the middle; a skill that comes with an item is about as high as the level lets it be.
+fn implicit_roll(imp: &str, level: f64) -> f64 {
+    const NEEDS: [f64; 19] = [3.0, 6.0, 10.0, 14.0, 18.0, 22.0, 26.0, 31.0, 36.0, 41.0, 46.0, 52.0, 58.0, 64.0, 66.0, 72.0, 78.0, 84.0, 90.0];
+    if !imp.starts_with("Grants Skill: Level (1-20)") {
+        return 0.5;
+    }
+    (NEEDS.iter().filter(|n| **n <= level).count() as f64 / 19.0 * 1000.0).round() / 1000.0
 }
 pub fn ideal_text(i: &IdealItem, level: f64) -> String {
     rare_text(&i.base, &i.affixes.iter().collect::<Vec<_>>(), level)
@@ -1578,6 +1586,12 @@ mod tests {
         // what does nothing is left out, but something is always asked for
         assert_eq!(best_stats(&[0.1, 0.0, 0.3, 0.001], &[true, false, false, false]), (vec![2, 0], None));
         assert_eq!(best_stats(&[0.0, 0.0], &[true, false]), (vec![0], None));
+    }
+    #[test]
+    fn granted_skills_follow_the_level() {
+        assert_eq!(implicit_roll("(20-30)% increased Spirit", 40.0), 0.5);
+        let at = |l: f64| 1.0 + 19.0 * implicit_roll("Grants Skill: Level (1-20) Skeletal Warrior Minion", l);
+        assert_eq!([at(1.0).round(), at(40.0).round(), at(90.0).round()], [1.0, 10.0, 20.0]);
     }
     #[test]
     fn templates() {

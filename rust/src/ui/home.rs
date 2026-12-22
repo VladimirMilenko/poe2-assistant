@@ -190,7 +190,10 @@ impl MainView {
         // the thought, and the list behind it
         let (head, now_list, later) = match &plan {
             Some(p) => {
-                let (says_, note) = headline(p);
+                let (says_, mut note) = headline(p);
+                if let Some(s) = crate::army::sentence(&a.you().state.army).filter(|_| says_.iter().any(|x| x.0.contains("damage"))) {
+                    note = format!("{note} {s}");
+                }
                 let (free, later): (Vec<&Step>, Vec<&Step>) = p.steps.iter().partition(|s| s.cost == Cost::Free);
                 let (free, later) = if free.is_empty() { (later, vec![]) } else { (free, later) };
                 (page_head(says(&says_), note), free.into_iter().map(|s| Todo::from_step(s, &a)).collect::<Vec<_>>(), later.into_iter().map(|s| Todo::from_step(s, &a)).collect::<Vec<_>>())
@@ -297,7 +300,7 @@ impl MainView {
         let said = plan.map_or(false, |p| headline(p).0.iter().any(|x| x.0.contains("damage")));
         let n = |x: f64| fmt_num(Some(x), 0);
         let nums = [
-            (!said).then(|| figure(n(dps_of(st)), "damage per second", INK)),
+            (!said).then(|| figure(n(dps_of(st)), crate::army::from_words(&a.you().state.army).map_or("damage per second".to_string(), |w| format!("damage per second {w}")), INK)),
             Some(figure(n(st.get("Life").unwrap_or(0.0)), "life", INK)),
             st.get("EnergyShield").filter(|e| *e >= 1.0).map(|e| figure(n(e), "energy shield", INK)),
             Some(figure(n(ehp_of(st)), "tankiness", INK)),

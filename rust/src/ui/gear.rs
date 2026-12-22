@@ -50,10 +50,17 @@ pub fn loss_block(l: &crate::uniqueloss::Loss, worn: &[(String, String)]) -> Div
 fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool) -> Div {
     let who = if b.seller.is_empty() { "the seller".to_string() } else { b.seller.clone() };
     let act = |k: &str, t: &'static str| quiet(SharedString::from(format!("{id}-{k}")), t).h(px(32.)).px(px(S12));
-    let main = if let Some(t) = b.hideout_token.clone().filter(|_| session) {
-        act("go", "Travel").tooltip(format!("Travel to {who}'s hideout now. You need to be in the game.")).on_click(on(store, move |s, cx| s.use_trade_token(t.clone(), true, cx)))
-    } else if let Some(t) = b.whisper_token.clone().filter(|_| session) {
-        act("ws", "Whisper").tooltip(format!("The game sends the message to {who} for you. You need to be in the game.")).on_click(on(store, move |s, cx| s.use_trade_token(t.clone(), false, cx)))
+    let url = b.seller_url.clone();
+    let main = if let Some(p) = crate::travel::Press::of(b).filter(|_| session) {
+        let (name, tip) = match p.act {
+            crate::travel::Act::Travel if b.again => ("Go anyway", format!("Others want this one too. Travel to {who}'s hideout all the same.")),
+            crate::travel::Act::Travel => ("Travel", format!("Travel to {who}'s hideout now. You need to be in the game.")),
+            crate::travel::Act::Whisper => ("Whisper", format!("The game sends the message to {who} for you. You need to be in the game.")),
+        };
+        act("go", name).tooltip(tip).on_click(on(store, move |s, cx| s.press_seller(p.clone(), cx)))
+    } else if b.whisper.is_empty() {
+        // sold for a fixed price: there's no message to copy, only the site's own button
+        return row().flex_none().child(act("op", "Open").tooltip("Opens it on the trade site. Press Travel to Hideout there. With your trade site session in Setup, one click here takes you to the seller.").on_click(move |_, _, cx| cx.open_url(&url)));
     } else {
         let whisper = b.whisper.clone();
         act("wh", "Copy message")
@@ -64,7 +71,6 @@ fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool) -> Di
                 s.toast("Copied. Paste it in the game's chat.", Tone::Gray, cx);
             }))
     };
-    let url = b.seller_url.clone();
     row().flex_none().gap(px(S4)).child(main).child(site_button(format!("{id}-site"), "Open this listing on the trade site", url))
 }
 /// Small icon button that opens a web page.
@@ -74,10 +80,15 @@ fn site_button(id: String, tip: &'static str, url: String) -> Button {
 
 /// Said once above results: what the button next to each one does.
 fn how_to_buy(buys: &[Buy], session: bool) -> &'static str {
-    if session && buys.iter().any(|b| b.hideout_token.is_some()) {
+    if session && buys.iter().any(|b| b.fee.is_some()) && buys.iter().all(|b| b.hideout_token.is_none()) {
+        // the site shows its buttons to everyone who's signed in
+        "Your trade site sign-in has probably ended, so Travel isn't offered. Paste a new one in Setup, Trade in one click."
+    } else if session && buys.iter().any(|b| b.hideout_token.is_some()) {
         "Travel takes you to the seller. You need to be in the game."
     } else if session && buys.iter().any(|b| b.whisper_token.is_some()) {
         "Whisper has the game write to the seller. You need to be in the game."
+    } else if buys.iter().all(|b| b.whisper.is_empty()) {
+        "These are bought without talking to the seller. Open one on the trade site and press Travel to Hideout there."
     } else {
         "Copy the message and paste it in the game's chat. The seller invites you."
     }

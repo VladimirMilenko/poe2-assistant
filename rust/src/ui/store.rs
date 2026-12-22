@@ -140,6 +140,8 @@ pub struct Store {
     pub bulk_busy: bool,
     pub shop: Option<Result<crate::shop::ShopPlan, String>>,
     pub shop_busy: bool,
+    /// the trade site is doing what a seller's button asked for
+    seller_busy: bool,
     /// per-slot "Find upgrades": results by slot, and the slot being searched
     pub slot_finds: std::collections::HashMap<String, Result<crate::shop::SlotFind, String>>,
     pub slot_busy: Option<String>,
@@ -262,6 +264,7 @@ impl Store {
             bulk_busy: false,
             shop: None,
             shop_busy: false,
+            seller_busy: false,
             slot_finds: Default::default(),
             slot_busy: None,
             shop_auto_at: None,
@@ -1031,17 +1034,30 @@ impl Store {
         cx.notify();
     }
     /// Whisper the seller (the game sends it) or travel to their hideout, through the trade site.
-    pub fn use_trade_token(&mut self, token: String, travel: bool, cx: &mut Context<Self>) {
+    pub fn press_seller(&mut self, press: crate::travel::Press, cx: &mut Context<Self>) {
+        use crate::travel::Said;
         if offline() {
             return;
         }
-        let rx = bg(move || crate::trade::use_token(&token));
+        // one at a time: a second click while the site thinks would be a second request
+        if std::mem::replace(&mut self.seller_busy, true) {
+            return;
+        }
+        let rx = bg(move || (crate::travel::press(&press), press));
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await;
-            let _ = this.update(cx, |s, cx| match r {
-                Ok(Ok(())) => s.toast(if travel { "On the way to the seller's hideout." } else { "Message sent to the seller." }, Tone::Green, cx),
-                Ok(Err(e)) => s.toast(format!("{e:#}"), Tone::Red, cx),
-                Err(_) => {}
+            let _ = this.update(cx, |s, cx| {
+                s.seller_busy = false;
+                let Ok((r, press)) = r else { return };
+                let demand = r == Ok(Said::InDemand);
+                let finds = s.slot_finds.values_mut().flatten().flat_map(|f| &mut f.buys);
+                let plan = s.shop.iter_mut().flatten().flat_map(|p| p.best.iter_mut().chain(&mut p.pick));
+                finds.chain(plan).filter(|b| b.listing == press.listing).for_each(|b| b.again = demand);
+                match r {
+                    Ok(said) => s.toast(crate::travel::words(&press, &said), if said == Said::Done { Tone::Green } else if demand { Tone::Orange } else { Tone::Red }, cx),
+                    Err(why) => s.toast(why, Tone::Red, cx),
+                }
+                cx.notify();
             });
         })
         .detach();

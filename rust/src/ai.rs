@@ -307,6 +307,10 @@ pub fn analysis_context(a: &Analysis) -> String {
     let you = a.you();
     l.push(format!("# Character: {} level {}, main skill {}", you.state.who(), you.state.level, you.state.main_skill.clone().unwrap_or("?".into())));
     l.push(format!("Stats (PoB): {}", stat_line(&you.state.stats)));
+    if let Some(t) = crate::army::explain(&you.state.army) {
+        let each = you.state.army.iter().map(|m| format!("{:.0} x {} ({:.0} DPS each)", m.count, m.name, m.each)).collect::<Vec<_>>().join(", ");
+        l.push(format!("DPS counts all minions together: {each}. {t}"));
+    }
     l.push(format!(
         "Skill groups: {}",
         you.details

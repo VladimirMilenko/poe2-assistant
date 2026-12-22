@@ -101,7 +101,7 @@ It's one `.exe`, with no Node, browser or Electron.
 **Shopping list (Gear).**
 - Pick a budget (Exalted Orbs). For each slot, highest build priority first, it searches the trade site for the slot's realistic rare that you can wear now, at most your budget.
 - The cheapest listings are tried on your character with Path of Building, and the buys are ranked by gain per Exalted Orb. A greedy pick fills the budget (one item per slot).
-- *Whisper* copies the seller message, to paste in the game chat.
+- *Copy message* copies the seller message, to paste in the game chat. With your trade site session (Setup, *Trade in one click*), *Travel* takes your character to the seller's hideout and *Whisper* has the game write to the seller: the same requests the trade site's own buttons send, one per click. What the site answered is in the log file.
 - Requests are paced by the limits the trade site reports in its headers, so a long search never trips a lockout.
 
 **Uniques worth getting (Gear).**
@@ -177,6 +177,16 @@ The **Combat** tab (and every number in the app) is based on a realistic fight, 
   - The assistant switches a situation on when your build causes it in that kind of fight. For example, freeze is on for normal monsters but not bosses, because PoB shows ~96% freeze build-up per hit vs ~3% on bosses.
   - It shows what each situation is worth, and you can flip any of them.
 - **What helps you most:** PoB adds one typical roll of each relevant stat to your character and measures the change. The gear suggestions and vendor searches use these measured values instead of generic weights.
+
+### Minion builds
+
+Path of Building calculates one minion. When your main skill is a minion skill, the app counts them all (`pob-bridge/army.lua`):
+
+- **Reserved one by one** (skeletons, spectres): the number in your PoB file if you set one there; otherwise one of each kind, and as many more of your main minion as the spirit left over pays for. The account API doesn't say how many you summoned.
+- **With a limit** (zombies, raging spirits, bone constructs, wolf packs): the limit, or fewer if they run out sooner than you can make them. Minions made from corpses only count on bosses when they are your main skill.
+- **Companions and other single minions:** one.
+- Other minion skills with at least a tenth of the damage are added up the way PoB's Full DPS does it.
+- Every hypothetical counts again, so spirit, reservation efficiency, limits and gem levels are worth what they really add. Pages say "about" when the number is assumed.
 
 ## In-game overlay
 

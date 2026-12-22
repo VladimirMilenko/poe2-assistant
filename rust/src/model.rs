@@ -296,6 +296,9 @@ pub struct PobState {
     pub main_skill: Option<String>,
     #[serde(default)]
     pub stats: Stats,
+    /// the minions whose damage `stats` counts, when the main skill is a minion skill
+    #[serde(default, deserialize_with = "de_vec")]
+    pub army: Vec<crate::army::Minions>,
     #[serde(default, deserialize_with = "de_opt_num")]
     pub points_used: Option<f64>,
     #[serde(default, deserialize_with = "de_vec")]

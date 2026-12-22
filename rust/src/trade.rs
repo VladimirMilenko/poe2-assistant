@@ -10,6 +10,10 @@ use crate::engine::templ;
 use crate::model::EngineSlot;
 use crate::paths;
 
+/// Which listings count: "Instant Buyout and In Person", as the trade site calls it. ("online" is in person only: nothing on it
+/// has a Travel to Hideout button.)
+pub const LISTED: &str = "available";
+
 const STATS_URL: &str = "https://www.pathofexile.com/api/trade2/data/stats";
 
 fn cache_file() -> std::path::PathBuf {
@@ -129,7 +133,7 @@ pub fn slot_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) 
     let need = if filters.is_empty() { 0 } else { (filters.len() / 2).max(1) };
     let mut query = json!({
         "query": {
-            "status": { "option": "online" },
+            "status": { "option": LISTED },
             "filters": {
                 "type_filters": { "filters": type_filters },
                 "req_filters": { "filters": { "lvl": { "max": level.max(1.0) as i64 } } },
@@ -310,7 +314,7 @@ pub struct PriceInfo {
 /// Trade query for items like this one: a unique by name; a rare / magic by item category and most of its explicit
 /// mods at 85% of its rolls.
 pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, ids: &HashMap<String, String>) -> (Value, String) {
-    let status = json!({ "option": "online" });
+    let status = json!({ "option": LISTED });
     if item.rarity == "UNIQUE" && !item.name.is_empty() {
         return (json!({ "query": { "status": status, "name": item.name, "type": item.base }, "sort": { "price": "asc" } }), "the same unique".into());
     }
@@ -343,7 +347,7 @@ pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, i
     (q, format!("{need} of its {n} mods at similar rolls"))
 }
 
-fn trade_call(req: ureq::Request) -> ureq::Request {
+pub(crate) fn trade_call(req: ureq::Request) -> ureq::Request {
     let req = req.set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(20));
     // logged in: listings carry whisper / travel tokens, and the site allows more (weighted searches, higher limits)
     match crate::config::trade_session() {
@@ -352,45 +356,10 @@ fn trade_call(req: ureq::Request) -> ureq::Request {
     }
 }
 
-/// What the trade site's Whisper / Travel to Hideout buttons do: hand the listing's token back to the site, which then
-/// sends the whisper in game (or takes you to the seller's hideout). Needs your website session.
-pub fn use_token(token: &str) -> Result<()> {
-    if crate::config::trade_session().is_none() {
-        anyhow::bail!("Add your trade site sign-in first, in Setup, Trade in one click.");
-    }
-    let body = json!({ "token": token }).to_string();
-    let r = paced("whisper", || {
-        trade_call(ureq::post("https://www.pathofexile.com/api/trade2/whisper"))
-            .set("Content-Type", "application/json")
-            .set("X-Requested-With", "XMLHttpRequest")
-            .set("Origin", "https://www.pathofexile.com")
-            .send_string(&body)
-    });
-    match r {
-        Ok(resp) => {
-            let v: Value = resp.into_json().unwrap_or(Value::Null);
-            if let Some(e) = v["error"]["message"].as_str() {
-                anyhow::bail!("{e}");
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let m = format!("{e:#}");
-            if m.contains("401") || m.contains("403") {
-                anyhow::bail!("The trade site didn't accept your sign-in. It may have ended: paste a new one in Setup, Trade in one click.");
-            }
-            if m.contains("must be in game") || m.contains("offline") {
-                anyhow::bail!("Log into the game first. The message comes from your character.");
-            }
-            Err(e)
-        }
-    }
-}
-
 /// Pacing for the trade API. Each response says its limits ("X-Rate-Limit-Ip: 5:10:60,15:60:300" = 5 per 10 s,
 /// 15 per 60 s) and how much of them is used, counting the browser too ("X-Rate-Limit-Ip-State: 3:10:0,..").
 /// Before a request we wait until every window has room, so long jobs (shopping list) never hit a lockout.
-mod pace {
+pub(crate) mod pace {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -423,7 +392,7 @@ mod pace {
     fn load() -> HashMap<&'static str, Lane> {
         let mut out = HashMap::new();
         let Ok(v) = std::fs::read_to_string(file()).map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap_or_default()) else { return out };
-        for lane in ["search", "fetch"] {
+        for lane in ["search", "fetch", "whisper"] {
             let j = &v[lane];
             let mut l = Lane::default();
             l.rules = j["rules"].as_array().into_iter().flatten().filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()?))).collect();

@@ -1,0 +1,36 @@
+{
+  "minion-mixed": {
+    "skill": "Fireball",
+    "dps": 220.0,
+    "army": [],
+    "spiritLeft": 126.0
+  },
+  "minion-skeletons": {
+    "skill": "Skeletal Sniper Minion",
+    "dps": 432.0,
+    "army": [
+      "4 Skeletal Sniper (spirit)",
+      "1 Skeletal Arsonist (few)",
+      "2 Skeletal Warrior (few)"
+    ],
+    "spiritLeft": 15.0
+  },
+  "minion-spectres": {
+    "skill": "Spectre: Vaal Guard",
+    "dps": 253.0,
+    "army": [
+      "3 Vaal Guard (spirit)",
+      "2 Skeletal Warrior (few)"
+    ],
+    "spiritLeft": 30.0
+  },
+  "minion-zombies": {
+    "skill": "Raise Zombie",
+    "dps": 399.0,
+    "army": [
+      "10 Raised Zombie (limit)",
+      "2 Skeletal Warrior (few)"
+    ],
+    "spiritLeft": 189.0
+  }
+}
