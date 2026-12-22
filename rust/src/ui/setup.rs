@@ -165,7 +165,7 @@ impl MainView {
     /// Settings that matter during play.
     fn playing(&self, s: &Store, store: &Entity<Store>, me: &Entity<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = vec![
-            switch_row("setup-watch", "Check what I copy in the game", Some("Press Ctrl+C on any item and the answer shows over the game. Ctrl+Shift+X asks again.".into()), s.st.watch, store, |s, cx| {
+            switch_row("setup-watch", "Check what I copy in the game", Some("Press Ctrl+C on any item for an answer over the game. Ctrl+Shift+X asks again.".into()), s.st.watch, store, |s, cx| {
                 let v = !s.st.watch;
                 s.set_watch(v, cx)
             })
@@ -291,7 +291,10 @@ impl MainView {
                         press_row(SharedString::from(format!("pf-{}", p.name)))
                             .child(col().gap(px(0.)).flex_1().child(body(p.name.clone())).children(p.character.clone().filter(|_| p.use_account).map(label)))
                             .when(on_, |r| r.child(icon(Ico::Check, 16., c(SOFT))))
-                            .child(link(SharedString::from(format!("pfx-{}", p.name)), "Forget").on_click(on(store, move |s, cx| s.delete_profile(&n2, cx))))
+                            .child(link(SharedString::from(format!("pfx-{}", p.name)), "Forget").on_click(on(store, move |s, cx| {
+                                cx.stop_propagation(); // not a click on the row, which switches to it
+                                s.delete_profile(&n2, cx)
+                            })))
                             .on_click(on(store, move |s, cx| s.switch_profile(&n, cx)))
                     })))
                 })

@@ -22,7 +22,8 @@ struct Cam {
     cx: f32,
     cy: f32,
     bounds: Option<Bounds<Pixels>>,
-    fitted: bool,
+    /// you (or a "show me") chose the view; until then the whole tree is kept in view, whatever the window's size
+    chosen: bool,
 }
 
 pub struct TreeView {
@@ -224,7 +225,7 @@ impl Render for TreeView {
                     cam.cy = (y0 + y1) / 2.0;
                     let fit = (f32::from(b.size.width) / (x1 - x0 + 1200.0)).min(f32::from(b.size.height) / (y1 - y0 + 1200.0));
                     cam.zoom = fit.clamp(0.05, 0.4);
-                    cam.fitted = true;
+                    cam.chosen = true;
                     self.pending_fit = false;
                 }
             }
@@ -235,7 +236,7 @@ impl Render for TreeView {
                 cam.cx = n.x as f32;
                 cam.cy = n.y as f32;
                 cam.zoom = cam.zoom.max(0.32);
-                cam.fitted = true;
+                cam.chosen = true;
             }
         }
         let cam = self.cam.clone();
@@ -250,7 +251,7 @@ impl Render for TreeView {
                 move |b, _, _| {
                     let mut cam = cam.borrow_mut();
                     cam.bounds = Some(b);
-                    if !cam.fitted {
+                    if !cam.chosen {
                         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
                         for n in tree.nodes.iter().filter(|n| n.a.is_none()) {
                             x0 = x0.min(n.x);
@@ -262,7 +263,6 @@ impl Render for TreeView {
                             cam.cx = ((x0 + x1) / 2.0) as f32;
                             cam.cy = ((y0 + y1) / 2.0) as f32;
                             cam.zoom = (f32::from(b.size.width) / (x1 - x0) as f32).min(f32::from(b.size.height) / (y1 - y0) as f32) * 0.95;
-                            cam.fitted = true;
                         }
                     }
                 }
@@ -391,8 +391,13 @@ impl Render for TreeView {
                             },
                             k => c(tone_hex_of(k)),
                         };
-                        window.paint_quad(fill(disc(r), fillc).corner_radii(px(r)));
-                        if big && r >= 3.0 && (cls != Cls::Other || z >= 0.08) {
+                        if r >= 8.0 {
+                            // close up, a passive without a picture (a jewel socket) is an empty ring
+                            window.paint_quad(quad(disc(r), px(r), c(BG), px((r * 0.13).clamp(1.0, 3.5)), ring_col, BorderStyle::Solid));
+                        } else {
+                            window.paint_quad(fill(disc(r), fillc).corner_radii(px(r)));
+                        }
+                        if big && r >= 3.0 && r < 8.0 && (cls != Cls::Other || z >= 0.08) {
                             window.paint_quad(quad(disc(r + 1.5), px(r + 1.5), transparent_black(), px(1.0), ring_col, BorderStyle::Solid));
                         }
                     }
@@ -412,15 +417,19 @@ impl Render for TreeView {
             let cam = self.cam.borrow();
             let b = cam.bounds?;
             let p = self.hover.map(|h| h.1).unwrap_or_else(|| Self::to_screen(&cam, &b, n.x, n.y));
-            let lx = (p.x - b.origin.x + px(14.)).min(b.size.width - px(336.)).max(px(S16));
-            let ly = (p.y - b.origin.y + px(14.)).min(b.size.height - px(160.)).max(px(4.));
+            // the label goes to the side of the passive that has room, and never over it
+            let (x, y) = (p.x - b.origin.x, p.y - b.origin.y);
+            let wide = px(320.).min(b.size.width - px(2. * S16));
+            let left = (x + px(20.)).min(b.size.width - wide - px(S16)).max(px(S16));
+            let above = y > b.size.height * 0.5;
             Some(
                 col()
                     .gap(px(S4))
                     .absolute()
-                    .left(lx)
-                    .top(ly)
-                    .w(px(320.))
+                    .left(left)
+                    .when(above, |d| d.bottom(b.size.height - y + px(20.)))
+                    .when(!above, |d| d.top(y + px(20.)))
+                    .w(wide)
                     .px(px(S16))
                     .py(px(S12))
                     .rounded(px(R_CTRL))
@@ -449,6 +458,7 @@ impl Render for TreeView {
                 let wx = cam.cx + f32::from(ev.position.x - o.x) / cam.zoom;
                 let wy = cam.cy + f32::from(ev.position.y - o.y) / cam.zoom;
                 cam.zoom = nz;
+                cam.chosen = true;
                 cam.cx = wx - f32::from(ev.position.x - o.x) / nz;
                 cam.cy = wy - f32::from(ev.position.y - o.y) / nz;
                 drop(cam);
@@ -484,6 +494,7 @@ impl Render for TreeView {
                             *moved = true;
                         }
                         let mut cam = this.cam.borrow_mut();
+                        cam.chosen = true;
                         cam.cx = *cx0 - dx / cam.zoom;
                         cam.cy = *cy0 - dy / cam.zoom;
                         drop(cam);
@@ -516,8 +527,19 @@ impl MainView {
         let s = self.store.read(cx);
         let tree: AnyElement = if s.tree.is_some() { self.tree_view.clone().into_any_element() } else { div().size_full().flex().items_center().justify_center().child(working("Drawing the tree")).into_any_element() };
         let key = |hex: u32, t: &'static str| row().flex_none().gap(px(6.)).child(div().size(px(8.)).rounded_full().bg(c(hex))).child(label(t));
-        let legend = row().flex_wrap().gap_x(px(S16)).gap_y(px(S4)).absolute().bottom(px(S16)).left(px(S16)).right(px(S16)).child(key(INK, "yours")).child(key(GOOD, "take next")).child(key(tone_hex_of(Cls::Plan), "later in the build")).child(key(WARN, "give back"));
-        let canvas_ = div().relative().overflow_hidden().child(tree).child(legend);
+        let back = !refund_plan(&a).0.is_empty();
+        let legend = row()
+            .flex_none()
+            .flex_wrap()
+            .gap_x(px(S16))
+            .gap_y(px(S4))
+            .px(px(S16))
+            .py(px(S16))
+            .child(key(INK, "yours"))
+            .child(key(GOOD, "take next"))
+            .when(a.divergence.is_some(), |r| r.child(key(tone_hex_of(Cls::Plan), "later in the build")))
+            .when(back, |r| r.child(key(WARN, "give back")));
+        let canvas_ = div().flex().flex_col().overflow_hidden().child(div().flex_1().min_h_0().w_full().overflow_hidden().child(tree)).child(legend);
         let side = self.tree_side(s, &a, &me);
         // beside the tree when there is room, under it when there isn't
         if f32::from(window.viewport_size().width) >= 1080.0 {
@@ -565,7 +587,8 @@ impl MainView {
             );
         } else if let Some((id, name, n, d, path)) = wins.first().cloned() {
             let tv = tv.clone();
-            let ids = if path.is_empty() { vec![id] } else { path };
+            // the goal last: it's the one that gets the label
+            let ids: Vec<i64> = path.into_iter().filter(|x| *x != id).chain([id]).collect();
             out = out.child(
                 col()
                     .gap(px(S12))

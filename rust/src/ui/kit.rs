@@ -386,10 +386,8 @@ impl Render for TipView {
 
 // ───────── icons and pictures ─────────
 gpui_kit::assets::icon_assets!(pub AppIcons, [
-    House, ScanSearch, Shield, Gem, Waypoints, Swords, Map, MessageCircle, ChartColumn, Settings, Skull, Heart, Zap, RefreshCw,
-    Eye, EyeOff, Gauge, Sparkles, Crosshair, Footprints, TrendingUp, CircleAlert, CircleCheck, ArrowRight, Hammer, ShoppingCart, Flame,
-    HardHat, Shirt, Hand, Ribbon, CircleDot, FlaskConical, Crown, Star, Hexagon, Diamond, Backpack, Clock, Coins, ExternalLink,
-    Timer, Trophy, ArrowLeftRight, Download, Power, Monitor, ClipboardCopy, FolderOpen, Users, RotateCcw, Send, DoorOpen, ChevronDown, ChevronUp, Check
+    Shield, Gem, Swords, RefreshCw, Sparkles, Footprints, ArrowRight, HardHat, Shirt, Hand, Ribbon, CircleDot,
+    FlaskConical, Star, Hexagon, Diamond, ExternalLink, ArrowLeftRight, ChevronDown, ChevronUp, Check
 ]);
 pub use gpui_kit::assets::IconName as Ico;
 /// A Lucide icon at `size` px in `color`.

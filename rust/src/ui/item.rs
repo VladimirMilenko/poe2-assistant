@@ -32,10 +32,10 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
     let a = |word, ink, line: String, wear| Answer { word, ink, line, wear };
     match v.kind {
         VerdictKind::BigUpgrade | VerdictKind::Upgrade => {
-            let line = match (&worn, v.kind) {
-                (None, _) => format!("Nothing in your {slot} slot yet."),
-                (Some(w), VerdictKind::BigUpgrade) => format!("Much better than {w}."),
-                (Some(w), _) => format!("Better than {w}."),
+            let line = match &worn {
+                None => format!("Nothing in your {slot} slot yet."),
+                Some(w) if v.delta.value >= 0.25 => format!("Much better than {w}."),
+                Some(w) => format!("Better than {w}."),
             };
             return a("Wear it", GOOD, line, true);
         }

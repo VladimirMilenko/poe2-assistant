@@ -124,13 +124,13 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             if let (Some(a), Some(b)) = (s.analysis.as_mut().map(Arc::make_mut), s.brain.as_mut().map(Arc::make_mut)) {
                 let yours = a.you().details.node_ids.clone();
                 if let Some(dv) = a.divergence.as_mut() {
-                    let path = dv.missing_nodes.iter().find(|n| n.node.name == "Full Salvo").and_then(|n| n.path_ids.clone()).unwrap_or_default();
+                    let path = dv.missing_nodes.iter().find(|n| n.node.name == "Full Salvo").and_then(|n| n.path_ids.clone()).unwrap_or_default().into_iter().rev().collect::<Vec<_>>();
                     for st in b.steps.iter_mut().filter(|x| x.id == "points") {
                         st.nodes = path.clone();
                     }
                     if let Some(r) = dv.refunds.as_mut() {
                         for (i, (name, connector)) in [("Mana Regeneration", false), ("Heavy Buffer", false), ("Attribute", true)].into_iter().enumerate() {
-                            let id = yours[yours.len() / 2 + i * 3];
+                            let id = *yours.iter().filter(|y| !crate::journey::QUEST_NODES.iter().any(|q| q.0 == **y)).nth(6 + i * 3).unwrap_or(&yours[0]);
                             let mut without = r.base.clone();
                             if i == 1 {
                                 let e = without.g("TotalEHP");

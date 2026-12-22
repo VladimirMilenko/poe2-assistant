@@ -117,17 +117,6 @@ pub enum Tone {
     Gold,
     Violet,
 }
-pub fn impact_level(v: f64) -> (&'static str, Tone) {
-    if v >= 0.25 {
-        ("Huge", Tone::Red)
-    } else if v >= 0.1 {
-        ("Big", Tone::Orange)
-    } else if v >= 0.03 {
-        ("Medium", Tone::Yellow)
-    } else {
-        ("Small", Tone::Gray)
-    }
-}
 /// Gear rating = how much a typical level-appropriate rare would improve on it (PoB-measured).
 pub fn gear_rating(upgrade: Option<f64>, has_item: bool) -> (&'static str, Tone) {
     if !has_item {
@@ -234,17 +223,6 @@ impl VerdictKind {
     }
     pub fn is_upgrade(self) -> bool {
         matches!(self, VerdictKind::BigUpgrade | VerdictKind::Upgrade)
-    }
-    /// (title, colour, arrow)
-    pub fn text(self, slot: &str, req_level: f64) -> (String, Tone, &'static str) {
-        match self {
-            VerdictKind::BigUpgrade => ("Equip it — big upgrade".into(), Tone::Teal, "▲"),
-            VerdictKind::Upgrade => ("Equip it".into(), Tone::Green, "▲"),
-            VerdictKind::Sidegrade => ("About the same — your call".into(), Tone::Yellow, "="),
-            VerdictKind::Downgrade => ("Skip it".into(), Tone::Red, "▼"),
-            VerdictKind::KeepForLater => (format!("Keep it — usable at level {req_level}"), Tone::Blue, "◷"),
-            VerdictKind::CantUse => (format!("Can't use it in {slot}"), Tone::Gray, "▼"),
-        }
     }
 }
 #[derive(Clone)]
@@ -740,19 +718,6 @@ pub fn glossary(key: &str) -> Option<&'static str> {
         "attr" => "Gear and gems need Strength/Dexterity/Intelligence. Below the requirement, they don't work properly.",
         _ => return None,
     })
-}
-
-/// Gear rating per slot that has an item or a suggestion.
-pub fn ratings(a: &Analysis) -> Vec<(String, &'static str, Tone)> {
-    let you = a.you();
-    slot_values(a)
-        .into_iter()
-        .filter(|v| you.details.items.contains_key(&v.slot) || v.realistic.is_some())
-        .map(|v| {
-            let (l, t) = gear_rating(v.upgrade.as_ref().map(|u| u.value), you.details.items.contains_key(&v.slot));
-            (v.slot, l, t)
-        })
-        .collect()
 }
 
 pub fn fmt_num(x: Option<f64>, digits: usize) -> String {

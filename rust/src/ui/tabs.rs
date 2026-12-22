@@ -25,7 +25,10 @@ pub fn switch_row(id: impl Into<SharedString>, name: impl IntoElement, about: Op
     let (by_switch, by_row) = (run(), run());
     press_row(id.clone())
         .child(col().gap(px(0.)).flex_1().child(body(name)).children(about.map(small)))
-        .child(Switch::new(SharedString::from(format!("{id}-switch"))).cursor_pointer().checked(checked).on_click(move |_, _, cx| by_switch(cx)))
+        .child(Switch::new(SharedString::from(format!("{id}-switch"))).cursor_pointer().checked(checked).on_click(move |_, _, cx| {
+            cx.stop_propagation(); // or the row would switch it back
+            by_switch(cx)
+        }))
         .on_click(move |_, _, cx| by_row(cx))
 }
 
