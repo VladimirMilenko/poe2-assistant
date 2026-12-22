@@ -1074,6 +1074,29 @@ function Bridge.gameData()
 	return { mods = mods, bases = bases, runes = runes }
 end
 
+-- Essences that turn a magic item rare and add a stat you can count on, for these item classes ("Ring", "Warstaff", "TowerShield"):
+-- what each gives, and the area level it drops from. (Perfect and corrupted ones take a stat off the item first: left out.)
+function Bridge.essences(a)
+	local out = {}
+	for _, e in pairs(data.essences or {}) do
+		if (e.tierLevel or 0) > 1 and not e.name:find("^Perfect") then
+			local mods = {}
+			for _, class in ipairs(a.classes or {}) do
+				local id = e.mods[class]
+				local m = id and (data.itemMods.Item[id] or data.itemMods.Exclusive[id])
+				if m then
+					local x = {}
+					for _, line in ipairs(m) do x[#x + 1] = line end
+					mods[class] = { id = id, t = m.type == "Prefix" and "P" or m.type == "Suffix" and "S" or "", g = m.group or id, l = m.level or 1, x = x }
+				end
+			end
+			if next(mods) then out[#out + 1] = { name = e.name, kind = e.type, drop = e.tierLevel, mods = mods } end
+		end
+	end
+	table.sort(out, function(p, q) return p.name < q.name end)
+	return { essences = out }
+end
+
 -- Game data the app needs besides items: gold cost of a passive refund by character level, and every charm and
 -- flask base (what it does, when it triggers, the level it needs).
 function Bridge.misc()

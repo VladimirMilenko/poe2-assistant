@@ -282,7 +282,8 @@ impl GameData {
         let mut bases = raw.bases;
         let mut base_by_name = HashMap::new();
         for (i, b) in bases.iter_mut().enumerate() {
-            b.tag_set = b.tags.iter().cloned().collect();
+            // (what only the Breach's Genesis Tree puts on rings and belts can't be found, bought or crafted like the rest)
+            b.tag_set = b.tags.iter().filter(|t| !t.starts_with("genesis_tree")).cloned().collect();
             base_by_name.entry(b.n.to_lowercase()).or_insert(i);
         }
         let mut base_names_by_len: Vec<String> = base_by_name.keys().cloned().collect();
@@ -429,6 +430,8 @@ pub struct Item {
     /// summed values per template key, in first-seen order
     pub stats: Vec<(String, f64)>,
     pub weapon: Option<Weapon>,
+    /// ids of its prefixes and suffixes, where the text names them (items read from the account)
+    pub affixes: Vec<String>,
 }
 impl Item {
     pub fn stat(&self, k: &str) -> f64 {
@@ -522,6 +525,13 @@ fn read_prop(item: &mut Item, k: &str, v: &str) {
         }
         "attacks per second" => item.props.aps = (!num.is_nan()).then_some(num),
         "critical hit chance" => item.props.crit = (!num.is_nan()).then_some(num),
+        "rune" if v != "None" => item.rune_count += 1,
+        "prefix" | "suffix" => {
+            let id = v.rsplit('}').next().unwrap_or(v).trim();
+            if !id.is_empty() && id != "None" {
+                item.affixes.push(id.to_string());
+            }
+        }
         _ => {}
     }
 }
@@ -628,7 +638,7 @@ fn finish_item(mut item: Item, gd: &GameData) -> Item {
         Some(i) => Some(gd.bases[i].ty.clone()),
         None => class_type(&item.item_class.to_lowercase()).map(String::from),
     };
-    item.rune_count = item.mods.iter().filter(|m| m.kind == "rune").count();
+    item.rune_count = item.rune_count.max(item.mods.iter().filter(|m| m.kind == "rune").count());
     if item.sockets == 0.0 && item.rune_count > 0 {
         item.sockets = item.rune_count as f64;
     }
@@ -1591,5 +1601,11 @@ mod tests {
         assert!(res_vector("+#% to fire and cold resistances", 10.0).is_some());
         let m = build_mod("{range:0.5}+(10-20)% to Cold Resistance", "explicit");
         assert_eq!(m.text, "+15% to Cold Resistance");
+    }
+    #[test]
+    fn runes_and_stat_names_are_read() {
+        let i = parse_pob_item("Rarity: UNIQUE\nDouble Vision\nDyad Crossbow\nPrefix: {range:0.6}Life1\nSuffix: None\nSockets: S S S\nRune: Iron Rune\nRune: Iron Rune\nRune: None\nImplicits: 1\n{enchant}{rune}36% increased Physical Damage").unwrap();
+        let i = finish_item(i, &GameData::new(RawGameData::default()));
+        assert_eq!((i.sockets, i.rune_count, i.affixes), (3.0, 2, vec!["Life1".to_string()]));
     }
 }

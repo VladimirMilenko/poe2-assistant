@@ -179,6 +179,8 @@ pub struct Context {
     pub declined: Vec<Declined>,
     /// get ready for this fight first
     pub boss: Option<BossFight>,
+    /// what crafting costs, and how much you want to spend
+    pub market: crate::craftplan::Market,
 }
 
 // ───────── how it works ─────────
@@ -1212,6 +1214,11 @@ pub fn latest(key: Option<&str>) -> Option<Arc<BrainPlan>> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| Some(l.0.as_str()) == key).map(|l| l.1.clone())
 }
 
+/// The plan changed after it was made (a price was found).
+pub fn set_latest(key: &str, p: &Arc<BrainPlan>) {
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.to_string(), p.clone()));
+}
+
 /// The passive tree around the character, as PoB sees it.
 fn load_tree(lab: &Lab, a: &Analysis, max_dist: usize) -> anyhow::Result<Tree> {
     let r = lab.call("treeReach", json!({ "maxDist": max_dist }))?;
@@ -1294,7 +1301,7 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     let waits = waiting(lab, a, &Change::default(), &base, &ctx.owned, &mut out.find)?;
     mark(lab, "gear");
 
-    let (mut plan, cases) = assemble(lab, a, &base, out, ctx.ssf)?;
+    let (mut plan, cases) = assemble(lab, a, &base, out, ctx)?;
     mana_notes(&mut plan, &skill);
     plan.insights = insights(a, &plan, &tree, &alone, &skill, waits);
     plan.evals = lab.evals;
@@ -1622,7 +1629,7 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
 /// Free steps first, then everything that takes something: the most useful first, with a head start for what is easy to get
 /// (uncut gems drop all the time, a good rare takes luck or money). Then the whole sequence is measured once
 /// more from scratch, so every gain is on top of the steps before it.
-fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
     let none = Change::default();
     let mut on = none.clone();
     let mut now = base.clone();
@@ -1634,7 +1641,7 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         StepKind::Ascend => 3.0,
         StepKind::Wear => 1.0,
         StepKind::Jewel | StepKind::Utility => 1.0,
-        StepKind::Gear => if ssf { 0.5 } else { 1.0 },
+        StepKind::Gear => if ctx.ssf { 0.5 } else { 1.0 },
     };
     let paid: Vec<Draft> = d.gems.into_iter().chain(d.gold).chain(d.later).chain(d.find).collect();
     for (mut group, max) in [(d.free, 5), (paid, 7)] {
@@ -1659,14 +1666,29 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         }
     }
     let mut cum = vec![none.clone()];
-    for d in &drafts {
+    let mut essences = None;
+    let mut steps: Vec<Draft> = vec![];
+    for mut d in drafts {
+        if d.step.kind == StepKind::Gear {
+            if let Some(craft) = gear_ways(lab, a, cum.last().unwrap(), &mut d, ctx, &mut essences, false)? {
+                let on = cum.last().unwrap().and(&craft.change);
+                let (now, then) = (lab.one(&on, &none)?, lab.one(&on, &d.change)?);
+                cum.push(on);
+                steps.push(craft);
+                if !matches!((now, then), (Some(n), Some(t)) if worth(&t, &n) >= 0.03) {
+                    continue;
+                }
+                gear_ways(lab, a, cum.last().unwrap(), &mut d, ctx, &mut essences, true)?;
+            }
+        }
         cum.push(cum.last().unwrap().and(&d.change));
+        steps.push(d);
     }
     let mut res = lab.measure(&none, &cum)?.into_iter();
     let now = res.next().flatten().unwrap_or_else(|| base.clone());
     let mut plan = BrainPlan { free: now.clone(), now: now.clone(), ..Default::default() };
     let mut before = now;
-    for (d, r) in drafts.into_iter().zip(res) {
+    for (d, r) in steps.into_iter().zip(res) {
         let mut s = d.step;
         let r = r.ok_or_else(|| anyhow::anyhow!("step {} can't be measured", s.id))?;
         s.gain = crate::assess::delta(&r, &before);
@@ -1681,10 +1703,62 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         if s.title == "Find a ring" && plan.steps.iter().any(|x| x.title == s.title) {
             s.title = SECOND_RING.into();
         }
+        s.title = crate::craftplan::titled(&s.title, &s.ways);
         plan.steps.push(s);
     }
     plan.full = before;
     Ok((plan, cum.iter().map(|c| c.json(lab.you, None)).collect()))
+}
+
+/// How to get the rare a gear step asks for (`craftplan`), each way measured on top of `on`. When the best way is a sure
+/// craft on the item you wear, that is returned as a step of its own to do first: its gain is what you really get.
+/// `crafted`: that has happened, only a new item is left to look at.
+fn gear_ways(lab: &mut Lab, a: &Analysis, on: &Change, d: &mut Draft, ctx: &Context, essences: &mut Option<Vec<crate::craftplan::Essence>>, crafted: bool) -> anyhow::Result<Option<Draft>> {
+    use crate::craftplan as cp;
+    let gd = lab.svc.assistant.gd.read().unwrap().clone();
+    let (Some(slot), Some(gd), Some(now)) = (d.step.slot.clone(), gd, lab.one(on, &Change::default())?) else { return Ok(None) };
+    // (a unique is found or bought: the step says so)
+    let level = a.level();
+    let base = a.items.as_ref().and_then(|l| l.slots.get(&slot)?.ideal.as_ref()).filter(|i| d.change.items.get(&slot) == Some(&ideal_text(i, level))).and_then(|i| gd.find_base(&i.base.n));
+    let (Some(base), Some(with_target)) = (base, lab.one(on, &d.change)?) else { return Ok(None) };
+    if essences.is_none() {
+        let classes: HashSet<String> = gd.bases.iter().map(cp::essence_class).collect();
+        *essences = Some(crate::model::de_vec(lab.call("essences", json!({ "classes": classes }))?["essences"].clone())?);
+    }
+    let worn = on.items.get(&slot).or_else(|| a.you().details.items.get(&slot).map(|i| &i.raw)).filter(|r| !r.is_empty());
+    let id = format!("craft-{slot}");
+    let said_no = |id: &str| ctx.declined.iter().find(|x| x.id == id).map(|x| x.why);
+    let ask = cp::Ask {
+        gd: &gd,
+        essences: essences.as_deref().unwrap_or_default(),
+        worn: worn.map(|r| r.as_str()).filter(|_| !crafted && said_no(&id).is_none()),
+        base: &gd.bases[base],
+        level,
+        ssf: ctx.ssf,
+        market: &ctx.market,
+        now: &now,
+        with_target: &with_target,
+        cant_buy: said_no(&d.step.id) == Some(DeclineWhy::CantGet),
+    };
+    let mut try_on = |texts: &[String]| -> anyhow::Result<Vec<Option<Stats>>> {
+        let c: Vec<Change> = texts.iter().map(|t| Change::item(&slot, t)).collect();
+        Ok(lab.measure(on, &c)?.into_iter().map(|r| r.filter(|r| !breaks(r, &now))).collect())
+    };
+    let mut found = cp::find(&ask, &mut try_on)?;
+    let sure = found.first_mut().and_then(|f| f.item.take());
+    let mut ways: Vec<Way> = found.into_iter().map(|f| f.way).collect();
+    let Some(text) = sure else {
+        if ways.is_empty() && level >= 5.0 {
+            d.step.add_note(Some("Making one yourself from a white item would rarely beat yours, so watch for it in drops and at vendors.".into()));
+        }
+        d.step.ways = ways;
+        return Ok(None);
+    };
+    ways.retain(|w| w.kind == WayKind::CraftWorn && w.chance.is_none());
+    let mut c = draft(id, StepKind::Gear, Cost::Find, Tab::Gear, ways[0].title.clone(), "It makes what you already wear better, and there's no luck in it.".into(), ways[0].how.clone(), Change::item(&slot, &text));
+    c.step.note = Some("It stays on this item when you replace it later, so don't spend much.".into());
+    (c.step.slot, c.step.ways) = (Some(slot), ways);
+    Ok(Some(c))
 }
 
 // ───────── for the coach ─────────
@@ -1704,6 +1778,7 @@ pub fn plan_text(p: &BrainPlan) -> String {
             }.into(),
         };
         l.push(format!("{}. {} [{cost}]: {} on top of the steps before. {} How: {} {}", i + 1, s.title, say(&s.gain), s.why, s.how.join(" | "), s.note.as_deref().unwrap_or("")));
+        l.extend(crate::craftplan::ways_text(s));
     }
     if p.steps.is_empty() {
         l.push("Nothing measured better than what the character has now.".into());

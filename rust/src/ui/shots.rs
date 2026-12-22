@@ -2,7 +2,7 @@
 //! be reviewed without touching the desktop.
 //!   poe2-helper --shots <dir> [--tabs home,gear,…] [--size 1320x880] [--scroll 0,800] [--wait 20]
 //!   --state noplan|loading|error|new|many|ready|full   other situations (full = made-up search results, alerts, a chat and
-//!       saved setups; many = the items checked before, all at once; new = nothing set up)
+//!       saved setups; offer = the trade site answered for two steps of the plan, looking = it's being asked; many = the items checked before, all at once; new = nothing set up)
 //!   --open "Weapon 1,step-points,shop"  rows to show opened
 //!   --item file.txt   the item to check (else the last one copied)
 //!   --light 123,456   passives to light up on the tree (as a step's "Show on the tree" does)
@@ -101,6 +101,8 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 name: name.into(),
                 raw: String::new(),
                 price,
+                asked: None,
+                delta: Default::default(),
                 value: 0.1,
                 impact: impact.into(),
                 kind: crate::assess::VerdictKind::Upgrade,
@@ -116,7 +118,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 buy("Ring 1", "Doom Loop, Two-Stone Ring", 3.0, "damage +12%, tankiness +8%"),
                 buy("Belt", "Corpse Lash, Wide Belt", 9.5, "tankiness +11%"),
             ];
-            s.slot_finds.insert("Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), url: String::new() }));
+            s.slot_finds.insert("Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), ..Default::default() }));
             s.shop = Some(Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }));
             let uniq = |name: &str, base: &str, slot: &str, impact: &str, price: Option<(f64, String)>| UniquePick { name: name.into(), base: base.into(), slot: slot.into(), req: 28.0, value: 0.1, impact: impact.into(), kind: crate::assess::VerdictKind::Upgrade, price, listed: 12, url: Some("https://example.invalid".into()) };
             s.uniques = Some(Ok(vec![uniq("Thief's Torment", "Prismatic Ring", "Ring 2", "damage +4%, tankiness +31%", Some((3.0, "exalted".into()))), uniq("Wanderlust", "Wrapped Sandals", "Boots", "tankiness +6%, movement +5%", None)]));
@@ -176,6 +178,24 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 s.st.profiles.push(crate::config::Profile { name: n.into(), ..Default::default() });
             }
             s.st.active_profile = "Witchhunter, FragRound".into();
+        }
+        // the trade site has answered for the plan's first two slots to buy for: made-up listings, and none
+        "offer" | "looking" => {
+            let key = s.analysis.as_ref().and_then(|a| a.key.clone()).unwrap_or_default();
+            let slots: Vec<String> = s.brain.iter().flat_map(|p| &p.steps).filter(|x| x.ways.iter().any(|w| w.kind == crate::brain::WayKind::Buy)).filter_map(|x| x.slot.clone()).collect();
+            if state == "looking" {
+                s.slot_busy = slots.first().cloned();
+                return;
+            }
+            let buy = |slot: &str, name: &str, price: f64, asked: Option<(f64, String)>, dps_pct: f64| {
+                let delta = crate::assess::Delta { value: (1.0 + dps_pct / 100.0).ln(), dps_pct, ehp_pct: -2.0, ..Default::default() };
+                Buy { slot: slot.into(), name: name.into(), raw: String::new(), price, asked, value: delta.value, impact: crate::assess::impact_text(&delta), delta, kind: crate::assess::VerdictKind::Upgrade, whisper: "@seller hi".into(), seller: "Seller".into(), url: "https://example.invalid".into(), seller_url: "https://example.invalid".into(), hideout_token: None, whisper_token: None }
+            };
+            for (i, slot) in slots.into_iter().take(2).enumerate() {
+                let buys = if i == 0 { vec![buy(&slot, "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, None, 64.0), buy(&slot, "Doom Loop, Bombard Crossbow", 9.0, Some((1.0, "chaos".into())), 41.0), buy(&slot, "Rift Bane, Bombard Crossbow", 2.0, None, 22.0)] } else { vec![] };
+                s.slot_finds.insert(slot.clone(), Ok(SlotFind { slot, budget: 10.0, total: 143, tried: 19, unpriced: 1 - i, buys, url: "https://example.invalid".into(), key: key.clone(), at: Some(Instant::now()) }));
+            }
+            s.offers_into_plan();
         }
         // several items at once: the last ones checked
         "many" => {

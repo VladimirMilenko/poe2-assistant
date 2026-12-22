@@ -30,9 +30,13 @@ struct Todo {
     tab: Tab,
     slot: Option<String>,
     nodes: Vec<i64>,
+    /// ways to get the item, and whether there's one in the slot now
+    ways: Vec<crate::brain::Way>,
+    worn: bool,
 }
 impl Todo {
-    fn from_step(s: &Step, a: &Analysis) -> Self {
+    fn from_step(s: &Step, a: &Analysis, ssf: bool) -> Self {
+        let on_worn = crate::craftplan::on_worn(s);
         Todo {
             id: s.id.clone(),
             title: sentences(&s.title),
@@ -46,15 +50,20 @@ impl Todo {
                 Cost::Free => None,
                 Cost::Gold(g) => Some(format!("Costs {} gold", super::tabs::gold(g))),
                 Cost::Later => Some("With your next level-ups".into()),
+                Cost::Find if on_worn => Some(s.ways.first().and_then(|w| w.price).map_or("Takes currency".into(), |p| format!("Costs {}", crate::prices::about(p)))),
                 Cost::Find => Some(match s.kind {
                     StepKind::Gems => "Takes uncut gems, from drops or the vendor",
                     StepKind::Supports => "Takes an uncut support gem",
+                    _ if ssf => "Find or craft one",
                     _ => "Find, craft or buy one",
                 }.into()),
             },
             tab: s.tab,
             slot: s.slot.clone(),
             nodes: super::tree::step_nodes(a, s),
+            // (a craft on what you wear is described by the step itself)
+            ways: s.ways.iter().skip(usize::from(on_worn)).cloned().collect(),
+            worn: crate::craftplan::has_item(s),
         }
     }
     fn from_advice(a: &Advice, an: &Analysis) -> Self {
@@ -65,7 +74,7 @@ impl Todo {
             (why, how) = (Some("You already meet the requirements.".into()), all_gems(an));
         }
         let now = (a.id == "res").then(|| format!("{}%, aim for 75%", lowest_res(an).round()));
-        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gain: a.impact.clone(), now, takes: None, tab: a.tab, slot, nodes: vec![] }
+        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gain: a.impact.clone(), now, takes: None, tab: a.tab, slot, nodes: vec![], ways: vec![], worn: false }
     }
     /// "Show me on the tree"
     fn go_label(&self) -> &'static str {
@@ -193,7 +202,7 @@ impl MainView {
                 let (says_, note) = headline(p);
                 let (free, later): (Vec<&Step>, Vec<&Step>) = p.steps.iter().partition(|s| s.cost == Cost::Free);
                 let (free, later) = if free.is_empty() { (later, vec![]) } else { (free, later) };
-                (page_head(says(&says_), note), free.into_iter().map(|s| Todo::from_step(s, &a)).collect::<Vec<_>>(), later.into_iter().map(|s| Todo::from_step(s, &a)).collect::<Vec<_>>())
+                (page_head(says(&says_), note), free.into_iter().map(|x| Todo::from_step(x, &a, s.ssf_mode())).collect::<Vec<_>>(), later.into_iter().map(|x| Todo::from_step(x, &a, s.ssf_mode())).collect::<Vec<_>>())
             }
             None => {
                 let note = if s.brain_busy { "The best order for you is being worked out. Until then, what helps most is at the top." } else { "What helps most is at the top." };
@@ -223,6 +232,7 @@ impl MainView {
                             .children(t.why.clone().map(|w| body(w).max_w(px(620.)).text_color(c(SOFT)))),
                     )
                     .children(t.steps())
+                    .children(self.ways(s, t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, &me))
                     .child(row().pt(px(S4)).gap(px(S16)).child(primary("go-first", t.go_label()).on_click(t.go(&me))).children(t.takes.clone().map(label))),
             );
         }
@@ -232,13 +242,13 @@ impl MainView {
             d.child(
                 col()
                     .gap(px(0.))
-                    .child(rows(rest.iter().take(shown).map(|t| self.todo_row(t, &me))))
+                    .child(rows(rest.iter().take(shown).map(|t| self.todo_row(s, t, &me))))
                     .when(shown < rest.len(), |d| d.child(row().child(link("all-steps", format!("Show {} more", rest.len() - shown)).on_click(Self::toggler(&me, "all-steps"))))),
             )
         });
         out = out.child(first);
         if !later.is_empty() {
-            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
+            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(s, t, &me)))));
         }
 
         out = out.child(self.standing(&a, plan.as_deref(), &store));
@@ -249,7 +259,7 @@ impl MainView {
             let other: Vec<Todo> = tips.iter().filter(|t| !covered.contains(&t.id.as_str()) && !["gear-", "planitem-", "attr-"].iter().any(|p| t.id.starts_with(p))).map(|t| Todo::from_advice(t, &a)).collect();
             if !other.is_empty() {
                 let n = if self.is_open("all-tips") { other.len() } else { 3 };
-                out = out.child(section("Also worth knowing", None).child(rows(other.iter().take(n).map(|t| self.todo_row(t, &me)))).when(n < other.len(), |d| {
+                out = out.child(section("Also worth knowing", None).child(rows(other.iter().take(n).map(|t| self.todo_row(s, t, &me)))).when(n < other.len(), |d| {
                     d.child(row().child(link("all-tips", format!("Show {} more", other.len() - n)).on_click(Self::toggler(&me, "all-tips"))))
                 }));
             }
@@ -261,7 +271,7 @@ impl MainView {
     }
 
     /// A later step: its name and what it adds; opens to the why and how.
-    fn todo_row(&self, t: &Todo, me: &Entity<Self>) -> Div {
+    fn todo_row(&self, s: &Store, t: &Todo, me: &Entity<Self>) -> Div {
         let key = format!("step-{}", t.id);
         let open = self.is_open(&key);
         let more = open.then(|| {
@@ -273,6 +283,7 @@ impl MainView {
                     .pb(px(S24))
                     .children(t.why.clone().map(|w| body(w).text_color(c(SOFT))))
                     .children(t.steps())
+                    .children(self.ways(s, t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, me))
                     .child(row().pt(px(S4)).child(quiet(SharedString::from(format!("go-{}", t.id)), t.go_label()).on_click(t.go(me)))),
             )
         });
