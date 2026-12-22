@@ -141,7 +141,7 @@ pub enum DeclineWhy {
 }
 
 /// The fight the plan should get you ready for.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct BossFight {
     pub name: String,
     pub area: String,
@@ -172,6 +172,8 @@ pub struct BrainPlan {
     pub insights: Vec<Insight>,
     /// what each step changes and what can be turned down about it, by step id (see learn.rs)
     pub asks: Vec<crate::learn::Ask>,
+    /// the fight it gets you ready for
+    pub boss: Option<BossFight>,
     /// Path of Building calculations run for this plan, and how long it took
     pub evals: usize,
     pub ms: u64,
@@ -389,10 +391,10 @@ fn mana_lasts(s: &Stats) -> f64 {
 /// A pool of mana that's empty sooner than this (seconds) stops you from attacking in a normal fight.
 const DRY: f64 = 10.0;
 /// value_of, plus two things it doesn't see: what meeting a missed requirement is worth (PoB ignores that the item or gem
-/// is switched off), and having the mana to keep attacking.
+/// is switched off), and having the mana to keep attacking. Getting ready for a boss: surviving that fight, too (boss.rs).
 pub fn worth(after: &Stats, before: &Stats) -> f64 {
     let mana = |s: &Stats| 0.01 * mana_lasts(s) + 0.03 * mana_lasts(s).min(DRY);
-    let mut v = value_of(after, before) + mana(after) - mana(before) + 0.5 * crate::army::room(after, before);
+    let mut v = value_of(after, before) + crate::boss::worth_of_fight(after, before) + mana(after) - mana(before) + 0.5 * crate::army::room(after, before);
     let (a, b) = (short_of(after), short_of(before));
     for i in 0..3 {
         if b[i] > 0.0 {
@@ -1335,6 +1337,7 @@ pub fn points_step(svc: &crate::service::Services, a: &Analysis, n: usize) -> an
 }
 /// Also returns what the engine was asked for the final numbers (`Bridge.evalPlan` cases: now, then after each step).
 pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+    let _aim = crate::boss::aim(ctx.boss.as_ref());
     let mut lab = Lab::new(svc, a)?;
     let lab = &mut lab;
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), ctx.clone()));
@@ -1381,10 +1384,21 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     if req.character_json.is_some() {
         more::plan_utility(lab, a, &mut out, &odd)?;
     }
+    if let Some(f) = &ctx.boss {
+        plan_boss_charm(lab, a, ctx, f, &mut out)?;
+        // one charm for the slot is enough
+        if out.free.iter().any(|d| d.step.id == "boss-charm") {
+            out.free.retain(|d| d.step.id != "utility-charm");
+            out.find.retain(|d| d.step.id != "utility-charm");
+        }
+    }
     mark(lab, "gear");
 
     let (mut plan, cases) = assemble(lab, a, &base, out, ctx)?;
     luck_note(&mut plan, ctx.luck);
+    if let Some(f) = &ctx.boss {
+        crate::boss::explain(&mut plan, a, f);
+    }
     mana_notes(&mut plan, &skill);
     plan.insights = insights(a, &plan, &tree, &alone, &skill, waits);
     let room = 4usize.saturating_sub(plan.insights.len());
@@ -1449,6 +1463,18 @@ fn plan_wear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &mut State, out: &m
     Ok(())
 }
 
+/// Free, for a boss: a charm you own. It only works now and then, so it changes none of the plan's numbers.
+fn plan_boss_charm(lab: &mut Lab, a: &Analysis, ctx: &Context, f: &BossFight, out: &mut Drafts) -> anyhow::Result<()> {
+    let common = out.free.iter().fold(Change::default(), |c, d| c.and(&d.change)).json(lab.you, None);
+    if let Some(c) = crate::boss::charm(&|name, args| lab.call(name, args), &common, &ctx.owned, a.level(), f)?.filter(|c| !out.free.iter().any(|d| d.step.title == c.title)) {
+        let mut d = draft("boss-charm", StepKind::Utility, Cost::Free, Tab::Gear, c.title, c.why, vec![c.how], Change::default());
+        d.step.note = c.note;
+        d.keep = true;
+        out.free.push(d);
+    }
+    Ok(())
+}
+
 /// What's in a slot once everything settled so far is done.
 fn worn(a: &Analysis, st: &State, slot: &str) -> Option<String> {
     match st.on.items.get(slot) {
@@ -1507,6 +1533,7 @@ fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, uns
     if n == 0 {
         return Ok(());
     }
+    let _lasting = crate::boss::aim(None); // passives stay after the fight: no point is spent for one boss
     let start = st.now.clone();
     let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).copied().collect();
     // with few points, something good can lie a little beyond them
@@ -1642,6 +1669,7 @@ fn plan_supports(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, s
 fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut State, out: &mut Drafts, next: bool, has_plan: bool, skill: &str) -> anyhow::Result<HashMap<i64, f64>> {
     const AHEAD: usize = 5;
     const REACH: usize = 8;
+    let _lasting = crate::boss::aim(None); // (see plan_points)
     let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).copied().collect();
     let mut s = score_passives(lab, &st.on, &st.now, tree, &near(tree, &from, if next { REACH } else { 6 }))?;
     let (rs, alone) = respec(lab, &st.on, &st.now, tree, &s, has_plan)?;
@@ -2448,6 +2476,7 @@ pub fn demo(a: &Analysis) -> BrainPlan {
             Insight { title: "Elemental resistance is your weakest point".into(), text: format!("At {:.0}% fire resistance, fire hits you about {:.1} times as hard as it should.", a.you().state.stats.g("FireResist"), (100.0 - a.you().state.stats.g("FireResist")) / 25.0) },
             Insight { title: "More crit would be wasted".into(), text: "At 9% critical chance, a full critical damage roll adds only 2% damage. Attack speed adds 13%.".into() },
         ],
+        boss: None,
         evals: 1240,
         ms: 3900,
         ..Default::default()

@@ -253,6 +253,10 @@ impl Ask {
     pub fn rare(&self) -> bool {
         self.about.iter().any(|p| p.id.starts_with("gear-"))
     }
+    /// Flasks, charms and jewels aren't among the character's items here, so a step about those alone can't be recognised.
+    pub fn can_be_judged(&self) -> bool {
+        !(self.gems.is_empty() && self.supports.is_empty() && self.add.is_empty() && self.remove.is_empty()) || self.items.keys().any(|s| !s.starts_with("Jewel "))
+    }
     /// How far this step is done on `now`. `before` = what the character wore when it was planned. None = not at all, or
     /// something else happened in its place.
     fn progress(&self, now: &Details, before: &BTreeMap<String, String>) -> Option<Progress> {
@@ -515,7 +519,7 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, a: &Analysis, ctx
     let you = &a.you().details;
     let last = Last { level: a.level(), nodes: you.node_ids.clone(), worn: worn(you), asks: p.asks.clone() };
     let key = a.key.as_deref().unwrap_or("");
-    for x in &p.asks {
+    for x in p.asks.iter().filter(|x| x.can_be_judged()) {
         let mut groups: BTreeMap<String, Vec<Gem>> = BTreeMap::new();
         for g in &x.gems {
             for at in you.groups.iter().filter(|k| k.active().map_or(false, |y| y.name == g.skill)) {

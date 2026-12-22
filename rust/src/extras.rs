@@ -523,18 +523,24 @@ pub struct PrepCheck {
     pub text: String,
 }
 /// Before an act boss: resistances (with the act's penalty applied), your weakest damage type, flasks and the
-/// stun / freeze guards, and damage. Measured on your character by PoB.
-pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
+/// stun / freeze guards, and damage. Measured on your character by PoB. `boss`: only what matters against that one (how you
+/// stand against its hits is on Home).
+pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>, boss: Option<&crate::boss::Boss>) -> Vec<PrepCheck> {
     let mut out = vec![];
     let s = &a.you().state.stats;
-    let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().filter(|e| s.g(&format!("{e}Resist")) < 75.0).map(|e| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
-    out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { "At the 75% limit for this act.".into() } else { format!("Below 75%: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
+    let deals = |e: &str| boss.map_or(true, |b| b.damage.is_empty() || b.damage.iter().any(|d| d.0 == e && d.1 >= 0.08));
+    let known = boss.map_or(false, |b| !b.damage.is_empty());
+    let low: Vec<String> = ["Fire", "Cold", "Lightning"].iter().filter(|e| deals(e) && s.g(&format!("{e}Resist")) < 75.0).map(|e| format!("{} {}%", e.to_lowercase(), s.g(&format!("{e}Resist")).round())).collect();
+    let elemental = ["Fire", "Cold", "Lightning"].iter().any(|e| deals(e));
+    if elemental {
+        out.push(PrepCheck { ok: low.is_empty(), label: "Resistances", text: if low.is_empty() { "At the 75% limit for this act.".into() } else if known { format!("Below 75% for what it hits with: {}.", low.join(", ")) } else { format!("Below 75%: {}. Boss hits of that kind hurt most.", low.join(", ")) } });
+    }
     let hits: Vec<(&str, f64)> = [("physical", "PhysicalMaximumHitTaken"), ("fire", "FireMaximumHitTaken"), ("cold", "ColdMaximumHitTaken"), ("lightning", "LightningMaximumHitTaken"), ("chaos", "ChaosMaximumHitTaken")]
         .iter()
         .map(|(n, k)| (*n, s.g(k)))
         .filter(|x| x.1 > 0.0)
         .collect();
-    if let Some(min) = hits.iter().min_by(|x, y| x.1.partial_cmp(&y.1).unwrap()) {
+    if let Some(min) = hits.iter().filter(|_| !known).min_by(|x, y| x.1.partial_cmp(&y.1).unwrap()) {
         let max = hits.iter().map(|x| x.1).fold(0.0, f64::max);
         let ok = min.1 >= max * 0.6;
         out.push(PrepCheck { ok, label: "Biggest hit", text: format!("You survive a {} hit of up to {}{}.", min.0, min.1.round(), if ok { "" } else { ", your weak spot. Roll away from the big slams" }) });
@@ -545,8 +551,10 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>) -> Vec<PrepCheck> {
         let has = |n: &str| u.charms.iter().any(|c| c.base == n);
         let life_flask = u.flasks.iter().any(|f| f.base.contains("Life"));
         out.push(PrepCheck { ok: life_flask, label: "Life flask", text: if life_flask { "You have one. Refill it at a checkpoint before the fight.".into() } else { "No life flask equipped.".into() } });
-        let guards: Vec<&str> = ["Stone Charm", "Thawing Charm"].into_iter().filter(|n| !has(n)).collect();
-        out.push(PrepCheck { ok: guards.is_empty(), label: "Stun and freeze", text: if guards.is_empty() { "Protected by charms.".into() } else { format!("Bosses stun and freeze. Worth carrying: {}.", crate::assess::list(&guards.iter().map(|g| g.to_string()).collect::<Vec<_>>())) } });
+        // only cold freezes
+        let (what, label, need) = if deals("Cold") { ("Bosses stun and freeze", "Stun and freeze", &["Stone Charm", "Thawing Charm"][..]) } else { ("Bosses stun", "Stun", &["Stone Charm"][..]) };
+        let guards: Vec<&str> = need.iter().copied().filter(|n| !has(n)).collect();
+        out.push(PrepCheck { ok: guards.is_empty(), label, text: if guards.is_empty() { "Protected by charms.".into() } else { format!("{what}. Worth carrying: {}.", crate::assess::list(&guards.iter().map(|g| g.to_string()).collect::<Vec<_>>())) } });
     }
     let n = |x: f64| crate::assess::fmt_num(Some(x), 0);
     let boss = a.combat.as_ref().map_or(0.0, |c| crate::combat::dps_of(&c.boss));

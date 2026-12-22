@@ -51,8 +51,8 @@ impl MainView {
         });
         let mut out = page().child(checklist.child(rows(acts)));
 
-        if let Some(a) = a.as_ref().filter(|_| cur <= 6) {
-            out = out.child(self.boss(s, a, cur, &store, &me));
+        if let Some((a, b)) = a.as_ref().zip(s.boss_shown()) {
+            out = out.child(self.boss(s, a, b, &store, &me));
         }
         if let Some(d) = a.as_ref().and_then(|a| points(s, a, &store)) {
             out = out.child(d);
@@ -66,12 +66,12 @@ impl MainView {
         out.children(self.outcomes(s)).child(self.deaths(s, &me)).into_any_element()
     }
 
-    /// Before the act's boss: only what isn't ready; the rest on demand.
-    fn boss(&self, s: &Store, a: &Analysis, act: u32, store: &Entity<Store>, me: &Entity<Self>) -> Div {
+    /// Before the next boss: only what isn't ready; the rest on demand. (Home says how you stand against its hits.)
+    fn boss(&self, s: &Store, a: &Analysis, b: &crate::boss::Boss, store: &Entity<Store>, me: &Entity<Self>) -> Div {
         let util = s.misc.as_ref().and_then(|m| crate::extras::utility_advice(a, m, s.rewards_done().contains("a2-relics") as usize));
-        let (fine, weak): (Vec<_>, Vec<_>) = crate::extras::boss_prep(a, util.as_ref()).into_iter().partition(|x| x.ok);
-        let about = if weak.is_empty() { "You're ready for it." } else { "Worth fixing first." };
-        let q = format!("I'm about to fight the main boss of act {act}. Which boss is it, what are its dangerous attacks and damage types, and is my character ready? Use my numbers.");
+        let (fine, weak): (Vec<_>, Vec<_>) = crate::extras::boss_prep(a, util.as_ref(), Some(b)).into_iter().partition(|x| x.ok);
+        let about = format!("{} {}", b.about, if weak.is_empty() { "Nothing here holds you back." } else { "Worth fixing first:" });
+        let q = format!("I'm about to fight {} {} (act {}). What are its dangerous attacks and how do I deal with them, and is my character ready? Use my numbers.", b.name, b.place, b.act);
         let mut last: Vec<Div> = vec![];
         if !fine.is_empty() {
             let names = list(&fine.iter().map(|x| x.label.to_lowercase()).collect::<Vec<_>>());
@@ -93,14 +93,14 @@ impl MainView {
             ));
         }
         last.push(super::tabs::action_row(
-            "Which boss is it?",
+            "How does the fight go?",
             "The coach knows its attacks and looks at your numbers.",
             quiet("boss-coach", "Ask the coach").on_click(on(store, move |s, cx| {
                 s.set_tab(Tab::Coach, cx);
                 s.chat_send(q.clone(), cx);
             })),
         ));
-        section(format!("Before the act {act} boss"), Some(about.into()))
+        section(format!("Before {}", b.name), Some(about.into()))
             .when(!weak.is_empty(), |d| d.child(col().gap(px(S8)).children(weak.iter().map(|x| note(Tone::Orange, inks(&[(format!("{}  ", x.label), INK), (sentences(&x.text), SOFT)]))))))
             .child(rows(last))
     }

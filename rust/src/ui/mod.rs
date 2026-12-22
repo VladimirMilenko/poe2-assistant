@@ -1,4 +1,5 @@
 //! Native UI (GPUI + gpui-component): main window, in-game overlay, tray icon and global hotkeys.
+mod boss;
 mod coach;
 mod gear;
 mod home;

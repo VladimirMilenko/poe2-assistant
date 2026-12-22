@@ -92,6 +92,8 @@ pub struct AppState {
     /// advice you turned down and how earlier advice turned out, per character and build
     #[serde(deserialize_with = "crate::learn::lenient")]
     pub learn: crate::learn::Memory,
+    /// how far each character is among the bosses, and which one the plan aims at, by character name ("" = pasted)
+    pub bosses: BTreeMap<String, crate::boss::Progress>,
 }
 /// A saved setup: which build you follow with which character.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -160,6 +162,7 @@ impl Default for AppState {
             hardcore: None,
             upgrade_alert: true,
             learn: Default::default(),
+            bosses: BTreeMap::new(),
         }
     }
 }

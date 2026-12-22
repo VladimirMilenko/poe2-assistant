@@ -377,6 +377,7 @@ fn hud_body(s: &Store) -> Div {
         out = out.child(
             col()
                 .gap(px(S4))
+                .children(s.boss_aim().map(|b| label(format!("Getting ready for {}", b.name))))
                 .child(title(t))
                 .children(d.map(|d| gain(&d, false)))
                 .children(next.next().map(|(t, _)| small(format!("Then: {t}")))),

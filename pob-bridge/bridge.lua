@@ -1203,6 +1203,7 @@ local function noSpirit(t, base) return (t.SpiritUnreserved or 0) < 0 and (base.
 -- case = { add = {ids}, remove = {ids}, attr = { [id] = "Strength" | "Dexterity" | "Intelligence" | choice }, items = { [slot] = rawText | "" },
 --          set = { [id] = 1 | 2 } (passives taken with weapon set points), slots of jewels are called "Jewel <id of the socket>",
 --          group = text (replaces the main skill's gems), groups = { [group index] = text } }
+-- a.charmsOn: charms in the cases count as working (PoB otherwise leaves them out until one is switched on).
 -- As on PoB's item page, an off-hand that doesn't go with the main hand weapon comes off (a shield next to a two-hander).
 -- Returns { base = stats now, results = { stats | false, ... }, errors = { [case] = text }, offHandOff = { [case] = true } }.
 local trialId = 1000000 -- item ids far above the ones PoB hands out
@@ -1251,6 +1252,12 @@ function Bridge.evalPlan(a)
 		end
 		undo[#undo + 1] = function() slot:SetSelItemId(prev) end
 		slot:SetSelItemId(id)
+		local it = a.charmsOn and itemsTab.items[id]
+		if it and it.type == "Charm" then
+			local was = slot.active
+			undo[#undo + 1] = function() slot.active = was end
+			slot.active = true
+		end
 	end
 	local function apply(case, undo)
 		local items, offHandOff = case.items or {}, false
@@ -1345,6 +1352,17 @@ function Bridge.evalPlan(a)
 	build.buildFlag = flag
 	if not ok then error(err) end
 	return { base = base, results = out, errors = next(errors) and errors or nil, offHandOff = next(offHandOff) and offHandOff or nil }
+end
+
+-- The charms you wear, and how many slots there are for them.
+function Bridge.charms()
+	local tab, worn = build.itemsTab, {}
+	for i = 1, 6 do
+		local slot = tab.slots["Charm " .. i]
+		local it = slot and tab.items[slot.selItemId]
+		if it then worn[#worn + 1] = { base = it.baseName, raw = it:BuildRaw() } end
+	end
+	return { worn = worn, limit = build.calcsTab.mainOutput.CharmLimit or 0 }
 end
 
 -- Really makes the change that evalPlan only tries (same `case`): the tree, the gear and the gems are changed and everything is

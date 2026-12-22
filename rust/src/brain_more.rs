@@ -312,6 +312,7 @@ pub(super) fn plan_ascend(lab: &mut Lab, a: &Analysis, cover: &Cover, tree: &Tre
     if lab.no.has("ascend") {
         return Ok(None);
     }
+    let _lasting = crate::boss::aim(None); // (see plan_points)
     let Some(asc) = cover.ascendancies.iter().find(|x| x.own) else { return first_ascendancy(lab, a, cover, st, skill, says).map(|_| None) };
     let spent = asc.spent();
     let free = asc_unspent(spent);
@@ -483,6 +484,7 @@ pub(super) fn plan_set_points(lab: &mut Lab, cover: &Cover, tree: &mut Tree, st:
     if n == 0 || lab.no.has("set-points") {
         return Ok(());
     }
+    let _lasting = crate::boss::aim(None); // (see plan_points)
     let t = set_tree(tree, cover.set);
     let start = st.now.clone();
     let from: HashSet<i64> = t.alloc.iter().chain(&st.on.add).copied().collect();
@@ -704,6 +706,7 @@ fn plan_socket(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, mut
     if lab.no.has("jewel-socket") {
         return Ok(());
     }
+    let _lasting = crate::boss::aim(None); // (see plan_points)
     let gone = |i: &i64| st.on.remove.contains(i);
     let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).filter(|i| !gone(i)).copied().collect();
     let ways = tree.g.nodes.iter().filter(|n| n.ty == "Socket" && !from.contains(&n.id)).filter_map(|n| tree.g.path_to(&from, n.id));
@@ -964,7 +967,7 @@ mod tests {
         let g = |id: i64, ty: &str, links: &[i64], set: f64, alloc| GNode { id, name: format!("n{id}"), ty: ty.into(), links: links.to_vec(), set, alloc, ..Default::default() };
         // 1 start – 2(set 1) – 3; 1 – 4(set 2) – 5 – 6(socket) – 7
         let nodes = vec![g(1, "ClassStart", &[2, 4], 0.0, true), g(2, "Normal", &[3], 1.0, true), g(3, "Normal", &[], 0.0, false), g(4, "Normal", &[5], 2.0, true), g(5, "Normal", &[6], 0.0, false), g(6, "Socket", &[7], 0.0, false), g(7, "Normal", &[], 0.0, false)];
-        let t = Tree { g: Graph::new(nodes), alloc: HashSet::from([1, 2, 4]), plan: HashSet::new() };
+        let t = Tree { g: Graph::new(nodes), alloc: HashSet::from([1, 2, 4]), plan: HashSet::new(), soft: HashSet::new() };
         assert_eq!(near(&t, &t.alloc, 9), HashSet::new()); // ordinary points can't go on from either
         let (one, two) = (set_tree(&t, 1.0), set_tree(&t, 2.0));
         assert_eq!(near(&one, &one.alloc, 9), HashSet::from([3]));
