@@ -260,6 +260,28 @@ pub struct DropVerdict {
     pub vs_plan: Option<f64>,
     pub req_level: f64,
     pub alternatives: Vec<(String, Delta)>,
+    /// better on paper, but not as you are: "something you use would stop working"
+    pub blocked: Option<&'static str>,
+}
+/// Why the numbers of this swap don't hold: Path of Building counts what you can't put on or use as if you could.
+fn blocked(d: &Delta) -> Option<&'static str> {
+    if d.attr_problems.iter().any(|p| p.starts_with("it needs")) {
+        Some("you can't put it on yet")
+    } else if !d.attr_problems.is_empty() {
+        Some("something you use would stop working")
+    } else {
+        d.spirit_problem.as_ref().map(|_| "you wouldn't have the spirit for all you use")
+    }
+}
+/// "Intelligence would drop to 26 but you need 57", with who needs it when that's known.
+fn who_needs(problem: &str, now: &Stats, a: &Analysis) -> String {
+    let Some((label, rest)) = problem.split_once(" would drop to ") else { return problem.to_string() };
+    let who = a.you().details.needs.get(&label[..3]);
+    match (who, rest.split_once(" but you need ")) {
+        // (another number: what asked for the most goes away with the swap)
+        (Some(who), Some((have, need))) if need == now.g(&format!("Req{}", &label[..3])).round().to_string() => format!("{who} need{} {need} {label}, and you'd have {have}", if who == "Your support gems" { "" } else { "s" }),
+        _ => problem.to_string(),
+    }
 }
 pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
     if c.error.is_some() || c.results.is_empty() {
@@ -268,6 +290,10 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
     let level = a.level();
     let mut scored: Vec<(String, bool, Delta)> = c.results.iter().map(|r| (r.slot.clone(), r.valid, delta(&r.stats, &c.base))).collect();
     scored.sort_by(|x, y| (y.1 as i32).cmp(&(x.1 as i32)).then(y.2.value.partial_cmp(&x.2.value).unwrap()));
+    // with two slots for it: the one where everything keeps working comes first
+    if let Some(i) = scored.iter().position(|x| x.1 && x.2.value > 0.02 && blocked(&x.2).is_none()).filter(|i| *i > 0 && blocked(&scored[0].2).is_some()) {
+        scored.swap(0, i);
+    }
     let best = &scored[0];
     let mut reasons = vec![];
     let req_level = c.item.req.level;
@@ -284,13 +310,17 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
     } else {
         VerdictKind::Downgrade
     };
+    let blocked = blocked(&best.2).filter(|_| kind != VerdictKind::CantUse);
+    if blocked.is_some() {
+        kind = if kind.is_upgrade() { VerdictKind::KeepForLater } else { VerdictKind::Downgrade };
+    }
     if req_level > level && kind != VerdictKind::CantUse {
         reasons.insert(0, format!("Needs level {req_level} (you're {level})."));
         if v > 0.02 {
             kind = VerdictKind::KeepForLater;
         }
     }
-    reasons.extend(best.2.attr_problems.iter().map(|x| format!("Careful: {x}.")));
+    reasons.extend(best.2.attr_problems.iter().map(|x| format!("Careful: {}.", who_needs(x, &c.base, a))));
     if let Some(s) = &best.2.spirit_problem {
         reasons.push(format!("Careful: {s}."));
     }
@@ -309,6 +339,7 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
         vs_plan,
         req_level,
         alternatives: scored.iter().skip(1).map(|s| (s.0.clone(), s.2.clone())).collect(),
+        blocked: blocked.filter(|_| req_level <= level),
     })
 }
 
@@ -771,6 +802,29 @@ mod tests {
         let (a, b) = (st(&[("Life", 150.0)]), st(&[("Life", 100.0)]));
         assert_eq!(delta(&a, &b).dps_pct, 0.0);
         assert!((delta(&st(&[("CombinedDPS", 50.0)]), &st(&[("CombinedDPS", 100.0)])).dps_pct + 50.0).abs() < 1e-9);
+    }
+    #[test]
+    fn an_item_that_switches_something_off_is_no_upgrade() {
+        // an amulet with +60 to all attributes comes off, and Frost Bomb needs the Intelligence
+        let at = |int: f64, dps: f64| st(&[("Int", int), ("ReqInt", 57.0), ("CombinedDPS", dps), ("TotalEHP", 100.0)]);
+        let mut a = Analysis { you: Some(Default::default()), ..Default::default() };
+        a.you.as_mut().unwrap().details.needs.insert("Int".into(), "Frost Bomb".into());
+        let of = |rows: Vec<(&str, Stats)>| {
+            let results = rows.into_iter().map(|(slot, stats)| CompareRow { slot: slot.into(), valid: true, stats, current: None }).collect();
+            drop_verdict(&CompareResult { base: at(86.0, 100.0), results, ..Default::default() }, &a).unwrap()
+        };
+        let v = of(vec![("Amulet", at(26.0, 150.0))]);
+        assert_eq!((v.kind, v.blocked), (VerdictKind::KeepForLater, Some("something you use would stop working")));
+        assert_eq!(v.reasons, vec!["Careful: Frost Bomb needs 57 Intelligence, and you'd have 26."]);
+        // hardly any gain doesn't make up for it; with enough left it's an upgrade as ever
+        assert_eq!(of(vec![("Amulet", at(26.0, 101.0))]).kind, VerdictKind::Downgrade);
+        assert_eq!((of(vec![("Amulet", at(60.0, 150.0))]).kind, of(vec![("Amulet", at(60.0, 101.0))]).kind), (VerdictKind::BigUpgrade, VerdictKind::Sidegrade));
+        // on the other hand it costs nothing: there it goes
+        let v = of(vec![("Ring 1", at(26.0, 150.0)), ("Ring 2", at(86.0, 130.0))]);
+        assert_eq!((v.kind, v.slot.as_str(), v.blocked), (VerdictKind::BigUpgrade, "Ring 2", None));
+        // one you can't even put on
+        let v = of(vec![("Body Armour", st(&[("Int", 86.0), ("ReqInt", 90.0), ("CombinedDPS", 150.0), ("TotalEHP", 100.0)]))]);
+        assert_eq!((v.kind, v.blocked), (VerdictKind::KeepForLater, Some("you can't put it on yet")));
     }
     #[test]
     fn a_missed_requirement_says_what_happened() {
