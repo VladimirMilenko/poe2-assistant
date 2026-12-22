@@ -20,7 +20,7 @@ impl MainView {
         let me = cx.entity();
         let s = self.store.read(cx);
         let groups: Vec<&Group> = a.you().details.groups.iter().filter(|g| g.gems.iter().any(|x| !x.name.trim().is_empty())).collect();
-        let low: Vec<&Gem> = groups.iter().flat_map(|g| g.gems.iter()).filter(|x| x.can_level()).collect();
+        let low: Vec<&Gem> = groups.iter().flat_map(|g| g.to_level()).collect();
         let levels = a.gem_level_impact.as_ref().filter(|g| g.error.is_none() && !low.is_empty()).map(|g| delta(&g.after, &g.before));
         let plan = a.divergence.as_ref().and_then(|d| d.support_plan.as_ref());
         // the steps the plan has here lead, with the words and the numbers Home shows
@@ -38,7 +38,7 @@ impl MainView {
         };
         let gem_rows = || rows(low.iter().map(|x| slim_row().child(body(x.name.clone()).flex_1()).child(body(inks(&[(format!("{} → ", x.level), SOFT), (format!("{}", x.max_level.unwrap_or(x.level)), INK)])).flex_none().font_features(tabular()))));
         const HOW_GEMS: &str = "Use an uncut gem of the higher level on each, from drops or a gem vendor.";
-        let step_part = |st: &Step| if st.kind == StepKind::Gems && !low.is_empty() { col().gap(px(S12)).child(small(HOW_GEMS)).child(gem_rows()) } else { how_lines(&st.how, true) };
+        let step_part = |st: &Step| if st.kind == StepKind::Gems && !low.is_empty() { col().gap(px(S12)).child(small(HOW_GEMS)).child(gem_rows()) } else { how_lines(&st.how, true) }.children(st.note.clone().map(small));
         let swap_card = swap.as_ref().map(|(p, d)| object().child(supports(p, d, !swap_first)));
         let gems = (!low.is_empty()).then(|| {
             let heading = row()

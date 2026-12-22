@@ -52,6 +52,8 @@ pub struct Step {
     pub why: String,
     /// concrete instructions, in order ("Allocate Advanced Munitions", "Replace Ice Bite II with …")
     pub how: Vec<String>,
+    /// something to know that isn't an instruction
+    pub note: Option<String>,
     /// measured gain on top of the previous steps
     pub gain: Delta,
     /// whole character after this step
@@ -104,7 +106,7 @@ pub struct Context {
 // 1. `Lab` measures hypothetical characters with PoB (`Bridge.evalPlan`), in short batches so item checks aren't held up.
 // 2. Each search proposes a `Change` on top of what earlier searches settled: gem levels, items you own, unspent points,
 //    supports, respec, next points, gear.
-// 3. `think` puts the changes in order (free → gold → next levels → to find; within a group the most useful first) and
+// 3. `think` puts the changes in order (free first, then the most useful, easy ones with a head start) and
 //    measures the whole sequence once more, from scratch: every step's gain is on top of the steps before it.
 
 /// A hypothetical difference from the character as it is.
@@ -1069,7 +1071,7 @@ struct Draft {
     keep: bool,
 }
 fn draft(id: impl Into<String>, kind: StepKind, cost: Cost, tab: Tab, title: String, why: String, how: Vec<String>, change: Change) -> Draft {
-    Draft { step: Step { id: id.into(), kind, cost, title, why, how, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab }, change, keep: false }
+    Draft { step: Step { id: id.into(), kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab }, change, keep: false }
 }
 
 static LATEST: Mutex<Option<(String, Arc<BrainPlan>)>> = Mutex::new(None);
@@ -1105,6 +1107,7 @@ impl State {
 #[derive(Default)]
 struct Drafts {
     free: Vec<Draft>,
+    gems: Vec<Draft>,
     gold: Vec<Draft>,
     later: Vec<Draft>,
     find: Vec<Draft>,
@@ -1146,7 +1149,7 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     plan_gear(lab, a, ctx, &st, &mut out)?;
     mark(lab, "gear");
 
-    let (mut plan, cases) = assemble(lab, &base, out)?;
+    let (mut plan, cases) = assemble(lab, a, &base, out, ctx.ssf)?;
     plan.insights = insights(a, &plan.now, &tree, &alone, &skill);
     plan.evals = lab.evals;
     plan.ms = lab.t0.elapsed().as_millis() as u64;
@@ -1158,7 +1161,7 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     Ok((plan, cases))
 }
 
-/// Free: gem levels.
+/// Gem levels: each takes an uncut gem of the new level (they drop all the time, and the gem vendor has them), so not free.
 fn plan_gems(lab: &mut Lab, st: &mut State, out: &mut Drafts, skill: &str) -> anyhow::Result<()> {
     let (c, waits) = gem_levels(lab, &st.on, &st.now)?;
     if c.levels.is_empty() {
@@ -1175,10 +1178,10 @@ fn plan_gems(lab: &mut Lab, st: &mut State, out: &mut Drafts, skill: &str) -> an
     let has_main = ks.iter().any(|k| Some(k.0) == main);
     let why = if has_main && n > 1 { format!("You already meet the requirements, and {skill} is one of them.") } else { "You already meet the requirements.".to_string() };
     let title = if n == 1 { format!("Level up {}", name(ks[0]).name) } else { format!("Level up {n} gems") };
-    let mut d = draft("gems", StepKind::Gems, Cost::Free, Tab::Skills, title, why, how, c.clone());
+    let mut d = draft("gems", StepKind::Gems, Cost::Find, Tab::Skills, title, why, how, c.clone());
     d.keep = has_main;
     st.settle(lab, &c)?;
-    out.free.push(d);
+    out.gems.push(d);
     Ok(())
 }
 
@@ -1277,7 +1280,7 @@ fn plan_points(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, uns
     for i in (0..3).filter(|i| was[*i] > 0.0 && is[*i] < was[*i]) {
         d.step.why += &format!(" Your gems and gear need {:.0} {} and you have {:.0}: this gets you to {:.0}.", start.g(ATTRS[i].1), ATTRS[i].2, start.g(ATTRS[i].0), st.now.g(ATTRS[i].0));
     }
-    d.step.how.extend(off_build);
+    d.step.note = off_build;
     d.keep = true;
     out.free.push(d);
     Ok(())
@@ -1372,7 +1375,7 @@ fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut 
             if far > 0 {
                 d.step.why += &format!(" {} takes {} more after these; with it you'd have {}.", g[0], points(far), gain_words(&crate::assess::delta(&sp.after, &st.now)));
             }
-            d.step.how.extend(off_build);
+            d.step.note = off_build;
             st.settle(lab, &change)?;
             out.later.push(d);
         }
@@ -1409,21 +1412,31 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
     Ok(())
 }
 
-/// Free and to-find steps don't depend on each other: the most useful first. Then the whole sequence is measured once
+/// Free steps first, then everything that takes something: the most useful first, with a head start for what is easy to get
+/// (uncut gems drop all the time, a good rare takes luck or money). Then the whole sequence is measured once
 /// more from scratch, so every gain is on top of the steps before it.
-fn assemble(lab: &mut Lab, base: &Stats, d: Drafts) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
     let none = Change::default();
     let mut on = none.clone();
     let mut now = base.clone();
     let mut drafts: Vec<Draft> = vec![];
-    for (mut group, sort, max) in [(d.free, true, 5), (d.gold, false, 1), (d.later, false, 1), (d.find, true, 4)] {
+    let ease = |k: StepKind| match k {
+        StepKind::Gems => 3.0,
+        StepKind::Supports => 2.0,
+        StepKind::Points | StepKind::Respec => 1.5,
+        StepKind::Wear => 1.0,
+        StepKind::Gear => if ssf { 0.5 } else { 1.0 },
+    };
+    let paid: Vec<Draft> = d.gems.into_iter().chain(d.gold).chain(d.later).chain(d.find).collect();
+    for (mut group, max) in [(d.free, 5), (paid, 7)] {
         let mut took = 0;
         while !group.is_empty() && took < max {
             let res = lab.measure(&on, &group.iter().map(|d| d.change.clone()).collect::<Vec<_>>())?;
-            let v = res.into_iter().enumerate().filter_map(|(i, r)| r.filter(|r| !breaks(r, &now)).map(|r| (i, worth(&r, &now), r)));
-            // support gems come before gear: any uncut gem will do, a good rare takes luck. (Without sorting the group has one step.)
-            let rank = |x: &(usize, f64, Stats)| x.1 + if group[x.0].step.kind == StepKind::Supports { 10.0 } else { 0.0 };
-            let top = if sort { v.max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0))) } else { v.into_iter().next() };
+            let v: Vec<(usize, f64, Stats)> = res.into_iter().enumerate().filter_map(|(i, r)| r.filter(|r| !breaks(r, &now)).map(|r| (i, worth(&r, &now), r))).collect();
+            // the next points were chosen for the tree as it is after the respec
+            let respec = v.iter().any(|x| group[x.0].step.kind == StepKind::Respec);
+            let rank = |x: &(usize, f64, Stats)| x.1 * ease(group[x.0].step.kind);
+            let top = v.into_iter().filter(|x| !(respec && group[x.0].step.cost == Cost::Later)).max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0)));
             let Some((i, gain, r)) = top else { break };
             let d = group.remove(i);
             if gain >= 0.01 || (gain > -0.005 && (d.keep || fixes(&r, &now))) {
@@ -1431,6 +1444,8 @@ fn assemble(lab: &mut Lab, base: &Stats, d: Drafts) -> anyhow::Result<(BrainPlan
                 now = r;
                 drafts.push(d);
                 took += 1;
+            } else if d.step.kind == StepKind::Respec {
+                group.retain(|x| x.step.cost != Cost::Later);
             }
         }
     }
@@ -1447,7 +1462,7 @@ fn assemble(lab: &mut Lab, base: &Stats, d: Drafts) -> anyhow::Result<(BrainPlan
         let r = r.ok_or_else(|| anyhow::anyhow!("step {} can't be measured", s.id))?;
         s.gain = crate::assess::delta(&r, &before);
         if s.why.is_empty() {
-            s.why = why_gear(&r, &before);
+            s.why = why_gear(a, s.slot.as_deref(), &r, &before);
         }
         if s.cost == Cost::Free {
             plan.free = r.clone();
@@ -1471,9 +1486,12 @@ pub fn plan_text(p: &BrainPlan) -> String {
             Cost::Free => "free, now".to_string(),
             Cost::Gold(g) => format!("{g:.0} gold"),
             Cost::Later => "with the next level-ups".into(),
-            Cost::Find => "has to be found, crafted or bought".into(),
+            Cost::Find => match s.kind {
+                StepKind::Gems | StepKind::Supports => "takes uncut gems, from drops or the gem vendor",
+                _ => "has to be found, crafted or bought",
+            }.into(),
         };
-        l.push(format!("{}. {} [{cost}]: {} on top of the steps before. {} How: {}", i + 1, s.title, say(&s.gain), s.why, s.how.join(" | ")));
+        l.push(format!("{}. {} [{cost}]: {} on top of the steps before. {} How: {} {}", i + 1, s.title, say(&s.gain), s.why, s.how.join(" | "), s.note.as_deref().unwrap_or("")));
     }
     if p.steps.is_empty() {
         l.push("Nothing measured better than what the character has now.".into());
@@ -1726,11 +1744,16 @@ fn why_passives(t: &Tree, order: &[i64], after: &Stats, before: &Stats, has_plan
         format!("It's {what} within reach.")
     }
 }
-fn why_gear(after: &Stats, before: &Stats) -> String {
+fn why_gear(a: &Analysis, slot: Option<&str>, after: &Stats, before: &Stats) -> String {
     let d = crate::assess::delta(after, before);
     let res: Vec<String> = ["Fire", "Cold", "Lightning"].iter().map(|e| (e.to_lowercase(), before.g(&format!("{e}Resist")), after.g(&format!("{e}Resist")))).filter(|x| x.2 >= x.1 + 5.0).map(|x| format!("{} from {:.0}% to {:.0}%", x.0, x.1, x.2)).collect();
     if d.dps_pct >= 10.0 && d.dps_pct > d.ehp_pct {
-        format!("Your damage goes up by {:.0}%.", d.dps_pct)
+        // how far behind the worn one is says more than repeating the gain
+        let worn = slot.and_then(|s| a.you().details.items.get(s)).map(|i| &i.summary);
+        match worn.filter(|w| w.req.level > 0.0 && a.level() - w.req.level >= 6.0) {
+            Some(w) => format!("{} is an item for level {:.0} and you're {:.0}, so its damage has fallen behind.", w.display_name(), w.req.level, a.level()),
+            None => String::new(), // the gain says it
+        }
     } else if !res.is_empty() {
         format!("It raises resistances you're short of: {}.", list(&res))
     } else if d.life >= 10.0 {
@@ -1846,9 +1869,9 @@ pub fn demo(a: &Analysis) -> BrainPlan {
         t
     };
     let defs: [(&str, StepKind, Cost, &str, &str, &[&str], f64, f64, Option<&str>, Tab); 6] = [
-        ("gems", StepKind::Gems, Cost::Free, "Level up 6 gems", "You already meet the requirements, and it costs nothing.", &["Permafrost Bolts 9 → 10", "Fragmentation Rounds 9 → 10", "Herald of Ice 5 → 10"], 1.06, 1.0, None, Tab::Skills),
+        ("gems", StepKind::Gems, Cost::Find, "Level up 6 gems", "You already meet the requirements.", &["Permafrost Bolts 9 → 10", "Fragmentation Rounds 9 → 10", "Herald of Ice 5 → 10"], 1.06, 1.0, None, Tab::Skills),
         ("points", StepKind::Points, Cost::Free, "Spend 4 points toward Full Salvo", "It is the strongest damage you can reach from your tree.", &["Reload Speed", "Reload Speed", "Advanced Munitions", "Full Salvo"], 1.24, 1.0, None, Tab::Passives),
-        ("supports", StepKind::Supports, Cost::Free, "Swap Ice Bite II for Close Combat II", "You fight close, so the bonus is almost always active.", &["Remove Ice Bite II from Permafrost Bolts", "Socket Close Combat II"], 1.11, 1.0, None, Tab::Skills),
+        ("supports", StepKind::Supports, Cost::Find, "Swap Ice Bite II for Close Combat II", "You fight close, so the bonus is almost always active.", &["Remove Ice Bite II from Permafrost Bolts", "Socket Close Combat II"], 1.11, 1.0, None, Tab::Skills),
         ("wear-Boots", StepKind::Wear, Cost::Free, "Wear the Lizardscale Boots in your backpack", "They cover your missing cold resistance.", &["Equip Doom Stride, Lizardscale Boots"], 1.0, 1.18, Some("Boots"), Tab::Gear),
         ("respec", StepKind::Respec, Cost::Gold(2592.0), "Move 4 points into Advanced Munitions", "Those passives do nothing for your main skill.", &["Refund Mana Regeneration ×3", "Take Advanced Munitions"], 1.08, 0.99, None, Tab::Passives),
         ("gear-Weapon 1", StepKind::Gear, Cost::Find, "Find a better crossbow", "Your weapon is the biggest single limit on your damage.", &["Bombard Crossbow with 85–109% increased Physical Damage and added Cold Damage"], 1.71, 1.0, Some("Weapon 1"), Tab::Gear),
@@ -1858,7 +1881,7 @@ pub fn demo(a: &Analysis) -> BrainPlan {
     for (id, kind, cost, title, why, how, d, e, slot, tab) in defs {
         let after = scaled(&cur, d, e);
         let f = cost == Cost::Free;
-        steps.push(Step { id: id.into(), kind, cost, title: title.into(), why: why.into(), how: how.iter().map(|x| x.to_string()).collect(), gain: delta(&after, &cur), after: after.clone(), nodes: vec![], slot: slot.map(String::from), tab });
+        steps.push(Step { id: id.into(), kind, cost, title: title.into(), why: why.into(), how: how.iter().map(|x| x.to_string()).collect(), note: None, gain: delta(&after, &cur), after: after.clone(), nodes: vec![], slot: slot.map(String::from), tab });
         cur = after;
         if f {
             free = cur.clone();

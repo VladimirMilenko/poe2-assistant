@@ -614,6 +614,7 @@ impl MainView {
                     .gap(px(S16))
                     .child(side_head(&st.title, &st.gain, &st.why))
                     .child(how_lines(&st.how, true))
+                    .children(st.note.clone().map(small))
                     .when(!ids.is_empty(), |d| d.child(row().pt(px(S4)).child(primary("tree-show", "Show me").on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx)))))),
             );
         } else if let Some((id, name, n, d, path)) = wins.first().cloned() {

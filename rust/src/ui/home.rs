@@ -20,6 +20,8 @@ struct Todo {
     how: Vec<String>,
     /// the lines of `how` only work in this order
     in_order: bool,
+    /// something to know that isn't an instruction
+    note: Option<String>,
     gain: Option<Delta>,
     /// at the end of the row when there's no gain to show: "16%, aim for 75%"
     now: Option<String>,
@@ -39,12 +41,18 @@ impl Todo {
             why: Some(sentences(&s.why)).filter(|w| !w.is_empty()),
             how: if how.len() < s.how.len() { s.how.clone() } else { how },
             in_order: matches!(s.kind, StepKind::Points | StepKind::Respec | StepKind::Supports),
+            note: s.note.clone(),
             gain: Some(s.gain.clone()),
             now: None,
             takes: match s.cost {
                 Cost::Free => None,
                 Cost::Gold(g) => Some(format!("Costs {} gold", super::tabs::gold(g))),
-                Cost::Find => Some("Find, craft or buy one".into()),
+                Cost::Later => Some("With your next level-ups".into()),
+                Cost::Find => Some(match s.kind {
+                    StepKind::Gems => "Takes uncut gems, from drops or the vendor",
+                    StepKind::Supports => "Takes an uncut support gem",
+                    _ => "Find, craft or buy one",
+                }.into()),
             },
             tab: s.tab,
             slot: s.slot.clone(),
@@ -59,7 +67,7 @@ impl Todo {
             (why, how) = (Some("You already meet the requirements.".into()), all_gems(an));
         }
         let now = (a.id == "res").then(|| format!("{}%, aim for 75%", lowest_res(an).round()));
-        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, gain: a.impact.clone(), now, takes: None, tab: a.tab, slot, nodes: vec![] }
+        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gain: a.impact.clone(), now, takes: None, tab: a.tab, slot, nodes: vec![] }
     }
     /// "Show me on the tree"
     fn go_label(&self) -> &'static str {
@@ -91,12 +99,13 @@ impl Todo {
     }
     /// What to do, line by line.
     fn steps(&self) -> Option<Div> {
-        (!self.how.is_empty()).then(|| how_lines(&self.how, self.in_order))
+        (!self.how.is_empty() || self.note.is_some())
+            .then(|| col().gap(px(S12)).when(!self.how.is_empty(), |d| d.child(how_lines(&self.how, self.in_order))).children(self.note.clone().map(|n| small(n).max_w(px(620.)))))
     }
 }
 /// Every gem that can be higher: "Herald of Ice 5 → 10".
 pub fn all_gems(a: &Analysis) -> Vec<String> {
-    a.you().details.groups.iter().flat_map(|g| g.gems.iter()).filter(|x| x.can_level()).map(|x| format!("{} {} → {}", x.name, x.level, x.max_level.unwrap_or(x.level))).collect()
+    a.you().details.groups.iter().flat_map(|g| g.to_level()).map(|x| format!("{} {} → {}", x.name, x.level, x.max_level.unwrap_or(x.level))).collect()
 }
 fn lowest_res(a: &Analysis) -> f64 {
     let st = &a.you().state.stats;
@@ -128,17 +137,24 @@ fn headline(p: &BrainPlan) -> (Vec<(String, u32)>, String) {
     if p.steps.is_empty() {
         return (vec![("You're in good shape".into(), INK)], "Nothing beats what you have right now. This page looks again when you level up or your gear changes.".into());
     }
+    let line = |f: fn(&crate::model::Stats) -> f64, to: &crate::model::Stats, what: &str| format!("{what} goes from {} to {}", n(f(&p.now)), n(f(to)));
     let (goal, how) = if free > 0 { (&p.free, ", for free") } else { (&p.full, "") };
     let ratio = |f: fn(&crate::model::Stats) -> f64| f(goal) / f(&p.now).max(1.0);
-    let (f, what): (fn(&crate::model::Stats) -> f64, &str) = if ratio(dps_of) >= ratio(ehp_of) { (dps_of, "damage") } else { (ehp_of, "tankiness") };
+    // damage or tankiness: with free steps, what they do most; otherwise what the first step is about
+    let damage = if free > 0 { ratio(dps_of) >= ratio(ehp_of) } else { p.steps[0].gain.dps_pct >= p.steps[0].gain.ehp_pct && ratio(dps_of) > 1.0 };
+    let (f, what): (fn(&crate::model::Stats) -> f64, &str) = if damage { (dps_of, "damage") } else { (ehp_of, "tankiness") };
     let says = vec![(format!("{} → ", n(f(&p.now))), SOFT), (format!("{} {what}{how}", n(f(goal))), INK)];
     let mut note = match free {
-        0 => "Everything that costs nothing is done. Better gear comes next.".to_string(),
+        0 => {
+            let (g, other) = if damage { (ehp_of as fn(&crate::model::Stats) -> f64, "tankiness") } else { (dps_of as fn(&crate::model::Stats) -> f64, "damage") };
+            let too = if g(&p.full) > g(&p.now) * 1.03 { format!(", and {}", line(g, &p.full, other)) } else { String::new() };
+            format!("That's with every step below{too}. The step that's worth most comes first.")
+        }
         1 => "One change you can make right now.".to_string(),
         k => format!("{} changes you can make right now, in this order.", crate::assess::cap(&count(k))),
     };
     if free > 0 && f(&p.full) > f(goal) * 1.03 {
-        note += &format!(" After that, better gear takes you to {}.", n(f(&p.full)));
+        note += &format!(" After that, the steps below take you to {}.", n(f(&p.full)));
     }
     (says, note)
 }
@@ -218,7 +234,7 @@ impl MainView {
         });
         out = out.child(first);
         if !later.is_empty() {
-            out = out.child(section("After that", Some("These cost gold, or need an item you don't have yet. Each gain counts on top of the steps before it.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
+            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet. Each gain counts on top of the steps before it.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me)))));
         }
 
         out = out.child(self.standing(&a, plan.as_deref(), &store));

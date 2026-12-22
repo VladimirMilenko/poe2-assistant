@@ -215,6 +215,10 @@ impl Group {
     pub fn active(&self) -> Option<&Gem> {
         self.gems.iter().find(|g| !g.support && !g.name.is_empty())
     }
+    /// Skill gems that can be higher now. A skill that comes with an item has no gem to level.
+    pub fn to_level(&self) -> impl Iterator<Item = &Gem> {
+        self.gems.iter().filter(|x| !self.from_item && x.can_level())
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PassiveNode {

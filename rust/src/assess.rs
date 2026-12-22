@@ -453,7 +453,7 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
     }
 
     // gem levels
-    let under: Vec<&Gem> = you.details.groups.iter().flat_map(|g| g.gems.iter().filter(|x| x.can_level())).collect();
+    let under: Vec<&Gem> = you.details.groups.iter().flat_map(|g| g.to_level()).collect();
     if !under.is_empty() {
         let imp = a.gem_level_impact.as_ref().filter(|g| g.error.is_none()).map(|g| delta(&g.after, &g.before));
         let names: Vec<String> = under.iter().take(4).map(|x| format!("{} ({} → {})", x.name, x.level, x.max_level.unwrap_or(x.level))).collect();
@@ -684,7 +684,7 @@ pub fn health_checks(a: &Analysis) -> Vec<Health> {
         tab: Tab::Stats,
         text: if attr.is_empty() { "All requirements met".into() } else { attr.iter().map(|k| format!("{k} {}/{}", s.g(k).round(), s.g(&format!("Req{k}")).round())).collect::<Vec<_>>().join(", ") },
     });
-    let gems = you.details.groups.iter().flat_map(|g| g.gems.iter()).filter(|x| x.can_level()).count();
+    let gems = you.details.groups.iter().flat_map(|g| g.to_level()).count();
     out.push(Health {
         key: "gems",
         label: "Gem levels",

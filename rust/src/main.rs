@@ -396,6 +396,9 @@ mod selftest {
             for h in &x.how {
                 println!("       · {h}");
             }
+            if let Some(n) = &x.note {
+                println!("       ({n})");
+            }
         }
         for i in &p.insights {
             println!("  ! {}: {}", i.title, i.text);
