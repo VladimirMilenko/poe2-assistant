@@ -487,7 +487,7 @@ impl MainView {
                 press_row(SharedString::from(format!("h-{}", h.key)))
                     .child(col().gap(px(2.)).flex_1().child(body(h.label)).child(small(sentences(&h.text)).text_color(c(WARN))))
                     .child(arrow())
-                    .when_some(crate::assess::glossary(h.key), |d, g| d.tooltip(move |_, cx| cx.new(|_| TipView(g.into())).into()))
+                    .when_some(crate::assess::glossary(h.key, a.maps.is_some()), |d, g| d.tooltip(move |_, cx| cx.new(|_| TipView(g.into())).into()))
                     .on_click(on(store, move |s, cx| s.set_tab(tab, cx)))
             }));
         section("Where you stand", None)

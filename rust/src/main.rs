@@ -131,8 +131,11 @@ mod selftest {
             combat: crate::assistant::CombatReq { mode: "clear".into(), overrides: Default::default() },
             // --account: the character last synced from the PoE account (state dir), instead of a file
             character_json: std::env::args().any(|x| x == "--account").then(crate::config::stored_character).flatten().map(|c| c.json),
-            // POE2_BOSS=Ketzuli: get ready for that fight
-            boss: std::env::var("POE2_BOSS").ok().and_then(|n| crate::boss::all().iter().find(|b| b.name.contains(&n))).map(|b| b.fight()),
+            // POE2_BOSS=Ketzuli: get ready for that fight (two bosses are in the campaign and in maps: the act says which)
+            boss: std::env::var("POE2_BOSS").ok().and_then(|n| {
+                let named = || crate::boss::all().iter().filter(|b| b.name.contains(&n));
+                named().find(|b| (b.act >= 7) == (act == "endgame")).or(named().next()).map(|b| b.fight())
+            }),
             // POE2_MAPS=74: for maps of that level. POE2_MAPS_CHOICE=damage: more damage first, instead of resistances
             maps: (act == "endgame").then(|| crate::maps::Maps::new(std::env::var("POE2_MAPS").ok().and_then(|l| l.parse().ok()).unwrap_or(69), (std::env::var("POE2_MAPS_CHOICE").as_deref() == Ok("damage")).then_some(crate::maps::Choice::Damage))),
             ..Default::default()
@@ -272,7 +275,7 @@ mod selftest {
                 }
                 if let Some(u) = crate::extras::utility_advice(&a, &m, 0) {
                     println!("utility: {} flasks, {} charms, slots {:?}; suggest {:?}; flask upgrades {:?}", u.flasks.len(), u.charms.len(), u.charm_slots, u.suggest.iter().map(|x| &x.0).collect::<Vec<_>>(), u.flask_upgrades);
-                    for c in crate::extras::boss_prep(&a, Some(&u), req.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.name == f.name))) {
+                    for c in crate::extras::boss_prep(&a, Some(&u), req.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.fight() == *f))) {
                         println!("  prep {} {}: {}", if c.ok { "ok " } else { "!! " }, c.label, c.text);
                     }
                 }
@@ -467,7 +470,7 @@ mod selftest {
         let dps = crate::combat::dps_of;
         let ehp = crate::combat::ehp_of;
         println!("PLAN ({} evals, {} ms; {} points to spend, {} owned items): now {:.0} dps {:.0} ehp → free {:.0} / {:.0} → all {:.0} / {:.0}", p.evals, p.ms, ctx.unspent, ctx.owned.len(), dps(&p.now), ehp(&p.now), dps(&p.free), ehp(&p.free), dps(&p.full), ehp(&p.full));
-        if let Some(b) = p.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.name == f.name)) {
+        if let Some(b) = p.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.fight() == *f)) {
             println!("  for {} in {}: {} {}", b.name, b.area, b.hits_with(), crate::boss::stand(&p.now, &b.damage).unwrap_or_default());
             let h = |s: &crate::model::Stats| ["Physical", "Fire", "Cold", "Lightning", "Chaos"].map(|t| format!("{} {:.0}", t.to_lowercase(), s.g(&format!("{t}MaximumHitTaken")))).join(", ");
             println!("  biggest hits survived: {} → {}", h(&p.now), h(&p.full));

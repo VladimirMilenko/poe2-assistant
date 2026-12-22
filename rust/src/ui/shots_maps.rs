@@ -139,17 +139,32 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     let _ = until(store, cx, |s| s.thinking_of_other() && !s.busy && !s.brain_busy).await;
     wait(300, cx).await;
     let shown = store.read_with(cx, |s, _| (s.analysis.clone(), s.brain.clone()));
-    let mut worst = 0;
+    let answer = |s: &Store| s.check.as_ref().and_then(|c| serde_json::to_value(&c.compare).ok());
+    let (mut worst, mut said) = (0, vec![]);
     for n in 41..46 {
         let t = Instant::now();
         store.update(cx, |s, cx| s.check_item(ring(n), true, cx));
         let ok = until(store, cx, |s| !s.checking).await;
         worst = worst.max(t.elapsed().as_millis());
         check(ok && store.read_with(cx, |s, _| s.check.is_some() && same(s, &shown)), "an item check while the other way is worked out");
+        said.push(store.read_with(cx, |s, _| answer(s)));
     }
     println!("     the slowest of them: {worst} ms");
     let ok = until(store, cx, idle).await;
     check(ok && store.read_with(cx, |s, _| s.map_choice().map_or(false, |c| c.both.is_some()) && followed(s)), "and the other way still arrives");
+    // the same items again: with nothing else going on, and right after the way changed
+    for (to, what) in [(None, "afterwards"), (Some(Resistances), "after switching"), (Some(Damage), "after switching back")] {
+        if let Some(to) = to {
+            choose(to, cx);
+        }
+        let mut same = said[0] != said[1];
+        for (n, was) in (41..46).zip(&said) {
+            store.update(cx, |s, cx| s.check_item(ring(n), true, cx));
+            same &= until(store, cx, |s| !s.checking).await && store.read_with(cx, |s, _| was.is_some() && answer(s) == *was);
+        }
+        check(same && store.read_with(cx, |s, _| fits(s)), &format!("item checks answer the same {what}"));
+    }
+    let _ = until(store, cx, idle).await;
 
     // ── the path ──
     let go = |code: &str, level: u32, cx: &mut AsyncApp| store.update(cx, |s, cx| {
@@ -174,6 +189,23 @@ pub async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     let _ = until(store, cx, |s| !s.busy && idle(s)).await;
     go("MapSteppe", 65, cx);
     check(goal(cx) == Some(Goal::Boss(west)), "in a map: the first gateway again");
+    // someone called Me dies there twice, and someone else of yours dies in another map
+    let play = |who: &str, cx: &mut AsyncApp| store.update(cx, |s, _| s.svc.log.status.lock().unwrap().character = Some(who.into()));
+    let die = |who: &str, cx: &mut AsyncApp| store.update(cx, |s, cx| s.on_event(Event::Death(who.into()), cx));
+    let shows = |cx: &mut AsyncApp| store.read_with(cx, |s, _| crate::mapwords::next_text(&s.goal().expect("in maps"), &s.analysis.as_ref().expect("a character").you().state.stats, s.brain.as_deref(), &s.trail(), s.hc_mode(), crate::account::now_ms()).1);
+    play("Me", cx);
+    die("Me", cx);
+    let once = shows(cx);
+    die("Me", cx);
+    check(!once.contains("You died") && shows(cx).starts_with("You died twice in maps like these lately."), "two deaths in maps: the next place says so");
+    check(store.read_with(cx, |s, _| s.death.as_ref().map_or(false, |d| !d.0.cause.join(" ").contains("campaign"))), "and what killed you isn't about the campaign");
+    store.update(cx, |s, _| { s.boss_who = "Me".into(); s.st.bosses.insert("Me".into(), s.st.bosses.get("").cloned().unwrap_or_default()); s.st.acts.insert("Other".into(), Default::default()) });
+    play("Other", cx);
+    let mine = store.read_with(cx, |s, _| s.trail());
+    go("MapCrypt", 70, cx);
+    die("Other", cx);
+    check(store.read_with(cx, |s, _| s.trail() == mine && s.st.bosses.get("Other").map_or(false, |p| p.trail.deaths.len() == 1)), "another character of yours: it's their map and their death");
+    store.update(cx, |s, _| { s.boss_who = String::new(); (s.st.bosses.remove("Me"), s.st.bosses.remove("Other"), s.st.acts.remove("Other")); s.svc.log.status.lock().unwrap().character = None });
     go(&west.area_id, 69, cx);
     let back = |ms: i64, cx: &mut AsyncApp| store.update(cx, |s, _| if let Some(i) = s.boss_progress_mut().trail.inside.as_mut() { i.since -= ms });
     back(90_000, cx);

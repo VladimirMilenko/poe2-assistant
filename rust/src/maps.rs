@@ -153,7 +153,7 @@ fn few() -> [f64; 2] {
 }
 /// (hits survived, type, biggest hit of it) for your weakest type. A type without a number can't kill you; without any number there's
 /// nothing to say. Chaos counts for less, as in Path of Building: monsters do less of it.
-fn weakest(s: &Stats, level: u32) -> Option<(f64, &'static str, f64)> {
+pub fn weakest(s: &Stats, level: u32) -> Option<(f64, &'static str, f64)> {
     [("Physical", "physical", 1.0), ("Fire", "fire", 1.0), ("Cold", "cold", 1.0), ("Lightning", "lightning", 1.0), ("Chaos", "chaos", 0.4)]
         .into_iter()
         .filter_map(|(k, ty, share)| s.get(&format!("{k}MaximumHitTaken")).filter(|h| *h > 0.0).map(|h| (h / share / at(&DAMAGE, level), ty, h)))
@@ -298,6 +298,17 @@ pub fn worth_of_maps(after: &Stats, before: &Stats) -> f64 {
 fn hits_of(s: &Stats) -> Option<f64> {
     crate::boss::holds(s, &HITS)
 }
+/// ("physical", 12.0): what a change does to the biggest hit you survive, of the type it counts most for. It can go up while tankiness
+/// goes down, and is why such a step is in the plan. None when off, or when no type moves by 3% or more.
+pub fn hits_gain(after: &Stats, before: &Stats) -> Option<(String, f64)> {
+    if !on() || crate::boss::aiming() {
+        return None;
+    }
+    let hit = |s: &Stats, ty: &str| s.get(&format!("{ty}MaximumHitTaken")).filter(|h| *h > 0.0);
+    let by = HITS.iter().filter_map(|(ty, share)| Some((*ty, *share, hit(after, ty)? / hit(before, ty)?)));
+    let (ty, _, by) = by.max_by(|a, b| (a.1 * a.2.ln()).abs().total_cmp(&(b.1 * b.2.ln()).abs()))?;
+    ((by - 1.0).abs() >= 0.03).then(|| (ty.to_lowercase(), (by - 1.0) * 100.0))
+}
 /// No resistance at its limit falls below it, and no more points are missing than before. True when off.
 pub fn keeps_caps(after: &Stats, before: &Stats) -> bool {
     !on() || (drops(after, before).is_empty() && missing(after) <= missing(before) + ROUNDING)
@@ -391,13 +402,17 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brai
             return fails;
         }
     };
-    let Some(raw) = a.you().details.items.values().next().map(|i| i.raw.clone()) else { return fails };
+    // what you wear with more on it, so there's something to say about it
+    let Some(raw) = a.you().details.items.values().next().map(|i| format!("{}\n+60 to maximum Life\n+12% to Fire Resistance\n", i.raw.trim_end())) else { return fails };
+    let answer = |r: &Request| svc.assistant.analyze(r).and_then(|a| svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw)).ok().and_then(|c| serde_json::to_value(c).ok());
     let item_check = || {
         let t = Instant::now();
-        let ok = svc.assistant.analyze(req).and_then(|a| svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw)).is_ok();
-        (t.elapsed().as_secs_f64() * 1000.0, ok)
+        let got = answer(req);
+        (t.elapsed().as_secs_f64() * 1000.0, got)
     };
     let quiet = item_check();
+    let right = quiet.1.clone().filter(|c| c["results"].as_array().is_some_and(|r| r.iter().any(|r| r["stats"] != c["base"])));
+    check(right.is_some(), "an item check says nothing");
     let done = std::sync::atomic::AtomicBool::new(false);
     let t = Instant::now();
     let (made, mut waits) = std::thread::scope(|x| {
@@ -415,7 +430,7 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brai
     });
     let ms = t.elapsed().as_millis();
     let after = item_check();
-    check(quiet.1 && after.1 && waits.iter().all(|w| w.1), "an item check fails while the other way is worked out");
+    check(after.1 == right && waits.iter().all(|w| w.1 == right), "an item check answers something else while the other way is worked out, or after it");
     waits.sort_by(|a, b| a.0.total_cmp(&b.0));
     println!("the other way: {ms} ms on the side. An item check takes {:.0} ms before, {:.0} ms during it ({:.0} at worst, {} checks), {:.0} ms after", quiet.0, waits.get(waits.len() / 2).map_or(0.0, |w| w.0), waits.last().map_or(0.0, |w| w.0), waits.len(), after.0);
     let w = match made {
@@ -449,14 +464,15 @@ pub fn selftest(svc: &crate::service::Services, req: &Request, ctx: &crate::brai
     let butt_in = || { if count() == 5 { let _ = svc.assistant.analyze(&elsewhere); } false };
     check(matches!(think_aside(svc, req, &other, ctx, &butt_in), Ok(None)), "it goes on with another character");
     check(matches!(think_aside(svc, req, &other, ctx, &|| false), Ok(None)), "it starts with another character");
-    check(item_check().1, "the shown analysis doesn't come back");
+    check(item_check().1 == right, "the shown analysis doesn't come back");
 
     // the same as asking for it in the first place
     let t = Instant::now();
     check(take_over(svc, &w).is_ok(), "switching");
     println!("  switched in {} ms", t.elapsed().as_millis());
     let there = latest(Some(&other.key())).map_or(false, |l| Arc::ptr_eq(&l, &w.plan)) && svc.assistant.analyze(&other).map_or(false, |b| Arc::ptr_eq(&b, &w.analysis));
-    check(there && svc.assistant.compare(&other.key(), &raw).is_ok(), "the other way isn't the latest after switching to it");
+    check(there, "the other way isn't the latest after switching to it");
+    check(answer(&other) == right, "an item check answers something else after switching"); // (it's the same character)
     svc.assistant.reset();
     match svc.assistant.analyze(&other).and_then(|b| Ok((think(svc, &other, &b, ctx)?, b))) {
         Ok((q, b)) => {
@@ -576,6 +592,17 @@ mod tests {
         // getting ready for a boss: that fight says which hits count, resistances stay
         let _boss = crate::boss::aim(Some(&crate::brain::BossFight { damage: vec![("Fire".into(), 1.0)], ..Default::default() }));
         assert_eq!((worth_of_maps(&tougher, &now), worth_of_maps(&more, &now)), (0.0, 20.0 * POINT));
+    }
+    #[test]
+    fn a_step_for_the_hits_you_survive_says_so() {
+        let mut after = st([75.0; 3], [2300.0, 2000.0, 2000.0, 2000.0, 2000.0]);
+        let mut before = st([75.0; 3], [2000.0; 5]);
+        (after.0.insert("TotalEHP".into(), 9300.0), before.0.insert("TotalEHP".into(), 10_000.0));
+        let words = || crate::assess::phrases(&crate::assess::delta(&after, &before), true);
+        assert_eq!(words(), (vec![], vec!["-7% tankiness".to_string()]));
+        let _on = aim(Some(Maps::new(69, None)));
+        assert_eq!(words(), (vec!["+15% physical hit you survive".to_string()], vec!["-7% tankiness".to_string()]));
+        assert_eq!(hits_gain(&before, &before), None);
     }
     #[test]
     fn when_theres_something_to_decide() {

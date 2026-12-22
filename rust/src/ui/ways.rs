@@ -9,7 +9,7 @@ use super::tabs::{on, trim_num};
 use super::view::{ago_words, MainView};
 use super::*;
 use crate::assess::{list, Delta, Tone};
-use crate::brain::{Step, StepKind, Way, WayKind};
+use crate::brain::{Step, Way, WayKind};
 pub use crate::craftplan::looks_for_rare;
 use crate::craftplan::{chance_words, odds_and_price, only_craft};
 use crate::shop::SlotFind;

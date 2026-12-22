@@ -78,7 +78,7 @@ impl MainView {
             .child(table("Resistances", resist))
             .child(table("Mana and spirit", pools))
             .child(table("Attributes", attrs))
-            .child(small("Tankiness is how much damage it takes to kill you, with armour, evasion, block and resistances counted. Elemental resistances stop at 75%, and later acts lower them.").max_w(px(620.)))
+            .child(small(format!("Tankiness is how much damage it takes to kill you, with armour, evasion, block and resistances counted. Elemental resistances stop at 75%{}.", if a.maps.is_some() { "" } else { ", and later acts lower them" })).max_w(px(620.)))
             .into_any_element()
     }
 

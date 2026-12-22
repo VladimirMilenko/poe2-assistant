@@ -14,7 +14,8 @@ pub struct Delta {
     pub res: [f64; 4], // fire, cold, lightning, chaos
     pub attr_problems: Vec<String>,
     pub spirit_problem: Option<String>,
-    /// getting ready for a boss: its main type that this does most for, and by how many percent the biggest hit of it you survive grows
+    /// getting ready for a boss: its main type that this does most for, and by how many percent the biggest hit of it you survive
+    /// grows. In maps: the type that counts most there (`maps::hits_gain`)
     pub fight: Option<(String, f64)>,
 }
 
@@ -59,7 +60,7 @@ pub fn delta(after: &Stats, before: &Stats) -> Delta {
         res: [d("FireResist"), d("ColdResist"), d("LightningResist"), d("ChaosResist")],
         attr_problems,
         spirit_problem,
-        fight: crate::boss::fight_gain(after, before),
+        fight: crate::boss::fight_gain(after, before).or_else(|| crate::maps::hits_gain(after, before)),
     }
 }
 
@@ -412,12 +413,13 @@ pub fn build_advice(a: &Analysis) -> Vec<Advice> {
     let level = you.state.level;
 
     // defences
-    let low: Vec<(&str, f64)> = ["Fire", "Cold", "Lightning"].into_iter().zip(res_goal(a)).map(|(e, g)| (e, s.g(&format!("{e}Resist")).round(), g)).filter(|x| x.1 < x.2).map(|x| (x.0, x.1)).collect();
+    let low: Vec<(&str, f64, f64)> = ["Fire", "Cold", "Lightning"].into_iter().zip(res_goal(a)).map(|(e, g)| (e, s.g(&format!("{e}Resist")).round(), g)).filter(|x| x.1 < x.2).collect();
     if !low.is_empty() {
-        let gap: f64 = low.iter().map(|x| 75.0 - x.1).sum();
+        let gap: f64 = low.iter().map(|x| x.2 - x.1).sum();
+        let want = low.iter().map(|x| x.2).fold(0.0, f64::max);
         out.push(
             Advice::new("res", "defence", Tab::Gear, 0.05 + gap / 400.0, format!("Raise your {} resistance", list(&low.iter().map(|x| x.0.to_lowercase()).collect::<Vec<_>>())))
-                .why(format!("You're at {}. Elemental hits hurt a lot more below 75%.", low.iter().map(|x| format!("{} {}%", x.0.to_lowercase(), x.1)).collect::<Vec<_>>().join(", ")))
+                .why(format!("You're at {}. Elemental hits hurt a lot more below {want}%.", low.iter().map(|x| format!("{} {}%", x.0.to_lowercase(), x.1)).collect::<Vec<_>>().join(", ")))
                 .how("Look for resistance rolls on rings, belt, boots and helmet. Socket resistance runes into empty sockets."),
         );
     }
@@ -731,8 +733,9 @@ pub fn health_checks(a: &Analysis) -> Vec<Health> {
     });
     out
 }
-pub fn glossary(key: &str) -> Option<&'static str> {
+pub fn glossary(key: &str, in_maps: bool) -> Option<&'static str> {
     Some(match key {
+        "res" if in_maps => "Each elemental resistance should be at its limit, usually 75%. In maps they're at their lowest, and nothing lowers them further by itself.",
         "res" => "Each elemental resistance should be 75% (the cap). Later acts lower your resistances, so check this as you progress.",
         "spirit" => "Spirit powers persistent skills (heralds, auras, buffs). If you reserve more than you have, some of them are off.",
         "attr" => "Gear and gems need Strength/Dexterity/Intelligence. Below the requirement, they don't work properly.",

@@ -716,12 +716,7 @@ impl Store {
         let rx = bg(move || {
             ctx.market.prices = league.and_then(|l| crate::prices::known(&l));
             // first how the last plan's steps turned out: what it says needs the character as it is loaded now
-            let news = known.last().map_or(Ok(vec![]), |l| {
-                let _maps = crate::maps::aim(req.maps);
-                crate::maps::look(&a.you().state.stats);
-                crate::learn::judge(&svc, &a, &l)
-            });
-            let news = news.unwrap_or_else(|e| {
+            let news = known.last().map_or(Ok(vec![]), |l| crate::learn::judge(&svc, &a, &l)).unwrap_or_else(|e| {
                 crate::logfile::log(format!("results: {e:#}"));
                 vec![]
             });

@@ -89,7 +89,7 @@ pub fn headline(p: &BrainPlan) -> Option<Head> {
     let m = p.maps.filter(|m| m.caps && p.boss.is_none())?;
     match crate::maps::ready(&p.now, m.level) {
         Some(Ready::Short(gaps)) => Some(resistances(p, &gaps)),
-        Some(Ready::Frail { .. } | Ready::Thin { .. }) => surviving(p),
+        Some(Ready::Frail { .. } | Ready::Thin { .. }) => surviving(p, m.level),
         _ => None,
     }
 }
@@ -122,22 +122,15 @@ fn leads(p: &BrainPlan, gaps: &[&Gap]) -> String {
     if find { format!("The steps below can take {to}, if you find items like these. Then the app looks again.") } else { format!("The steps below take {to}, and then the app looks again.") }
 }
 /// "1,833 → 2,260 biggest hit you survive", when the plan does something for it.
-fn surviving(p: &BrainPlan) -> Option<Head> {
-    let (a, b) = (weakest(&p.now)?.1, weakest(&p.full)?.1);
+fn surviving(p: &BrainPlan, level: u32) -> Option<Head> {
+    let hit = |s| crate::maps::weakest(s, level).map(|w| w.2);
+    let (a, b) = (hit(&p.now)?, hit(&p.full)?);
     let most = if p.steps.iter().any(crate::craftplan::looks_for_rare) { "That's at most, if every step works out. " } else { "" };
     (b >= a * 1.03).then(|| Head {
         was: Some(format!("{} → ", n0(a))),
         says: format!("{} biggest hit you survive", n0(b)),
         note: format!("{most}Surviving counts more in this plan. What helps most for the least trouble comes first."),
     })
-}
-/// Your weakest type and the biggest hit of it you survive. Chaos counts for less, as in `maps::ready`.
-fn weakest(s: &Stats) -> Option<(&'static str, f64)> {
-    [("Physical", "physical", 1.0), ("Fire", "fire", 1.0), ("Cold", "cold", 1.0), ("Lightning", "lightning", 1.0), ("Chaos", "chaos", 0.4)]
-        .into_iter()
-        .filter_map(|(k, ty, share)| s.get(&format!("{k}MaximumHitTaken")).filter(|h| *h > 0.0).map(|h| (h / share, (ty, h))))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|x| x.1)
 }
 
 /// Title and text of the section about what's next. The only place on Home that says how you stand. `plan`: the finished one on
@@ -299,7 +292,7 @@ pub fn coach_note(a: &Analysis, g: &Goal, t: &Trail, at: i64) -> String {
     if !gaps.is_empty() {
         l.push(format!("Resistances short in maps: {}", in_order(&gaps).iter().map(|g| format!("{} {} ({} is their limit)", g.element, pct(g.has), pct(g.limit))).collect::<Vec<_>>().join(", ")));
     }
-    if let Some((ty, hit)) = weakest(s) {
+    if let Some((_, ty, hit)) = crate::maps::weakest(s, g.level()) {
         l.push(format!("Weakest to {ty} hits: the biggest they survive is {}", n0(hit)));
     }
     let n = crate::road::died_lately(t, u32::MAX, at);
