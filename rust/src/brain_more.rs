@@ -309,6 +309,9 @@ pub(super) fn say_ascend(you: &Details, w: Option<AscWords>, p: &mut BrainPlan) 
 
 /// Ascendancy points: the ones lying around for free, or else what the next trial brings.
 pub(super) fn plan_ascend(lab: &mut Lab, a: &Analysis, cover: &Cover, tree: &Tree, st: &mut State, out: &mut Drafts, skill: &str, says: &mut Vec<Insight>) -> anyhow::Result<Option<AscWords>> {
+    if lab.no.has("ascend") {
+        return Ok(None);
+    }
     let Some(asc) = cover.ascendancies.iter().find(|x| x.own) else { return first_ascendancy(lab, a, cover, st, skill, says).map(|_| None) };
     let spent = asc.spent();
     let free = asc_unspent(spent);
@@ -464,7 +467,7 @@ fn set_points_left(sets: &[f64], main: f64) -> (usize, usize) {
 fn set_tree(t: &Tree, set: f64) -> Tree {
     let mut nodes: Vec<GNode> = t.g.nodes.iter().filter(|n| n.alloc || (n.ty != "Keystone" && n.ty != "Socket")).cloned().collect();
     nodes.iter_mut().filter(|n| n.set == set).for_each(|n| n.set = 0.0);
-    Tree { g: Graph::new(nodes), alloc: t.alloc.clone(), plan: t.plan.clone() }
+    Tree { g: Graph::new(nodes), alloc: t.alloc.clone(), plan: t.plan.clone(), soft: t.soft.clone() }
 }
 /// Free: points left for the weapon set the main skill uses. They come before ordinary points, which can't go on from them.
 pub(super) fn plan_set_points(lab: &mut Lab, cover: &Cover, tree: &mut Tree, st: &mut State, out: &mut Drafts, has_plan: bool, skill: &str, asides: &mut Vec<Insight>) -> anyhow::Result<()> {
@@ -477,7 +480,7 @@ pub(super) fn plan_set_points(lab: &mut Lab, cover: &Cover, tree: &mut Tree, st:
         });
     }
     let n = left.min(AT_ONCE);
-    if n == 0 {
+    if n == 0 || lab.no.has("set-points") {
         return Ok(());
     }
     let t = set_tree(tree, cover.set);
@@ -495,6 +498,7 @@ pub(super) fn plan_set_points(lab: &mut Lab, cover: &Cover, tree: &mut Tree, st:
     let title = format!("Spend {} of weapon set {:.0} on {}", points(sp.order.len()), cover.set, names(&goals(&t, &sp.order, &s), 2));
     let mut d = points_draft(&t, &sp.order, &s, &change, &title, Cost::Free);
     d.step.id = "set-points".into();
+    d.about = vec![Part::new("set-points", &title)];
     d.step.why = format!("Points you spend in one weapon set count again in the other. {skill} uses set {:.0}, and that one still has {} left.", cover.set, points(left));
     d.step.add_note(Some(format!("Choose weapon set {:.0} on the passive tree before you take them.", cover.set)));
     d.step.add_note(note);
@@ -630,7 +634,7 @@ pub(super) fn odd_items(lab: &mut Lab, texts: &[String]) -> Vec<(String, ItemSum
 
 /// Free: jewels you own, in sockets you have. Returns the ones left over.
 pub(super) fn plan_own_jewels(lab: &mut Lab, cover: &Cover, tree: &Tree, st: &mut State, out: &mut Drafts, own: &[(String, ItemSummary)], level: f64) -> anyhow::Result<Vec<(String, ItemSummary)>> {
-    let mut left: Vec<&(String, ItemSummary)> = own.iter().filter(|o| o.1.ty == "Jewel" && o.1.req.level <= level && !reshapes_tree(&o.0)).collect();
+    let mut left: Vec<&(String, ItemSummary)> = own.iter().filter(|o| o.1.ty == "Jewel" && o.1.req.level <= level && !reshapes_tree(&o.0) && !lab.no.has(&format!("wear-{}", o.1.display_name()))).collect();
     let mut open = sockets(cover, tree, st);
     while !left.is_empty() && !open.is_empty() {
         let tries: Vec<(usize, i64)> = (0..left.len()).flat_map(|i| open.iter().map(move |s| (i, *s))).collect();
@@ -645,6 +649,7 @@ pub(super) fn plan_own_jewels(lab: &mut Lab, cover: &Cover, tree: &Tree, st: &mu
             None => (format!("Socket {n}, a jewel you already have"), format!("Put {n} ({}) in your empty jewel socket on the passive tree", item.base_name)),
         };
         let mut d = draft(format!("jewel-{s}"), StepKind::Jewel, Cost::Free, Tab::Passives, title, "You have it already, and it helps right away.".into(), vec![how], Change::item(&socket_slot(s), raw));
+        d.about = vec![Part::new(format!("wear-{n}"), &d.step.title)];
         d.step.nodes = vec![s];
         d.after = taken_by(st, &[s]);
         st.wears.insert(socket_slot(s), n);
@@ -660,7 +665,7 @@ pub(super) fn plan_jewels(lab: &mut Lab, cover: &Cover, tree: &Tree, st: &mut St
     let have: Vec<i64> = sockets(cover, tree, st).into_iter().filter(|i| !special(i)).collect();
     let empty: Vec<i64> = have.iter().copied().filter(|i| in_socket(cover, st, *i).is_none()).collect();
     let mut want: Option<Wish> = None;
-    if let Some(first) = empty.first().or(have.first()) {
+    if let Some(first) = empty.first().or(have.first()).filter(|_| !lab.no.has("jewel-find")) {
         want = wish(lab, &st.on, *first)?;
         if let Some(w) = &want {
             let fill = |ids: &[i64]| ids.iter().fold(Change::default(), |c, i| c.and(&Change::item(&socket_slot(*i), &w.raw)));
@@ -696,6 +701,9 @@ pub(super) fn plan_jewels(lab: &mut Lab, cover: &Cover, tree: &Tree, st: &mut St
 /// The nearest jewel socket you don't have, when with a jewel its points give more than the ones planned already.
 fn plan_socket(lab: &mut Lab, tree: &Tree, st: &mut State, out: &mut Drafts, mut want: Option<Wish>, spare: &[(String, ItemSummary)]) -> anyhow::Result<()> {
     const REACH: usize = 5;
+    if lab.no.has("jewel-socket") {
+        return Ok(());
+    }
     let gone = |i: &i64| st.on.remove.contains(i);
     let from: HashSet<i64> = tree.alloc.iter().chain(&st.on.add).filter(|i| !gone(i)).copied().collect();
     let ways = tree.g.nodes.iter().filter(|n| n.ty == "Socket" && !from.contains(&n.id)).filter_map(|n| tree.g.path_to(&from, n.id));

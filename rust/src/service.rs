@@ -31,6 +31,8 @@ pub enum Event {
     /// item-looking text copied in the game (Ctrl+C)
     Clipboard(String),
     DataReady,
+    /// the coach turned advice down or brought it back, because you asked it to
+    Advice(crate::coach::AdviceChange),
 }
 
 pub struct Services {
@@ -66,7 +68,7 @@ impl Services {
         })
     }
 
-    fn emit(&self, e: Event) {
+    pub fn emit(&self, e: Event) {
         let _ = self.tx.send(e);
     }
 

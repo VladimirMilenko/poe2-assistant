@@ -200,12 +200,17 @@ impl MainView {
         let tips = build_advice(&a);
 
         // the thought, and the list behind it
+        let no = crate::decline::No::new(s.declined());
+        let tips: Vec<Advice> = if plan.is_some() { tips } else { tips.into_iter().filter(|t| !no.tip(&t.id)).collect() };
         let (head, now_list, later) = match &plan {
             Some(p) => {
-                let (says_, mut note) = headline(p);
-                if let Some(s) = crate::army::sentence(&a.you().state.army).filter(|_| says_.iter().any(|x| x.0.contains("damage"))) {
-                    note = format!("{note} {s}");
-                }
+                let (says_, note) = super::learn::other_headline(s, p).unwrap_or_else(|| {
+                    let (says_, mut note) = headline(p);
+                    if let Some(s) = crate::army::sentence(&a.you().state.army).filter(|_| says_.iter().any(|x| x.0.contains("damage"))) {
+                        note = format!("{note} {s}");
+                    }
+                    (says_, note)
+                });
                 let (free, later): (Vec<&Step>, Vec<&Step>) = p.steps.iter().partition(|s| s.cost == Cost::Free);
                 let (free, later) = if free.is_empty() { (later, vec![]) } else { (free, later) };
                 (page_head(says(&says_), note), free.into_iter().map(|x| Todo::from_step(x, &a, s.ssf_mode())).collect::<Vec<_>>(), later.into_iter().map(|x| Todo::from_step(x, &a, s.ssf_mode())).collect::<Vec<_>>())
@@ -224,6 +229,9 @@ impl MainView {
         if let Some(n) = self.urgent(s, &a) {
             out = out.child(n);
         }
+        if let Some(n) = self.outcome_note(s) {
+            out = out.child(n);
+        }
         // the page's sentence already said what the first tip gives
         let said = plan.is_none() && tips.first().map_or(false, |t| tip_headline(t, &a).is_some());
         let mut first = col().gap(px(S32)).child(head);
@@ -239,7 +247,8 @@ impl MainView {
                     )
                     .children(t.steps())
                     .children(self.ways(s, t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, &me))
-                    .child(row().pt(px(S4)).gap(px(S16)).child(primary("go-first", t.go_label()).on_click(t.go(&me))).children(t.takes.clone().map(label))),
+                    .child(row().pt(px(S4)).gap(px(S16)).child(primary("go-first", t.go_label()).on_click(t.go(&me))).children(t.takes.clone().map(label)))
+                    .children(self.say_no(s, &t.id, &me)),
             );
         }
         let rest: Vec<&Todo> = now_list.iter().skip(1).collect();
@@ -248,16 +257,16 @@ impl MainView {
             d.child(
                 col()
                     .gap(px(0.))
-                    .child(rows(rest.iter().take(shown).map(|t| self.todo_row(s, t, &me))))
+                    .child(rows(rest.iter().take(shown).map(|t| self.todo_row(t, &me, cx))))
                     .when(shown < rest.len(), |d| d.child(row().child(link("all-steps", format!("Show {} more", rest.len() - shown)).on_click(Self::toggler(&me, "all-steps"))))),
             )
         });
         out = out.child(first);
         if !later.is_empty() {
-            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(s, t, &me)))));
+            out = out.child(section("After that", Some("These take gems, gold, level-ups or an item you don't have yet.".into())).child(rows(later.iter().map(|t| self.todo_row(t, &me, cx)))));
         }
 
-        out = out.child(self.standing(&a, plan.as_deref(), &store));
+        out = out.child(self.standing(&a, plan.as_deref().filter(|_| !s.replanning), &store));
 
         // tips the plan doesn't measure
         if plan.is_some() {
@@ -265,7 +274,7 @@ impl MainView {
             let other: Vec<Todo> = tips.iter().filter(|t| !covered.contains(&t.id.as_str()) && !["gear-", "planitem-", "attr-"].iter().any(|p| t.id.starts_with(p))).map(|t| Todo::from_advice(t, &a)).collect();
             if !other.is_empty() {
                 let n = if self.is_open("all-tips") { other.len() } else { 3 };
-                out = out.child(section("Also worth knowing", None).child(rows(other.iter().take(n).map(|t| self.todo_row(s, t, &me)))).when(n < other.len(), |d| {
+                out = out.child(section("Also worth knowing", None).child(rows(other.iter().take(n).map(|t| self.todo_row(t, &me, cx)))).when(n < other.len(), |d| {
                     d.child(row().child(link("all-tips", format!("Show {} more", other.len() - n)).on_click(Self::toggler(&me, "all-tips"))))
                 }));
             }
@@ -273,11 +282,11 @@ impl MainView {
         if let Some(u) = self.updates(s) {
             out = out.child(u);
         }
-        out.into_any_element()
+        out.children(self.turned_down(s, &me)).into_any_element()
     }
 
     /// A later step: its name and what it adds; opens to the why and how.
-    fn todo_row(&self, s: &Store, t: &Todo, me: &Entity<Self>) -> Div {
+    fn todo_row(&self, t: &Todo, me: &Entity<Self>, cx: &App) -> Div {
         let key = format!("step-{}", t.id);
         let open = self.is_open(&key);
         let more = open.then(|| {
@@ -289,8 +298,9 @@ impl MainView {
                     .pb(px(S24))
                     .children(t.why.clone().map(|w| body(w).text_color(c(SOFT))))
                     .children(t.steps())
-                    .children(self.ways(s, t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, me))
-                    .child(row().pt(px(S4)).child(quiet(SharedString::from(format!("go-{}", t.id)), t.go_label()).on_click(t.go(me)))),
+                    .children(self.ways(self.store.read(cx), t.slot.as_deref().unwrap_or(""), &t.ways, t.worn, me))
+                    .child(row().pt(px(S4)).child(quiet(SharedString::from(format!("go-{}", t.id)), t.go_label()).on_click(t.go(me))))
+                    .children(self.say_no(self.store.read(cx), &t.id, me)),
             )
         });
         col()

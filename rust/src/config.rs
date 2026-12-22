@@ -89,6 +89,9 @@ pub struct AppState {
     pub hardcore: Option<bool>,
     /// chime + flash on the overlay when a copied item is an upgrade
     pub upgrade_alert: bool,
+    /// advice you turned down and how earlier advice turned out, per character and build
+    #[serde(deserialize_with = "crate::learn::lenient")]
+    pub learn: crate::learn::Memory,
 }
 /// A saved setup: which build you follow with which character.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -156,6 +159,7 @@ impl Default for AppState {
             ssf: None,
             hardcore: None,
             upgrade_alert: true,
+            learn: Default::default(),
         }
     }
 }
