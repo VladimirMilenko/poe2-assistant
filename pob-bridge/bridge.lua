@@ -28,13 +28,109 @@ local function pick(out)
 	return t
 end
 
--- Same steps as BuildClass:OnFrame when buildFlag is set, without depending on UI frames/popups.
+-- ───────── speed ─────────
+-- PoB recalculates everything its window could show: a cost check of every other skill (~85% of the time), a second pass
+-- for the breakdown page, a calculator for tooltips. The numbers this file reports come from the first pass alone, so the
+-- rest is left out here. Nothing in PoB's files changes; Bridge.selfCheck compares against PoB's untouched calculation.
+local plain = false -- true: PoB's own code runs untouched (selfCheck)
+
+-- PoB compiles its calculation modules again for every new build. Same file, same code: keep the compiled chunk, which
+-- also keeps LuaJIT's machine code for it.
+local loadModule, chunks = LoadModule, {}
+local hookCalcs
+function LoadModule(name, ...)
+	if not name:match("^Modules/") then return loadModule(name, ...) end
+	local f = chunks[name]
+	if not f then
+		local err
+		f, err = loadfile(name:match("%.lua") and name or name .. ".lua")
+		if not f then error("LoadModule() error loading '" .. name .. "': " .. err) end
+		chunks[name] = f
+	end
+	if name == "Modules/Calcs" then return hookCalcs(f(...)) end
+	return f(...)
+end
+
+local function anyFullDPS()
+	for _, g in ipairs(build.skillsTab.socketGroupList) do if g.includeInFullDPS then return true end end
+	return false
+end
+
+local hooked = setmetatable({}, { __mode = "k" })
+local pobMisc -- PoB's getMiscCalculator, unhooked
+function hookCalcs(calcs)
+	if hooked[calcs.buildOutput] then return calcs end
+	local buildOutput, buildActiveSkill, calcFullDPS = calcs.buildOutput, calcs.buildActiveSkill, calcs.calcFullDPS
+	local perform = calcs.perform
+	pobMisc = calcs.getMiscCalculator
+	local costPass = false
+	function calcs.buildOutput(b, mode)
+		if plain or b ~= build then return buildOutput(b, mode) end
+		if mode == "CALCS" then return b.calcsTab.mainEnv end -- breakdown page
+		costPass = mode == "MAIN"
+		local ok, env = pcall(buildOutput, b, mode)
+		costPass = false
+		if not ok then error(env, 0) end
+		return env
+	end
+	hooked[calcs.buildOutput] = true
+	-- calls without `limited` come from the cost check of every skill; triggers pass it and are needed
+	function calcs.buildActiveSkill(env, mode, skill, uuid, limited)
+		if costPass and mode == "MAIN" and limited == nil then return end
+		return buildActiveSkill(env, mode, skill, uuid, limited)
+	end
+	function calcs.calcFullDPS(b, mode, override, specEnv)
+		if plain or b ~= build or anyFullDPS() then return calcFullDPS(b, mode, override, specEnv) end
+		return { combinedDPS = 0, TotalDotDPS = 0, skills = {} } -- no skill is marked for it: always zero
+	end
+	if not hooked[perform] then
+		function calcs.perform(env, skipEHP)
+			if not plain and env.build == build then env.buildBreakdown = false end
+			return perform(env, skipEHP)
+		end
+		hooked[calcs.perform] = true
+	end
+	-- the hypothetical calculator is made when something asks for it (miscCalc)
+	function calcs.getMiscCalculator(b)
+		if plain or b ~= build then return pobMisc(b) end
+	end
+	return calcs
+end
+hookCalcs(build.calcsTab.calcs)
+
+-- PoB's calculator for hypotheticals on the current character: calcFunc(override) → stats, and the stats as they are.
+-- Call it before changing anything temporarily: it is built from the state at that moment.
+local function miscCalc()
+	local ct = build.calcsTab
+	if not ct.miscCalculator[1] then ct.miscCalculator = { pobMisc(build) } end
+	return ct.miscCalculator[1], ct.miscCalculator[2]
+end
+
+-- Everything PoB derives from the build (mainEnv, mainOutput, skills granted by items and passives, …), brought up to date.
 local function recalc()
 	wipeGlobalCache()
 	build.outputRevision = build.outputRevision + 1
 	build.buildFlag = false
 	build.calcsTab:BuildOutput()
-	build.configTab.calcFunc, build.configTab.calcBase = build.calcsTab:GetMiscCalculator()
+	build.configTab.calcFunc, build.configTab.calcBase = nil, nil
+end
+
+-- Just the numbers for a temporary change (same calculation as recalc). Callers finish with recalc().
+local function quick()
+	local ct = build.calcsTab
+	wipeGlobalCache()
+	build.outputRevision = build.outputRevision + 1
+	local env = ct.calcs.initEnv(build, "MAIN")
+	ct.calcs.perform(env)
+	local out = env.player.output
+	out.FullDPS = ct.calcs.calcFullDPS(build, "CALCULATOR", {}, {}).combinedDPS
+	ct.mainEnv, ct.mainOutput = env, out
+	local charms = build.itemsTab:ReconcileCharmSlots(out.CharmLimit)
+	if build.skillsTab:ReconcileSocketGroupWeaponSets(env) or charms then
+		recalc()
+		out = ct.mainOutput
+	end
+	return pick(out)
 end
 
 local function itemSummary(item)
@@ -139,7 +235,7 @@ function Bridge.compare(a)
 		local primary = item:GetPrimarySlot()
 		if primary == "Ring 1" then slots = { "Ring 1", "Ring 2" } else slots = { primary } end
 	end
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local results = {}
 	for _, slotName in ipairs(slots) do
 		local valid = itemsTab:IsItemValidForSlot(item, slotName)
@@ -162,7 +258,7 @@ local function skillNames(item)
 end
 function Bridge.uniqueMods()
 	local itemsTab = build.itemsTab
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), slots = {} }
 	for _, slotName in ipairs(MAIN_SLOTS) do
 		local slot = itemsTab.slots[slotName]
@@ -194,7 +290,7 @@ end
 -- For each slot: stats with the current item, with the slot empty, and with an "ideal" item (optional).
 -- a.slots = { [slotName] = { ideal = rawText|nil } }
 function Bridge.evaluateSlots(a)
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), slots = {} }
 	for slotName, spec in pairs(a.slots or {}) do
 		if MAIN[slotName] then
@@ -266,7 +362,7 @@ end
 -- Stats if the given passive nodes were added (or removed), one calculation per node.
 -- a = { add = {ids...}, remove = {ids...} }
 function Bridge.nodeImpact(a)
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local res = { base = pick(baseOut), add = {}, remove = {}, path = {}, pathStats = {}, pathIds = {} }
 	for _, id in ipairs(a.add or {}) do
 		local node = build.spec.nodes[tonumber(id)] or build.spec.nodes[id]
@@ -300,8 +396,7 @@ function Bridge.skillImpact(a)
 	if newIndex == prevCount then return { error = "PoB did not accept the skill group." } end
 	build.mainSocketGroup = newIndex
 	build.calcsTab.input.skill_number = newIndex
-	recalc()
-	local after = pick(build.calcsTab.mainOutput)
+	local after = quick()
 	table.remove(st.socketGroupList, newIndex)
 	build.mainSocketGroup = prevMain
 	build.calcsTab.input.skill_number = prevMain
@@ -367,8 +462,7 @@ function Bridge.loadCharacter(a)
 		if g.enabled ~= false and not g.source and g.gemList and g.gemList[1] then
 			build.mainSocketGroup = i
 			build.calcsTab.input.skill_number = i
-			recalc()
-			local o = build.calcsTab.mainOutput
+			local o = quick()
 			local d = (o.FullDPS and o.FullDPS > 0 and o.FullDPS) or o.CombinedDPS or o.TotalDPS or 0
 			if d == d and d > bestDps then best, bestDps = i, d end
 		end
@@ -461,8 +555,9 @@ local function restoreConfig(s)
 	cs.customModsList = copyTable(s.custom)
 end
 local function settle()
-	build.configTab:BuildModList(); recalc()
-	build.configTab:BuildModList(); recalc()
+	build.configTab:BuildModList()
+	build.configTab:BuildModList()
+	recalc()
 end
 local function applyValues(values)
 	local input = activeConfigSet().input
@@ -476,8 +571,9 @@ function Bridge.scenarios(a)
 	local res = {}
 	for _, set in ipairs(a.sets or {}) do
 		applyValues(set.values)
-		settle()
-		res[#res + 1] = { name = set.name, stats = pick(build.calcsTab.mainOutput) }
+		build.configTab:BuildModList()
+		build.configTab:BuildModList()
+		res[#res + 1] = { name = set.name, stats = quick() }
 		restoreConfig(snap)
 	end
 	settle()
@@ -494,8 +590,7 @@ function Bridge.probeStats(a)
 		cs.customModsList = copyTable(snap.custom)
 		table.insert(cs.customModsList, { title = "__probe", enabled = true, text = line })
 		build.configTab:BuildModList()
-		recalc()
-		res.lines[i] = pick(build.calcsTab.mainOutput)
+		res.lines[i] = quick()
 	end
 	restoreConfig(snap)
 	settle()
@@ -524,8 +619,7 @@ function Bridge.evalGroups(a)
 			local idx = #st.socketGroupList
 			build.mainSocketGroup = idx
 			build.calcsTab.input.skill_number = idx
-			recalc()
-			out[i] = pick(build.calcsTab.mainOutput)
+			out[i] = quick()
 			table.remove(st.socketGroupList, idx)
 		else
 			out[i] = false
@@ -576,7 +670,7 @@ end
 -- Every unallocated notable/keystone within maxDist points of your tree, valued with its whole path (PoB calculation).
 function Bridge.nearbyNotables(a)
 	local maxDist = a.maxDist or 6
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local list = {}
 	for id, node in pairs(build.spec.nodes) do
 		if not build.spec.allocNodes[id] and (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName
@@ -602,7 +696,7 @@ end
 function Bridge.refundCandidates(a)
 	local inPlan = {}
 	for _, id in ipairs(a.planIds or {}) do inPlan[tonumber(id)] = true end
-	local calcFunc, baseOut = build.calcsTab:GetMiscCalculator()
+	local calcFunc, baseOut = miscCalc()
 	local out = {}
 	for id, node in pairs(build.spec.allocNodes) do
 		if not inPlan[id] and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
@@ -670,6 +764,9 @@ function Bridge.setConfig(a)
 end
 
 function Bridge.exportXML()
+	plain = true -- the file lists what PoB's breakdown pass finds
+	pcall(recalc)
+	plain = false
 	return { xml = build:SaveDB("code") }
 end
 
@@ -785,7 +882,7 @@ end
 -- Everything in one case applies together. `group` replaces the main skill's group. Returns { base = stats, results = { stats | false } }.
 function Bridge.whatIf(a)
 	local itemsTab, st = build.itemsTab, build.skillsTab
-	local base = pick((select(2, build.calcsTab:GetMiscCalculator())))
+	local base = pick((select(2, miscCalc())))
 	local out = {}
 	for i, case in ipairs(a.cases or {}) do
 		local undo = {}
@@ -819,7 +916,7 @@ function Bridge.whatIf(a)
 			local add, remove = {}, {}
 			for _, id in ipairs(case.add or {}) do local n = build.spec.nodes[id]; if n then add[n] = true end end
 			for _, id in ipairs(case.remove or {}) do local n = build.spec.allocNodes[id]; if n then remove[n] = true end end
-			local calcFunc = build.calcsTab:GetMiscCalculator()
+			local calcFunc = miscCalc()
 			return pick(calcFunc({ addNodes = next(add) and add or nil, removeNodes = next(remove) and remove or nil }))
 		end)
 		for j = #undo, 1, -1 do undo[j]() end
