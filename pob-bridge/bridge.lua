@@ -25,6 +25,11 @@ local function pick(out)
 	local t = {}
 	if not out then return t end
 	for _, k in ipairs(OUT_KEYS) do if finite(out[k]) then t[k] = out[k] end end
+	-- a limit under 75% (some keystones and uniques): no resistance gets past it, so nobody should ask for more
+	for _, e in ipairs({ "Fire", "Cold", "Lightning" }) do
+		local limit = (out[e .. "Resist"] or 75) + (out["Missing" .. e .. "Resist"] or 0)
+		if limit < 75 then t[e .. "ResistLimit"] = limit end
+	end
 	Army.apply(t, out) -- a minion skill: PoB keeps what one minion does apart
 	return t
 end

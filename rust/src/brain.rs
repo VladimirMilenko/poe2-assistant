@@ -305,6 +305,8 @@ struct Lab<'a> {
     no: No,
     /// see `Context.luck`
     luck: f64,
+    /// worked out on the side: asked before every calculation, true = nobody wants it any more
+    stop: Option<&'a dyn Fn() -> bool>,
     /// what was measured already: the same character comes up again and again (a winner is settled, a sequence measured once more)
     seen: HashMap<String, (Option<Stats>, bool)>,
 }
@@ -314,12 +316,19 @@ pub fn without_damage(mut s: Stats) -> Stats {
     s
 }
 const BATCH_MS: f64 = 80.0;
+const STOPPED: &str = "stopped";
 impl<'a> Lab<'a> {
     fn new(svc: &'a crate::service::Services, a: &'a Analysis) -> anyhow::Result<Self> {
         let key = a.key.clone().ok_or_else(|| anyhow::anyhow!("no character"))?;
-        Ok(Lab { svc, key, you: &a.you().details, evals: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now(), off_hand_off: vec![], no: No::default(), luck: 1.0, seen: HashMap::new() })
+        Ok(Lab { svc, key, you: &a.you().details, evals: 0, longest_ms: 0.0, per_ms: 6.0, t0: std::time::Instant::now(), off_hand_off: vec![], no: No::default(), luck: 1.0, stop: None, seen: HashMap::new() })
     }
     fn call(&self, f: &str, args: Value) -> anyhow::Result<Value> {
+        if let Some(stop) = self.stop {
+            if stop() {
+                anyhow::bail!(STOPPED);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1)); // whoever waits for the engine goes first
+        }
         self.svc.assistant.call_on(&self.key, f, args)
     }
     fn secs(&self) -> f64 {
@@ -405,9 +414,13 @@ fn short_of(s: &Stats) -> [f64; 3] {
 fn spirit_short(s: &Stats) -> f64 {
     s.get("SpiritUnreserved").map_or(0.0, |v| (-v).max(0.0))
 }
+/// Not to be had at any price: it stops something from working, or in maps it costs a resistance (`maps::keeps_caps`).
+fn breaks(after: &Stats, before: &Stats) -> bool {
+    stops(after, before) || !crate::maps::keeps_caps(after, before)
+}
 /// Would `after` stop something from working that works now (attribute requirements, spirit), or need an item that can't be
 /// put on (`Needs…`: its own attributes don't count for that)?
-fn breaks(after: &Stats, before: &Stats) -> bool {
+fn stops(after: &Stats, before: &Stats) -> bool {
     let (a, b) = (short_of(after), short_of(before));
     (0..3).any(|i| a[i] > b[i] + 0.01 || after.get(&format!("Needs{}", ATTRS[i].0)).is_some()) || spirit_short(after) > spirit_short(before) + 0.01
 }
@@ -431,10 +444,11 @@ fn mana_lasts(s: &Stats) -> f64 {
 /// A pool of mana that's empty sooner than this (seconds) stops you from attacking in a normal fight.
 const DRY: f64 = 10.0;
 /// value_of, plus two things it doesn't see: what meeting a missed requirement is worth (PoB ignores that the item or gem
-/// is switched off), and having the mana to keep attacking. Getting ready for a boss: surviving that fight, too (boss.rs).
+/// is switched off), and having the mana to keep attacking. Getting ready for a boss: surviving that fight, too (boss.rs). In maps:
+/// resistances (maps.rs).
 pub fn worth(after: &Stats, before: &Stats) -> f64 {
     let mana = |s: &Stats| 0.01 * mana_lasts(s) + 0.03 * mana_lasts(s).min(DRY);
-    let mut v = value_of(after, before) + crate::boss::worth_of_fight(after, before) + mana(after) - mana(before) + 0.5 * crate::army::room(after, before);
+    let mut v = value_of(after, before) + crate::boss::worth_of_fight(after, before) + crate::maps::worth_of_maps(after, before) + mana(after) - mana(before) + 0.5 * crate::army::room(after, before);
     let (a, b) = (short_of(after), short_of(before));
     for i in 0..3 {
         if b[i] > 0.0 {
@@ -1387,14 +1401,20 @@ pub fn points_step(svc: &crate::service::Services, a: &Analysis, n: usize) -> an
 }
 /// Also returns what the engine was asked for the final numbers (`Bridge.evalPlan` cases: now, then after each step).
 pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
-    let _aim = crate::boss::aim(ctx.boss.as_ref());
     let mut lab = Lab::new(svc, a)?;
-    let lab = &mut lab;
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), ctx.clone()));
+    let r = plan(&mut lab, req, a, ctx)?;
+    set_latest(&lab.key, &Arc::new(r.0.clone()));
+    Ok(r)
+}
+fn plan(lab: &mut Lab, req: &crate::assistant::Request, a: &Analysis, ctx: &Context) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
+    let _aim = crate::boss::aim(ctx.boss.as_ref());
+    let _maps = crate::maps::aim(req.maps);
     lab.no = No::new(&ctx.declined);
     lab.luck = ctx.luck.unwrap_or(1.0);
     let none = Change::default();
     let base = lab.one(&none, &none)?.ok_or_else(|| anyhow::anyhow!("PoB gave no numbers"))?;
+    crate::maps::look(&base);
     let has_plan = a.plan.is_some() && a.divergence.as_ref().map_or(false, |d| d.class_match);
     let skill = main_group(lab.you).and_then(|g| lab.you.groups[g].active()).map(|g| g.name.clone()).unwrap_or_else(|| "your main skill".into());
     let mut st = State { on: none.clone(), now: base.clone(), wears: BTreeMap::new() };
@@ -1462,7 +1482,6 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     if trace {
         eprintln!("[brain] longest engine call {:.0} ms", lab.longest_ms);
     }
-    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((lab.key.clone(), Arc::new(plan.clone())));
     Ok((plan, cases))
 }
 
@@ -1475,16 +1494,34 @@ pub struct Worked {
     /// what the plan was asked for
     pub ctx: Context,
 }
-/// Analysis and plan of `req` while the pages go on showing the ones of `shown`. The latest plan stays the shown one for everybody
-/// else (`latest`, `asked`), an item check in between goes first, and afterwards the engine holds `shown` again.
-/// `stop` is asked again and again: true = nobody wants it any more. None = stopped, or something else was calculated in between.
-pub fn think_aside(_svc: &crate::service::Services, _shown: &crate::assistant::Request, _req: &crate::assistant::Request, _ctx: &Context, _stop: &dyn Fn() -> bool) -> anyhow::Result<Option<Worked>> {
-    Ok(None)
+/// Analysis and plan of `req` while the pages go on showing the ones of `shown`, which only differ in `Request::maps`. Path of
+/// Building keeps the character it holds and answers for both (`Assistant::analyze_aside`), so an item check in between goes as fast
+/// as during any plan. The shown plan stays the latest for everybody else (`latest`, `asked`).
+/// `stop` is asked before every calculation: true = nobody wants it any more. None = stopped, or something else was calculated in
+/// between.
+pub fn think_aside(svc: &crate::service::Services, shown: &crate::assistant::Request, req: &crate::assistant::Request, ctx: &Context, stop: &dyn Fn() -> bool) -> anyhow::Result<Option<Worked>> {
+    if stop() {
+        return Ok(None);
+    }
+    let Some(a) = svc.assistant.analyze_aside(shown, req)? else { return Ok(None) };
+    let made = {
+        let mut lab = Lab::new(svc, &a)?;
+        lab.stop = Some(stop);
+        plan(&mut lab, req, &a, ctx)
+    };
+    match made {
+        Ok((plan, _)) => Ok(Some(Worked { req: req.clone(), analysis: a, plan: Arc::new(plan), ctx: ctx.clone() })),
+        Err(e) if [STOPPED, "stale"].contains(&e.to_string().as_str()) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
-/// The pages switched to `w`: from now on it's the latest plan, at once, and then the engine loads its character (takes as long as an
-/// analysis: not for the UI thread).
-pub fn take_over(_svc: &crate::service::Services, _w: &Worked) -> anyhow::Result<()> {
-    Ok(())
+/// The pages switched to `w`: from now on it's the latest plan. Takes no longer than an item check, unless Path of Building holds
+/// something else by now and has to load the character again (not for the UI thread).
+pub fn take_over(svc: &crate::service::Services, w: &Worked) -> anyhow::Result<()> {
+    let key = w.req.key();
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), w.ctx.clone()));
+    set_latest(&key, &w.plan);
+    svc.assistant.take_over(&w.req, &w.analysis)
 }
 
 /// Gem levels: each takes an uncut gem of the new level (they drop all the time, and the gem vendor has them), so not free.
