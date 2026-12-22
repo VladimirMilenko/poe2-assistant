@@ -132,7 +132,7 @@ fn surviving(p: &BrainPlan) -> Option<Head> {
     })
 }
 /// Your weakest type and the biggest hit of it you survive. Chaos counts for less, as in `maps::ready`.
-pub fn weakest(s: &Stats) -> Option<(&'static str, f64)> {
+fn weakest(s: &Stats) -> Option<(&'static str, f64)> {
     [("Physical", "physical", 1.0), ("Fire", "fire", 1.0), ("Cold", "cold", 1.0), ("Lightning", "lightning", 1.0), ("Chaos", "chaos", 0.4)]
         .into_iter()
         .filter_map(|(k, ty, share)| s.get(&format!("{k}MaximumHitTaken")).filter(|h| *h > 0.0).map(|h| (h / share, (ty, h))))
@@ -251,12 +251,16 @@ pub fn short_line(gaps: &[Gap]) -> String {
     let want = if v.iter().all(|g| g.limit >= crate::maps::CAP) { "maps ask for 75%".to_string() } else { format!("you can have {}", if v.iter().all(|g| g.limit == v[0].limit) { pct(v[0].limit) } else { of(&|g| pct(g.limit)) }) };
     format!("Your {} resistance{s} {are} {}, and {want}.", of(&|g| g.element.into()), of(&|g| pct(g.has)))
 }
-/// Journey, before a boss: the biggest hit you survive, next to what ordinary monsters of its level do. An arena gets no verdict.
+/// Journey, before a boss: the biggest hit you survive, when that's little even against the ordinary monsters of its tier. Never that
+/// it's fine: how hard the boss hits isn't known.
 pub fn hits_check(s: &Stats, b: &Boss) -> Option<crate::extras::PrepCheck> {
-    let (ty, hit) = weakest(s)?;
-    let little = b.tier > 0 && matches!(crate::maps::ready(s, b.level), Some(Ready::Frail { .. } | Ready::Thin { .. }));
-    let text = format!("The biggest {ty} hit you survive is {}{}.", n0(hit), if little { ", which is little for this tier by the app's estimate" } else { "" });
-    Some(crate::extras::PrepCheck { ok: !little, label: "Hits you survive", text })
+    match crate::maps::ready(s, b.level).filter(|_| b.tier > 0)? {
+        Ready::Frail { ty, hit } | Ready::Thin { ty, hit } => {
+            let text = format!("The biggest {ty} hit you survive is {}, which is little for this tier by the app's estimate.", n0(hit));
+            Some(crate::extras::PrepCheck { ok: false, label: "Hits you survive", text })
+        }
+        _ => None,
+    }
 }
 /// Journey, right of a boss: "Tier 5", "Two fragments", "Two key halves"
 pub fn takes(b: &Boss) -> &'static str {
@@ -458,9 +462,10 @@ mod tests {
         assert_eq!(short_line(&[gap("lightning", -27.0, 75.0), gap("cold", 25.0, 75.0), gap("fire", 33.0, 75.0)]), "Your fire, cold and lightning resistances are 33%, 25% and -27%, and maps ask for 75%.");
         assert_eq!(short_line(&[gap("cold", 25.0, 70.0)]), "Your cold resistance is 25%, and you can have 70%.");
         assert_eq!(crate::road::path().into_iter().map(takes).collect::<Vec<_>>(), ["Tier 5", "Tier 5", "Tier 10", "Tier 10", "Two fragments", "Tier 15", "Tier 15", "Two key halves"]);
-        let check = |hit, id| hits_check(&stats([75.0; 3], hit), boss(id)).map(|c| (c.ok, c.text)).unwrap();
-        assert_eq!(check(850.0, "MapUniqueReactor_01"), (false, "The biggest physical hit you survive is 850, which is little for this tier by the app's estimate.".into()));
-        assert_eq!(check(850.0, "MapUberBoss_Monolith"), (true, "The biggest physical hit you survive is 850.".into()));
+        let check = |hit, id| hits_check(&stats([75.0; 3], hit), boss(id)).map(|c| (c.ok, c.text));
+        assert_eq!(check(850.0, "MapUniqueReactor_01"), Some((false, "The biggest physical hit you survive is 850, which is little for this tier by the app's estimate.".into())));
+        assert_eq!(check(9000.0, "MapUniqueReactor_01"), None);
+        assert_eq!(check(850.0, "MapUberBoss_Monolith"), None);
     }
 
     #[test]

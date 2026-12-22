@@ -28,6 +28,10 @@ To check that a download was built from this code by GitHub: `gh attestation ver
 
 ![Gear](docs/screenshots/gear.png)
 
+**Through the campaign?** In maps you want 75% fire, cold and lightning resistance, but getting there can cost a lot of damage. The app works out both ways for your character, shows where each leads, and lets you decide. It also names the next boss on the way to the end of the story, and checks waystones against your numbers.
+
+![Maps: resistances first, or more damage](docs/screenshots/maps.png)
+
 <details>
 <summary><b>More pictures</b>: the next boss, skills, campaign rewards</summary>
 

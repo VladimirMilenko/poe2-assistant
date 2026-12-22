@@ -282,6 +282,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             let who = s.boss_who.clone();
             let p = s.st.bosses.entry(who).or_default();
             *p = Default::default();
+            p.trail.choice = choice().and_then(|c| c.chosen);
             let key = |id: &str| crate::boss::all().iter().find(|b| b.area_id == id).map(crate::boss::Boss::key);
             match way {
                 "maps-first" => p.trail.fresh = true,
