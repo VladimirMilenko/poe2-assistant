@@ -46,6 +46,8 @@ pub struct TreeView {
 /// The tree's own geometry, for one loaded tree.
 struct Map {
     tree: Arc<TreeLayout>,
+    /// your ascendancy: its passives are drawn, the others' aren't
+    asc: Option<String>,
     /// (one end, other end, how it runs, the box around it), without the connections that aren't drawn
     edges: Vec<(i64, i64, Run, [f32; 4])>,
     /// the box around the passives that are drawn
@@ -92,9 +94,12 @@ struct Marks {
     info: HashMap<i64, String>,
 }
 
-/// The plan's next step on the tree.
+/// The plan's steps that are done on the tree, in order.
+fn tree_steps(p: Option<&BrainPlan>) -> impl Iterator<Item = &Step> {
+    p.into_iter().flat_map(|p| &p.steps).filter(|s| matches!(s.kind, StepKind::Points | StepKind::Respec | StepKind::Ascend | StepKind::Jewel))
+}
 fn tree_step(p: Option<&BrainPlan>) -> Option<&Step> {
-    p.and_then(|p| p.steps.iter().find(|s| matches!(s.kind, StepKind::Points | StepKind::Respec)))
+    tree_steps(p).next()
 }
 /// The passives a step is about. A step that doesn't list them is matched by the goal it names ("Spend 4 points toward Full
 /// Salvo"), so there is always something to show on the tree. The goal comes last: it's the one that gets the label.
@@ -138,6 +143,10 @@ fn marks(a: Option<&Analysis>, plan: Option<&BrainPlan>) -> Marks {
         cls.insert(*id, Cls::Yours);
     }
     let step = tree_step(plan).map(|s| step_nodes(a, s)).filter(|n| !n.is_empty());
+    // your ascendancy sits by itself: what to take next there is always worth showing
+    for id in plan.iter().flat_map(|p| &p.steps).filter(|s| s.kind == StepKind::Ascend).flat_map(|s| &s.nodes) {
+        cls.insert(*id, Cls::Win);
+    }
     for (i, (id, _, points, d, path)) in next_wins(a).into_iter().enumerate() {
         // the plan's own points are what to take next; without a plan, the way to the best few
         if step.is_none() && i < 3 {
@@ -150,7 +159,8 @@ fn marks(a: Option<&Analysis>, plan: Option<&BrainPlan>) -> Marks {
         info.insert(id, format!("{points} points to get here: {}", summary(&d).replace('-', "−")));
     }
     for id in step.iter().flatten() {
-        cls.insert(*id, if cls.get(id) == Some(&Cls::Yours) { Cls::Refund } else { Cls::Win });
+        let lost = cls.get(id) == Some(&Cls::Yours) && tree_step(plan).map_or(false, |s| s.kind == StepKind::Respec);
+        cls.insert(*id, if lost { Cls::Refund } else { Cls::Win });
     }
     let (branches, connectors) = refund_plan(a);
     for b in &branches {
@@ -249,9 +259,9 @@ fn around(points: impl Iterator<Item = (f32, f32)>) -> [f32; 4] {
     points.fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)])
 }
 impl Map {
-    fn new(tree: Arc<TreeLayout>) -> Map {
+    fn new(tree: Arc<TreeLayout>, asc: Option<String>) -> Map {
         let idx: HashMap<i64, &crate::model::TreeNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
-        let drawn = |id: &i64| idx.get(id).copied().filter(|n| n.a.is_none() && n.t != "mastery");
+        let drawn = |id: &i64| idx.get(id).copied().filter(|n| (n.a.is_none() || n.a == asc) && !matches!(n.t.as_str(), "mastery" | "ascendstart"));
         let edges = tree
             .edges
             .iter()
@@ -263,9 +273,16 @@ impl Map {
                 Some((*a, *b, run, around(pts.into_iter())))
             })
             .collect();
-        let all = around(tree.nodes.iter().filter(|n| n.a.is_none()).map(|n| (n.x as f32, n.y as f32)));
-        Map { edges, all, tree }
+        let all = around(tree.nodes.iter().filter(|n| n.a.is_none() || n.a == asc).map(|n| (n.x as f32, n.y as f32)));
+        Map { edges, all, tree, asc }
     }
+}
+/// The ascendancy you have, as the tree calls it.
+fn ascendancy(tree: &TreeLayout, a: Option<&Analysis>) -> Option<String> {
+    let you = a?.you.as_ref()?;
+    let is = |n: &&crate::model::TreeNode| n.a.as_deref() == Some(you.state.ascendancy.as_str());
+    let mut of_one = tree.nodes.iter().filter(|n| n.a.is_some());
+    of_one.clone().find(is).or_else(|| of_one.find(|n| you.details.node_ids.contains(&n.id)))?.a.clone()
 }
 /// The connections that are in view, batched per look: the glow under them first, then each kind over the plainer ones.
 fn lines(map: &Map, m: &Marks, cam: &Cam, b: &Bounds<Pixels>) -> Vec<(Path, Hsla)> {
@@ -314,11 +331,12 @@ impl TreeView {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         TreeView { store, cam: Default::default(), hover: None, selected: None, drag: None, pending_focus: None, asked: vec![], pending_fit: false, map: None, marks: None, lines: Default::default() }
     }
-    fn map(&mut self, tree: &Arc<TreeLayout>) -> Rc<Map> {
-        if let Some(m) = self.map.as_ref().filter(|m| Arc::ptr_eq(&m.tree, tree)) {
+    fn map(&mut self, tree: &Arc<TreeLayout>, analysis: Option<&Analysis>) -> Rc<Map> {
+        let asc = ascendancy(tree, analysis);
+        if let Some(m) = self.map.as_ref().filter(|m| Arc::ptr_eq(&m.tree, tree) && m.asc == asc) {
             return m.clone();
         }
-        self.map.insert(Rc::new(Map::new(tree.clone()))).clone()
+        self.map.insert(Rc::new(Map::new(tree.clone(), asc))).clone()
     }
     /// What lights up: the character, the plan and the step you asked to see.
     fn marks(&mut self, analysis: Option<Arc<Analysis>>, brain: Option<Arc<BrainPlan>>) -> Rc<Marks> {
@@ -359,9 +377,10 @@ impl TreeView {
     fn node_at(&self, tree: &TreeLayout, pos: Point<Pixels>) -> Option<i64> {
         let cam = self.cam.borrow();
         let b = cam.bounds?;
+        let asc = self.map.as_ref().and_then(|m| m.asc.clone());
         let mut best: Option<(i64, f32)> = None;
         for n in &tree.nodes {
-            if n.a.is_some() {
+            if n.a.is_some() && n.a != asc {
                 continue;
             }
             let p = Self::to_screen(&cam, &b, n.x, n.y);
@@ -379,7 +398,7 @@ impl Render for TreeView {
         let s = self.store.read(cx);
         let Some(tree) = s.tree.clone() else { return div().into_any_element() };
         let (analysis, brain, art) = (s.analysis.clone(), s.brain.clone(), s.tree_art.clone());
-        let map = self.map(&tree);
+        let map = self.map(&tree, analysis.as_deref());
         let m = self.marks(analysis, brain);
         // all asked-for passives in view, as large as fits (needs the size measured by an earlier frame)
         if self.pending_fit {
@@ -434,6 +453,7 @@ impl Render for TreeView {
                 // ── connections: kept while the view stays where it is (hovering, a new label) ──
                 let view = (z, cam.cx, cam.cy, b);
                 let mut kept = kept.borrow_mut();
+                let asc = map.asc.clone();
                 if !kept.as_ref().map_or(false, |l| l.view == view && Rc::ptr_eq(&l.marks, &m2) && Rc::ptr_eq(&l.map, &map)) {
                     *kept = Some(Lines { paths: lines(&map, &m2, &cam, &b), map: map.clone(), marks: m2.clone(), view });
                 }
@@ -443,7 +463,7 @@ impl Render for TreeView {
 
                 // ── nodes ──
                 for n in &tree2.nodes {
-                    if n.a.is_some() || n.t == "mastery" || n.t == "classstart" || n.t == "ascendstart" {
+                    if n.a.is_some() && n.a != asc || n.t == "mastery" || n.t == "classstart" || n.t == "ascendstart" {
                         continue;
                     }
                     let p = Self::to_screen(&cam, &b, n.x, n.y);
@@ -708,6 +728,22 @@ impl MainView {
             );
         } else {
             out = out.child(narrow_lead("Nothing left to take nearby"));
+        }
+
+        // the other steps on the tree: ascendancy, jewels, points of a weapon set
+        let more: Vec<_> = tree_steps(s.brain.as_deref())
+            .skip(1)
+            .enumerate()
+            .map(|(i, st)| {
+                let (tv, ids) = (tv.clone(), step_nodes(a, st));
+                press_row(("tree-then", i))
+                    .py(px(10.))
+                    .child(col().flex_1().gap(px(0.)).child(body(sentences(&st.title))).child(gain_or(&st.gain, false, "").text_size(px(T_SMALL)).line_height(px(19.))))
+                    .on_click(move |_, _, cx| tv.update(cx, |t, cx| t.show(ids.clone(), cx)))
+            })
+            .collect();
+        if !more.is_empty() {
+            out = out.child(col().gap(px(S4)).child(title("After that")).child(rows(more)));
         }
 
         let win_row = |id: i64, name: &str, n: f64, d: &Delta| {

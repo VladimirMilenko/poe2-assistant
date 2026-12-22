@@ -125,6 +125,12 @@ It's one `.exe`, with no Node, browser or Electron.
 - A HUD with your damage, life, tankiness and lowest resistance, then what to watch out for and the next three steps.
 - The item card is tinted by the verdict. Both cards can be dragged and remember their place.
 
+**What the plan covers besides gems, gear and passives.**
+- **Ascendancy:** unspent points when they're certain (none spent yet, or an odd number), otherwise your next two. It follows the build. Without one it takes what measures best, and names the passives Path of Building has no number for.
+- **Jewels:** jewels you own go in your sockets first, then the two stats to look for. A socket close by is suggested when its points beat the other ones.
+- **Weapon set points:** points left for the weapon set your main skill uses. Passives of the other set are never called useless.
+- **Charms and flasks:** an empty charm slot, or a flask that's far behind. These have no gain, and it says so.
+
 **Respec plan (Passive tree).**
 - Lists off-build branches that are cheap to lose, cheapest first.
 - Shows their gold cost at your level, from the game's own respec price table via PoB (ascendancy points cost 5×).
@@ -162,6 +168,7 @@ It's one `.exe`, with no Node, browser or Electron.
 - `poe2-helper.exe --selftest --regress`: the full pipeline plus every feature above, on the fixture character. `--sweep` also checks the advice for 1 to 16 unspent points.
   - It compares key numbers (±3%) and decisions (verdicts, advice, bases, top stats) with `test/fixtures/native-regress.json`.
   - Add `--update` to accept intended changes.
+  - Add `--cover` to try every ascendancy passive, a jewel, a jewel with a radius and weapon set points, and compare with really taking them (about 40 s).
   - Add `--net` for the trade API (searches and a real price check) and the coach request shape.
 - `poe2-helper.exe --self-update`: headless update check and apply from the configured source.
 - **Releases:** bump `version` in `rust/Cargo.toml`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub Actions tests, packages and publishes the release; installed apps pick it up within 6 hours (or Setup → App → *Check now*).

@@ -269,6 +269,12 @@ mod selftest {
             }
         }
         fails += plan_check(&s, &req, &a);
+        if std::env::args().any(|x| x == "--cover") {
+            fails += crate::brain::check_engine(&s).unwrap_or_else(|e| {
+                println!("FAIL cover: {e:#}");
+                1
+            });
+        }
         if std::env::args().any(|x| x == "--sweep") {
             fails += points_sweep(&s, &a);
         }

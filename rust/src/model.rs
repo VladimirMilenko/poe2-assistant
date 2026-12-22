@@ -246,6 +246,9 @@ pub struct Counts {
     pub keystone: f64,
     #[serde(default, deserialize_with = "de_num")]
     pub ascendancy: f64,
+    /// how many of these came for nothing: a weapon set point is spent once in each set
+    #[serde(default, deserialize_with = "de_num")]
+    pub shared: f64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DetailItem {

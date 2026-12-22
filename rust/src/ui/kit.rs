@@ -324,8 +324,9 @@ pub fn gain_end(d: &Delta, all: bool) -> Div {
 /// What to do, line by line. Numbered only when the order matters.
 pub fn how_lines(lines: &[String], in_order: bool) -> Div {
     let numbered = in_order && lines.len() > 1;
+    let wide = if lines.len() > 9 { 20. } else { 12. };
     col().gap(px(S4)).children(lines.iter().enumerate().map(|(i, h)| {
-        row().items_start().gap(px(S12)).when(numbered, |r| r.child(body(format!("{}", i + 1)).w(px(12.)).flex_none().text_color(c(FAINT)).font_features(tabular()))).child(body(h.clone()).flex_1())
+        row().items_start().gap(px(S12)).when(numbered, |r| r.child(body(format!("{}", i + 1)).w(px(wide)).flex_none().text_color(c(FAINT)).font_features(tabular()))).child(body(h.clone()).flex_1())
     }))
 }
 /// Somewhere to type or paste: the surface itself is the field, its button at the bottom left. A focus ring is all it needs.

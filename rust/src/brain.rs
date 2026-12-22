@@ -13,6 +13,11 @@ use crate::combat::value_of;
 use crate::engine::{ideal_text, without_each};
 use crate::model::{Analysis, Capabilities, Details, Gem, IdealItem, Stats};
 
+/// ascendancy, jewels, weapon set points, charms and flasks
+#[path = "brain_more.rs"]
+mod more;
+pub use more::check_engine;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StepKind {
     /// spend unspent passive points
@@ -48,6 +53,10 @@ pub enum Cost {
 }
 
 impl Step {
+    /// Does it change a number? What an ascendancy passive, a charm or a flask does may not be in Path of Building's.
+    pub fn measured(&self) -> bool {
+        !matches!(self.kind, StepKind::Ascend | StepKind::Utility) || self.gain.value.abs() >= 0.003
+    }
     fn add_note(&mut self, t: Option<String>) {
         if let Some(t) = t {
             self.note = Some(match self.note.take() { Some(x) => format!("{x} {t}"), None => t });
@@ -195,6 +204,10 @@ struct Change {
     remove: Vec<i64>,
     /// attribute to choose on "+5 to any attribute" passives
     attr: BTreeMap<i64, &'static str>,
+    /// what to choose on ascendancy passives that have several
+    choice: BTreeMap<i64, String>,
+    /// passives taken with the points of one weapon set
+    set: BTreeMap<i64, i64>,
     items: BTreeMap<String, String>,
     /// (skill group, gem) positions in the character's details → level
     levels: BTreeMap<(usize, usize), f64>,
@@ -215,6 +228,8 @@ impl Change {
         c.add.extend(o.add.iter().filter(|i| !self.add.contains(i)));
         c.remove.extend(o.remove.iter().filter(|i| !self.remove.contains(i)));
         c.attr.extend(o.attr.iter().map(|(k, v)| (*k, *v)));
+        c.choice.extend(o.choice.clone());
+        c.set.extend(o.set.iter().map(|(k, v)| (*k, *v)));
         c.items.extend(o.items.clone());
         c.levels.extend(o.levels.clone());
         if o.supports.is_some() {
@@ -246,8 +261,9 @@ impl Change {
             let base = o.groups(you);
             groups.retain(|k, v| base.get(k) != Some(v));
         }
-        let attr: BTreeMap<String, &str> = self.attr.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        json!({ "add": self.add, "remove": self.remove, "attr": attr, "items": self.items, "groups": groups })
+        let attr: BTreeMap<String, &str> = self.attr.iter().map(|(k, v)| (k.to_string(), *v)).chain(self.choice.iter().map(|(k, v)| (k.to_string(), v.as_str()))).collect();
+        let set: BTreeMap<String, i64> = self.set.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        json!({ "add": self.add, "remove": self.remove, "attr": attr, "set": set, "items": self.items, "groups": groups })
     }
 }
 
@@ -1201,9 +1217,15 @@ struct Draft {
     change: Change,
     /// keep even if the gain is tiny (points lying around, a requirement fixed)
     keep: bool,
+    /// keep even without any gain and in a long plan: it says itself why there's no number
+    always: bool,
+    /// makes it come earlier (> 1) or later in the plan than its gain says
+    weight: f64,
+    /// only possible after the step with this id
+    after: Option<&'static str>,
 }
 fn draft(id: impl Into<String>, kind: StepKind, cost: Cost, tab: Tab, title: String, why: String, how: Vec<String>, change: Change) -> Draft {
-    Draft { step: Step { id: id.into(), kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab, ways: vec![] }, change, keep: false }
+    Draft { step: Step { id: id.into(), kind, cost, title, why, how, note: None, gain: Delta::default(), after: Stats::default(), nodes: change.add.clone(), slot: None, tab, ways: vec![] }, change, keep: false, always: false, weight: 1.0, after: None }
 }
 
 static LATEST: Mutex<Option<(String, Arc<BrainPlan>)>> = Mutex::new(None);
@@ -1283,20 +1305,37 @@ pub fn think_cases(svc: &crate::service::Services, req: &crate::assistant::Reque
     plan_wear(lab, a, ctx, &mut st, &mut out)?;
     mark(lab, "owned items");
     let mut tree = load_tree(lab, a, FAR)?;
+    let cover = more::load(lab)?;
+    let odd = more::odd_items(lab, &ctx.owned);
+    let (mut says, mut asides) = (vec![], vec![]);
+    more::plan_set_points(lab, &cover, &mut tree, &mut st, &mut out, has_plan, &skill, &mut asides)?;
     let unspent = ctx.unspent.max(0) as usize;
     plan_points(lab, &tree, &mut st, &mut out, unspent, has_plan, &skill)?;
     mark(lab, "points");
+    let spare = more::plan_own_jewels(lab, &cover, &tree, &mut st, &mut out, &odd, a.level())?;
+    let asc = more::plan_ascend(lab, a, &cover, &tree, &mut st, &mut out, &skill, &mut says)?;
+    mark(lab, "ascendancy");
     plan_supports(lab, req, a, &mut st, &mut out)?;
     mark(lab, "supports");
     let alone = plan_respec_and_next(lab, &mut tree, ctx, &mut st, &mut out, unspent == 0, has_plan, &skill)?;
     mark(lab, "respec, next");
+    more::plan_jewels(lab, &cover, &tree, &mut st, &mut out, &spare)?;
+    mark(lab, "jewels");
     plan_gear(lab, a, ctx, &st, &mut out)?;
-    let waits = waiting(lab, a, &Change::default(), &base, &ctx.owned, &mut out.find)?;
+    let mut waits = waiting(lab, a, &Change::default(), &base, &ctx.owned, &mut out.find)?;
+    waits.extend(says);
+    // (flasks and charms are only known for the synced character)
+    if req.character_json.is_some() {
+        more::plan_utility(lab, a, &mut out, &odd)?;
+    }
     mark(lab, "gear");
 
     let (mut plan, cases) = assemble(lab, a, &base, out, ctx.ssf)?;
     mana_notes(&mut plan, &skill);
     plan.insights = insights(a, &plan, &tree, &alone, &skill, waits);
+    let room = 4usize.saturating_sub(plan.insights.len());
+    plan.insights.extend(asides.into_iter().take(room));
+    more::say_ascend(lab.you, asc, &mut plan);
     plan.evals = lab.evals;
     plan.ms = lab.t0.elapsed().as_millis() as u64;
     mark(lab, "done");
@@ -1622,6 +1661,9 @@ fn plan_gear(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut D
 /// Free steps first, then everything that takes something: the most useful first, with a head start for what is easy to get
 /// (uncut gems drop all the time, a good rare takes luck or money). Then the whole sequence is measured once
 /// more from scratch, so every gain is on top of the steps before it.
+fn next_points(d: &Draft) -> bool {
+    d.step.kind == StepKind::Points && d.step.cost == Cost::Later
+}
 fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> anyhow::Result<(BrainPlan, Vec<Value>)> {
     let none = Change::default();
     let mut on = none.clone();
@@ -1637,24 +1679,33 @@ fn assemble(lab: &mut Lab, a: &Analysis, base: &Stats, d: Drafts, ssf: bool) -> 
         StepKind::Gear => if ssf { 0.5 } else { 1.0 },
     };
     let paid: Vec<Draft> = d.gems.into_iter().chain(d.gold).chain(d.later).chain(d.find).collect();
-    for (mut group, max) in [(d.free, 5), (paid, 7)] {
+    for (mut group, max) in [(d.free, 5), (paid, 8)] {
         let mut took = 0;
         while !group.is_empty() && took < max {
             let res = lab.measure(&on, &group.iter().map(|d| d.change.clone()).collect::<Vec<_>>())?;
             let v: Vec<(usize, f64, Stats)> = res.into_iter().enumerate().filter_map(|(i, r)| r.filter(|r| !breaks(r, &now)).map(|r| (i, worth(&r, &now), r))).collect();
             // the next points were chosen for the tree as it is after the respec
             let respec = v.iter().any(|x| group[x.0].step.kind == StepKind::Respec);
-            let rank = |x: &(usize, f64, Stats)| x.1 * ease(group[x.0].step.kind);
-            let top = v.into_iter().filter(|x| !(respec && group[x.0].step.cost == Cost::Later)).max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0)));
+            let rank = |x: &(usize, f64, Stats)| x.1 * ease(group[x.0].step.kind) * group[x.0].weight;
+            let waits = |d: &Draft| d.after.map_or(false, |id| !drafts.iter().any(|x| x.step.id == id));
+            let top = v.into_iter().filter(|x| !(respec && next_points(&group[x.0])) && !waits(&group[x.0])).max_by(|x, y| rank(x).total_cmp(&rank(y)).then(y.0.cmp(&x.0)));
             let Some((i, gain, r)) = top else { break };
             let d = group.remove(i);
-            if gain >= 0.01 || (gain > -0.005 && (d.keep || fixes(&r, &now))) {
+            if gain >= 0.01 || (gain > -0.005 && (d.keep || d.always || fixes(&r, &now))) {
                 on = on.and(&d.change);
                 now = r;
                 drafts.push(d);
                 took += 1;
             } else if d.step.kind == StepKind::Respec {
-                group.retain(|x| x.step.cost != Cost::Later);
+                group.retain(|x| !next_points(x));
+            }
+        }
+        // a long plan has no room for them by their gain, which isn't known
+        for d in group.into_iter().filter(|d| d.always) {
+            if let Some(r) = lab.one(&on, &d.change)?.filter(|r| !breaks(r, &now) && worth(r, &now) > -0.005) {
+                on = on.and(&d.change);
+                now = r;
+                drafts.push(d);
             }
         }
     }
@@ -1698,13 +1749,14 @@ pub fn plan_text(p: &BrainPlan) -> String {
         let cost = match s.cost {
             Cost::Free => "free, now".to_string(),
             Cost::Gold(g) => format!("{g:.0} gold"),
+            Cost::Later if s.kind == StepKind::Ascend => "with the next trial".into(),
             Cost::Later => "with the next level-ups".into(),
             Cost::Find => match s.kind {
                 StepKind::Gems | StepKind::Supports => "takes uncut gems, from drops or the gem vendor",
                 _ => "has to be found, crafted or bought",
             }.into(),
         };
-        l.push(format!("{}. {} [{cost}]: {} on top of the steps before. {} How: {} {}", i + 1, s.title, say(&s.gain), s.why, s.how.join(" | "), s.note.as_deref().unwrap_or("")));
+        l.push(format!("{}. {} [{cost}]: {} on top of the steps before. {} How: {} {}", i + 1, s.title, if s.measured() { say(&s.gain) } else { "not in the numbers".into() }, s.why, s.how.join(" | "), s.note.as_deref().unwrap_or("")));
     }
     if p.steps.is_empty() {
         l.push("Nothing measured better than what the character has now.".into());
@@ -1743,6 +1795,10 @@ pub fn what_if(svc: &crate::service::Services, a: &Analysis, passives: &[String]
         for name in passives {
             let all: Vec<&GNode> = tree.g.nodes.iter().filter(|n| is(n, name)).collect();
             if all.is_empty() {
+                if let Some(p) = more::asc_what_if(lab, name)? {
+                    parts.push(p);
+                    continue;
+                }
                 anyhow::bail!("No passive called \"{name}\" can be reached.");
             }
             let path = all.iter().filter(|n| !have.contains(&n.id)).filter_map(|n| tree.g.path_to(&have, n.id)).min_by_key(|p| (p.len(), p.last().copied()));
