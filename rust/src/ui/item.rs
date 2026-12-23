@@ -135,7 +135,7 @@ fn can_price(ch: &Check, s: &Store) -> bool {
 fn numbers(ch: &Check, d: &Delta) -> Vec<(String, String, bool)> {
     let pct = |v: f64| format!("{}{:.0}%", if v > 0.0 { "+" } else { "−" }, v.abs().round());
     if let Some(f) = &ch.flask {
-        return f.change.map(|(p, what)| (pct(p), what.to_string(), p > 0.0)).into_iter().collect();
+        return f.changes.iter().map(|(p, what)| (pct(*p), what.clone(), *p > 0.0)).collect();
     }
     // next to a big change, a percent or two is noise
     let top = d.dps_pct.abs().max(d.ehp_pct.abs());
@@ -157,6 +157,7 @@ fn numbers(ch: &Check, d: &Delta) -> Vec<(String, String, bool)> {
 /// What to know before you act on the answer: requirements, and what goes away with a unique you wear.
 fn cautions(ch: &Check, v: &DropVerdict, s: &Store, wear: bool) -> Vec<String> {
     let mut out: Vec<String> = v.reasons.iter().filter_map(|r| r.strip_prefix("Careful: ")).map(cap).collect();
+    out.extend(ch.flask.iter().filter(|_| wear).flat_map(|f| f.notes.clone()));
     let need = ch.compare.item.req.level;
     if need > s.analysis.as_ref().map_or(0.0, |a| a.level()) && !matches!(v.kind, VerdictKind::KeepForLater | VerdictKind::CantUse) {
         out.insert(0, format!("You need level {need} for it."));

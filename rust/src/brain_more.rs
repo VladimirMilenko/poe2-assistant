@@ -781,7 +781,7 @@ fn least_spare(s: &Stats) -> &'static str {
 
 const NO_NUMBER: &str = "Flasks and charms aren't in the numbers, so no gain is shown.";
 
-/// Charms and flasks. Nothing here can be measured, so only clear cases: an empty slot, or a flask that's far behind.
+/// Charms and flasks. They have a measure of their own (`crate::flask`), so only clear cases: an empty slot, or a flask that's behind.
 pub(super) fn plan_utility(lab: &mut Lab, a: &Analysis, out: &mut Drafts, own: &[(String, ItemSummary)]) -> anyhow::Result<()> {
     let misc = lab.svc.assistant.misc()?;
     let relics = crate::journey::inferred(a).iter().any(|r| r.0 == "a2-relics") as usize;
@@ -803,22 +803,26 @@ pub(super) fn plan_utility(lab: &mut Lab, a: &Analysis, out: &mut Drafts, own: &
             }
         }
     }
-    // flasks: one you own, or a base that gives back much more than yours
-    let kind_of = |base: &str| if base.contains("Mana") { "mana" } else { "life" };
+    // flasks: the best one you own, or a base that's much better than yours
     let mut done: Vec<&str> = vec![];
-    for (_, i) in own.iter().filter(|o| o.1.ty == "Flask" && o.1.req.level <= level) {
-        let kind = kind_of(&i.base_name);
-        let better = crate::extras::flask_check(i, level, Some(&misc)).filter(|c| c.kind == Some(crate::assess::VerdictKind::Upgrade));
-        if let Some(c) = better.filter(|_| !done.contains(&kind)) {
-            add(Cost::Free, kind, format!("Use the {} you already have", i.base_name), c.line, format!("Put it in place of your {kind} flask"));
+    let mut better: Vec<_> = own
+        .iter()
+        .filter(|o| ["Flask", "Charm"].contains(&o.1.ty.as_str()) && o.1.req.level <= level)
+        .filter_map(|o| Some((&o.1, crate::flask::Flask::read(&o.0, &misc)?.kind.word(), crate::flask::check(&o.1, &o.0, a, Some(&misc))?)))
+        .filter(|x| x.2.kind == Some(crate::assess::VerdictKind::Upgrade))
+        .collect();
+    better.sort_by(|x, y| y.2.overall.map_or(0.0, |o| o.0).total_cmp(&x.2.overall.map_or(0.0, |o| o.0)));
+    for (i, kind, c) in better {
+        if !done.contains(&kind) {
+            let (id, whose) = if kind == "charm" { ("own-charm", "the one of that kind you wear".to_string()) } else { (kind, format!("your {kind} flask")) };
+            add(Cost::Free, id, format!("Use the {} you already have", i.display_name()), [vec![c.line], c.notes].concat().join(" "), format!("Put it in place of {whose}"));
             done.push(kind);
         }
     }
-    let gives = |b: &str| misc.utility.iter().find(|x| x.name == b).and_then(|x| x.life.or(x.mana)).unwrap_or(0.0);
-    for (have, better, why) in u.flask_upgrades.iter().filter(|f| gives(&f.1) >= gives(&f.0) * 1.4) {
-        let kind = kind_of(have);
+    for b in u.flask_upgrades.iter().filter(|b| b.times >= 1.3) {
+        let kind = b.kind.word();
         if !done.contains(&kind) {
-            add(Cost::Find, kind, format!("Get a better {kind} flask"), format!("At your level you can use {}, which {why}.", article(better)), format!("Look for {}, in drops or at a vendor", article(better)));
+            add(Cost::Find, kind, format!("Get a better {kind} flask"), format!("At your level you can use {}, which {}.", article(&b.better), b.why), format!("Look for {}, in drops or at a vendor. {}", article(&b.better), crate::flask::good_on(b.kind).trim_end_matches('.')));
             done.push(kind);
         }
     }

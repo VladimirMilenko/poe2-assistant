@@ -518,7 +518,7 @@ impl MainView {
                 .flex_1()
                 .min_w(px(280.))
                 .child(art_tile(s.art_for(&[e.name.as_str(), e.base.as_str()]), Ico::FlaskConical, 36.))
-                .child(col().flex_1().gap(px(0.)).child(fact(e.name.clone())).children(e.mods.iter().take(3).map(|m| label(m.clone()))))
+                .child(col().flex_1().gap(px(0.)).child(fact(e.name.clone())).children(e.gives.clone().map(|t| small(cap(&t)))).children(e.mods.iter().take(3).map(|m| label(m.clone()))))
         };
         let inside = || {
             let slots = match (u.charm_slots, u.belt_slots) {
@@ -534,7 +534,7 @@ impl MainView {
                     d.child(col().gap(px(S8)).child(label("Charms worth carrying")).children(u.suggest.iter().map(|(n, what, why)| col().gap(px(0.)).child(fact(inks(&[(format!("{n}. "), INK), (format!("{}.", cap(why)), SOFT)]))).child(label(what.clone())))))
                 })
                 .when(!u.flask_upgrades.is_empty(), |d| {
-                    d.child(col().gap(px(S8)).child(label("Bigger flasks you can use")).children(u.flask_upgrades.iter().map(|(have, better, why)| fact(inks(&[(format!("{have} → "), SOFT), (format!("{better}. "), INK), (format!("{}.", cap(why)), SOFT)])))))
+                    d.child(col().gap(px(S8)).child(label("Bigger flasks you can use")).children(u.flask_upgrades.iter().map(|b| fact(inks(&[(format!("{} → ", b.have), SOFT), (format!("{}. ", b.better), INK), (format!("{}.", cap(&b.why)), SOFT)])))))
                 })
                 .into_any_element()
         };

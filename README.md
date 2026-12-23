@@ -158,6 +158,7 @@ It's one `.exe`, with no Node, browser or Electron.
 
 **What to do with an item.**
 - Every check ends with one of: equip it, stash it until level N, sell it on trade, craft on it, or vendor it.
+- Flasks and charms are compared with their modifiers: how much you get back in the first 2 seconds, per use and until it's empty, and how fast it refills. A charm is only compared with one of the same kind. How much each part counts is a rule of thumb (`rust/src/flask.rs`).
 - Sockets count: a new item is also tried with the best runes in it (and an Artificer's Orb where it can still get a socket), and so is what you wear. One that's only behind because its sockets are empty says "Finish it first", with the runes to use.
 - The plan has steps of their own for runes in what you wear, where a socket is free or an orb adds one.
 - *What it sells for* says what sets the item apart (top stats and how close they are to the best possible, or how good a unique's roll is), and on a click what others ask for one with stats like that. The backpack check lists what others may pay for.

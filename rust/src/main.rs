@@ -32,6 +32,7 @@ mod brain;
 mod engine;
 mod golden;
 mod extras;
+mod flask;
 mod shop;
 mod waystone;
 mod uniqueloss;
@@ -276,6 +277,15 @@ mod selftest {
                 }
                 if let Some(u) = crate::extras::utility_advice(&a, &m, 0) {
                     println!("utility: {} flasks, {} charms, slots {:?}; suggest {:?}; flask upgrades {:?}", u.flasks.len(), u.charms.len(), u.charm_slots, u.suggest.iter().map(|x| &x.0).collect::<Vec<_>>(), u.flask_upgrades);
+                    // read as the game and Path of Building do?
+                    for t in ["Colossal Life Flask\n--------\nItem Level: 80\n--------\n60% increased Amount Recovered\n30% reduced Charges per use", "Ultimate Life Flask\n--------\nItem Level: 80\n--------\n98% increased Life Recovered\nRemoves 15% of Life Recovered from Mana when used\n65% increased maximum Charges", "Gargantuan Mana Flask\n--------\nQuality: +20%\n--------\nItem Level: 80\n--------\n66% increased Recovery rate\n28% increased Charges gained", "Ultimate Mana Flask\n--------\nItem Level: 80\n--------\n50% reduced Amount Recovered\nInstant Recovery", "Stone Charm\n--------\nItem Level: 80\n--------\n38% increased Duration\n16% reduced Charges per use"] {
+                        let raw = format!("Rarity: Magic\n{t}");
+                        let pob = s.assistant.pob.call_value("parseItem", serde_json::json!({ "raw": raw })).map(|v| v["flask"].clone()).unwrap_or_default();
+                        let g = |k: &str| pob[k].as_f64().unwrap_or(0.0);
+                        let same = crate::flask::Flask::read(&raw, &m).map_or(false, |f| (f.amount - g("amount")).abs() < 1.0 && (f.secs - g("secs")).abs() < 0.11 && (f.instant * 100.0 - g("instant")).abs() < 0.1 && (f.charges - g("charges")).abs() < 1.0 && f.per_use == g("perUse"));
+                        println!("{} flask as in Path of Building: {} {pob}", if same { "OK  " } else { "FAIL" }, t.lines().next().unwrap_or_default());
+                        fails += !same as usize;
+                    }
                     for c in crate::extras::boss_prep(&a, Some(&u), req.boss.as_ref().and_then(|f| crate::boss::all().iter().find(|b| b.fight() == *f))) {
                         println!("  prep {} {}: {}", if c.ok { "ok " } else { "!! " }, c.label, c.text);
                     }

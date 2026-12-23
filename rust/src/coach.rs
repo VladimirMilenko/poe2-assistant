@@ -44,11 +44,20 @@ fn try_item(svc: &Services, req: &Request, raw: &str) -> anyhow::Result<String> 
     if raw.trim().is_empty() {
         anyhow::bail!("empty item text");
     }
-    let c: CompareResult = with_character(svc, req, |a| svc.assistant.compare(a.key.as_deref().unwrap_or(""), raw))?;
+    let (c, flask): (CompareResult, _) = with_character(svc, req, |a| {
+        let c: CompareResult = svc.assistant.compare(a.key.as_deref().unwrap_or(""), raw)?;
+        let flask = crate::flask::check(&c.item, raw, a, svc.assistant.misc().ok().as_deref());
+        Ok((c, flask))
+    })?;
     if let Some(e) = c.error {
         anyhow::bail!(e);
     }
     let mut lines = vec![format!("Item: {} ({}), needs level {}", c.item.display_name(), c.item.base_name, c.item.req.level)];
+    if let Some(f) = flask {
+        // (damage and tankiness say nothing about these)
+        lines.push(format!("{} All in all: {}. {}", f.line, f.impact(), f.notes.join(" ")));
+        return Ok(lines.join("\n"));
+    }
     for r in &c.results {
         lines.push(format!(
             "In {}{} replacing {}: {}",

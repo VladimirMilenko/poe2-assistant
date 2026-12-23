@@ -60,8 +60,8 @@ pub struct Check {
     pub ai_busy: bool,
     pub at: Instant,
     pub from_game: bool,
-    /// a flask or charm: compared by what it gives back, not by damage
-    pub flask: Option<crate::extras::FlaskCheck>,
+    /// a flask or charm: compared by a measure of its own, not by damage
+    pub flask: Option<crate::flask::FlaskCheck>,
     /// craft / vendor advice for the dropped item
     pub craft: Vec<String>,
     /// trade site prices for similar items (on demand)
@@ -896,7 +896,7 @@ impl Store {
                             s.fail_check(&raw, "Can't read this one", UNREADABLE, from_game, cx);
                             return;
                         }
-                        let (mut v, flask) = s.judge(&c, &a);
+                        let (mut v, flask) = s.judge(&c, &raw, &a);
                         if let (Some(v), Some(f)) = (v.as_mut(), &finish) {
                             crate::assess::finished(v, f, &c, &a);
                         }
@@ -960,9 +960,9 @@ impl Store {
         cx.notify();
     }
     /// The answer to a compared item. Flasks and charms are judged by what they do, not by damage.
-    fn judge(&self, c: &CompareResult, a: &Analysis) -> (Option<DropVerdict>, Option<crate::extras::FlaskCheck>) {
+    fn judge(&self, c: &CompareResult, raw: &str, a: &Analysis) -> (Option<DropVerdict>, Option<crate::flask::FlaskCheck>) {
         let mut v = drop_verdict(c, a);
-        let flask = crate::extras::flask_check(&c.item, a.level(), self.misc.as_deref());
+        let flask = crate::flask::check(&c.item, raw, a, self.misc.as_deref());
         if let Some((v, k)) = v.as_mut().zip(flask.as_ref().and_then(|f| f.kind)) {
             v.kind = k;
         }
@@ -1541,7 +1541,7 @@ impl Store {
                             if let (Some(v), Some(f)) = (v.as_mut(), finish(&svc, &a, &c, &raw)) {
                                 crate::assess::finished(v, &f, &c, &a);
                             }
-                            let flask = crate::extras::flask_check(&c.item, a.level(), misc.as_deref());
+                            let flask = crate::flask::check(&c.item, &raw, &a, misc.as_deref());
                             let flask_impact = flask.as_ref().map(|f| f.impact());
                             rows.push(BulkRow {
                                 name: c.item.display_name(),

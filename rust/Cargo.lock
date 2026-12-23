@@ -6032,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "poe2-helper"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "arboard",

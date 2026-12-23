@@ -27,6 +27,10 @@ pub struct UtilityBase {
     pub mana: Option<f64>,
     #[serde(default)]
     pub duration: Option<f64>,
+    #[serde(default, rename = "chargesUsed")]
+    pub charges_used: Option<f64>,
+    #[serde(default, rename = "chargesMax")]
+    pub charges_max: Option<f64>,
 }
 impl UtilityBase {
     pub fn buff_text(&self) -> String {
@@ -290,6 +294,8 @@ pub struct Equipped {
     pub base: String,
     pub kind: &'static str,
     pub mods: Vec<String>,
+    /// what that comes to: "1,221 life over 5 seconds, 7 times when full"
+    pub gives: Option<String>,
 }
 pub struct UtilityAdvice {
     pub flasks: Vec<Equipped>,
@@ -300,8 +306,8 @@ pub struct UtilityAdvice {
     pub belt_slots: Option<usize>,
     /// (charm, what it does, why you want it)
     pub suggest: Vec<(String, String, String)>,
-    /// better flask bases you can use now: (have, better, why)
-    pub flask_upgrades: Vec<(String, String, String)>,
+    /// better flask bases you can use now
+    pub flask_upgrades: Vec<crate::flask::Bigger>,
 }
 
 /// `campaign_slots` = charm slots from campaign rewards you've ticked (Act 2 relics).
@@ -314,7 +320,7 @@ pub fn utility_advice(a: &Analysis, misc: &Misc, campaign_slots: usize) -> Optio
     for it in eq.iter().filter(|i| i["inventoryId"] == "Flask") {
         let base = it["baseType"].as_str().unwrap_or("").to_string();
         let is_charm = base.ends_with("Charm");
-        let e = Equipped { name: clean(it["name"].as_str().filter(|n| !n.is_empty()).or(it["typeLine"].as_str()).unwrap_or(&base)), base: base.clone(), kind: if is_charm { "charm" } else { "flask" }, mods: mods(it, "explicitMods") };
+        let e = Equipped { name: clean(it["name"].as_str().filter(|n| !n.is_empty()).or(it["typeLine"].as_str()).unwrap_or(&base)), base: base.clone(), kind: if is_charm { "charm" } else { "flask" }, mods: mods(it, "explicitMods"), gives: api_item_text(it).and_then(|t| crate::flask::Flask::read(&t, misc)).map(|f| f.says()) };
         if is_charm {
             charms.push(e);
         } else {
@@ -355,69 +361,7 @@ pub fn utility_advice(a: &Analysis, misc: &Misc, campaign_slots: usize) -> Optio
         .take(3)
         .collect();
 
-    // flasks: the biggest base you can use
-    let mut flask_upgrades = vec![];
-    for f in &flasks {
-        let Some(cur) = misc.base(&f.base) else { continue };
-        let (amount, kind) = match (cur.life, cur.mana) {
-            (Some(l), _) => (l, "life"),
-            (_, Some(m)) => (m, "mana"),
-            _ => continue,
-        };
-        let best = misc.utility.iter().filter(|b| b.ty == "Flask" && b.req <= level).filter_map(|b| Some((b, if kind == "life" { b.life? } else { b.mana? }))).max_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
-        if let Some((b, v)) = best {
-            if v > amount * 1.15 {
-                flask_upgrades.push((f.base.clone(), b.name.clone(), format!("recovers {} {kind} instead of {}", v.round(), amount.round())));
-            }
-        }
-    }
-    Some(UtilityAdvice { flasks, charms, charm_slots, belt_slots, suggest, flask_upgrades })
-}
-
-/// A flask or charm that was checked. Damage and tankiness don't change with them, so flasks are compared by how much they
-/// give back; charms can't be measured (`kind` None). None when it's neither.
-pub struct FlaskCheck {
-    pub kind: Option<crate::assess::VerdictKind>,
-    pub line: String,
-    /// how much more (or less) it gives back: (83.0, "mana")
-    pub change: Option<(f64, &'static str)>,
-}
-impl FlaskCheck {
-    /// As stored for the lists: "mana +83%"
-    pub fn impact(&self) -> String {
-        self.change.map(|(p, what)| format!("{what} {}%", crate::assess::signed(p, 0))).unwrap_or_else(|| "no real change".into())
-    }
-}
-pub fn flask_check(item: &crate::model::ItemSummary, level: f64, misc: Option<&Misc>) -> Option<FlaskCheck> {
-    use crate::assess::VerdictKind as V;
-    let base = item.base_name.as_str();
-    if item.ty == "Charm" || base.ends_with("Charm") {
-        let does = misc.and_then(|m| m.base(base)).map(|b| b.buff_text()).filter(|t| !t.is_empty());
-        let line = does.map(|t| format!("It works by itself: {t}. The app can't measure charms, so go by what you need.")).unwrap_or_else(|| "Charms work by themselves. The app can't measure them, so go by what you need.".into());
-        return Some(FlaskCheck { kind: None, line, change: None });
-    }
-    if item.ty != "Flask" && !base.ends_with("Flask") {
-        return None;
-    }
-    let kind = if base.contains("Mana") { "mana" } else { "life" };
-    let amount = |b: &str| misc.and_then(|m| m.base(b)).and_then(|b| if kind == "mana" { b.mana } else { b.life });
-    let worn = character_json().and_then(|ch| {
-        ch["equipment"].as_array()?.iter().filter(|i| i["inventoryId"] == "Flask").filter_map(|i| i["baseType"].as_str()).find(|b| b.to_lowercase().contains(&format!("{kind} flask"))).map(String::from)
-    });
-    let (Some(new), Some(have)) = (amount(base), worn.as_deref().and_then(amount)) else {
-        return Some(FlaskCheck { kind: None, line: "Flasks can't be compared yet. Connect your account in Setup and the app knows which ones you carry.".into(), change: None });
-    };
-    let worn = worn.unwrap_or_default();
-    let both = format!("A {base} gives back {} {kind}, your {worn} {}.", new.round(), have.round());
-    let what = kind;
-    let (kind, line) = if new > have * 1.05 {
-        if item.req.level > level { (V::KeepForLater, format!("{both} You need level {} for it.", item.req.level)) } else { (V::Upgrade, both) }
-    } else if new < have * 0.95 {
-        (V::Downgrade, both)
-    } else {
-        (V::Sidegrade, format!("It gives back as much {kind} as yours. Only the extra stats differ."))
-    };
-    Some(FlaskCheck { kind: Some(kind), line, change: (kind != V::Sidegrade).then(|| ((new / have - 1.0) * 100.0, what)) })
+    Some(UtilityAdvice { flasks, charms, charm_slots, belt_slots, suggest, flask_upgrades: crate::flask::bigger(a, misc) })
 }
 
 // ───────── weapon swap ─────────

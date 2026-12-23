@@ -1128,7 +1128,14 @@ end
 function Bridge.parseItem(a)
 	local item, err = newItem(a.raw)
 	if not item then return { error = err } end
-	return itemSummary(item)
+	local sum = itemSummary(item)
+	-- a flask or charm with its modifiers, to check the app's own reading (flask.rs)
+	local f, c = item.base.flask and item.flaskData, item.base.charm and item.charmData
+	if f or c then
+		local d = f or c
+		sum.flask = { amount = d.lifeTotal or d.manaTotal or 0, secs = d.duration, instant = d.instantPerc or 0, charges = d.chargesMax, perUse = d.chargesUsed }
+	end
+	return sum
 end
 
 -- Item data for the assistant's item engine (prefix/suffix mods with tiers and weights, gear bases, runes),
@@ -1227,6 +1234,7 @@ function Bridge.misc()
 				buff = b.charm and b.charm.buff or (b.flask and b.flask.buff) or nil,
 				duration = (b.charm and b.charm.duration) or (b.flask and b.flask.duration) or nil,
 				life = b.flask and b.flask.life or nil, mana = b.flask and b.flask.mana or nil,
+				chargesUsed = (b.charm or b.flask or {}).chargesUsed, chargesMax = (b.charm or b.flask or {}).chargesMax,
 			}
 		end
 	end
