@@ -117,21 +117,32 @@ pub(super) fn how_to_buy(buys: &[Buy], session: bool) -> String {
 }
 
 /// Something for sale: name, what it does for you, price, how to get it. `loud`: getting it is the page's main action.
-pub(super) fn offer_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud: bool) -> Div {
-    offer(store, b, id, session, false, loud)
+fn buy_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool) -> Div {
+    offer(store, b, id, session, Some(label(cap(&slot_name(&b.slot)))), None, false)
 }
-fn buy_row(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: bool) -> Div {
-    offer(store, b, id, session, with_slot, false)
+/// The first `n` offers for one slot: the one to buy, with why, then the others, each with how it compares to that one.
+/// `loud`: getting the first is the page's main action.
+pub(super) fn offer_rows(store: &Entity<Store>, buys: &[Buy], n: usize, id: &str, session: bool, loud: bool) -> Div {
+    let why = crate::shop::why_best(buys);
+    rows(buys.iter().take(n).enumerate().map(|(i, b)| {
+        let (over, under) = match (&why, i) {
+            (Some(w), 0) => (Some(small("Best one to buy").text_color(c(ACCENT)).font_weight(FontWeight::MEDIUM)), Some(w.clone())),
+            (Some(_), _) => (None, Some(crate::shop::against(&buys[0], b))),
+            _ => (None, None),
+        };
+        offer(store, b, &format!("{id}-{i}"), session, over, under, loud && i == 0)
+    }))
 }
-fn offer(store: &Entity<Store>, b: &Buy, id: &str, session: bool, with_slot: bool, loud: bool) -> Div {
+/// `over`, `under`: lines above its name and under what it does.
+fn offer(store: &Entity<Store>, b: &Buy, id: &str, session: bool, over: Option<Div>, under: Option<String>, loud: bool) -> Div {
     plain_row()
         .flex_wrap()
         .gap_y(px(S8))
-        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(b.name.clone())).when(with_slot, |d| d.child(label(cap(&slot_name(&b.slot))))).child(gain_text(&b.impact)).when(b.in_person, |d| d.child(label("Sold in person"))))
+        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).children(over).child(body(b.name.clone())).child(gain_text(&b.impact)).children(under.map(label)).when(b.in_person, |d| d.child(label("Sold in person"))))
         .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session, loud)))
 }
 
-/// Upgrades found on trade for one slot, the biggest gains first.
+/// Upgrades found on trade for one slot, the one to buy first.
 fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, session: bool) -> Div {
     let url = f.url.clone();
     let head = if f.buys.is_empty() {
@@ -143,7 +154,7 @@ fn slot_find_list(f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>, 
         .gap(px(S4))
         .child(row().gap(px(S16)).child(small(head).flex_1()).child(link(SharedString::from(format!("fu-open-{slot}")), "See them all").flex_none().on_click(move |_, _, cx| cx.open_url(&url))))
         .when(f.unpriced > 0, |d| d.child(label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item")))))
-        .child(rows(f.buys.iter().take(6).enumerate().map(|(i, b)| buy_row(store, b, &format!("fu-{slot}-{i}"), session, false))))
+        .child(offer_rows(store, &f.buys, 6, &format!("fu-{slot}"), session, false))
 }
 
 impl MainView {
@@ -423,7 +434,7 @@ impl MainView {
                 let mut results = col().gap(px(0.)).child(press_row("shop-open").child(body(sum).flex_1()).child(chevron(open)).on_click(Self::toggler(me, "shop")));
                 if open {
                     let is_pick = |b: &&Buy| p.pick.iter().any(|x| x.slot == b.slot);
-                    let listed = |v: Vec<&Buy>, k: &str| rows(v.into_iter().enumerate().map(|(i, b)| buy_row(store, b, &format!("sl-{k}{i}"), s.session_present, true)));
+                    let listed = |v: Vec<&Buy>, k: &str| rows(v.into_iter().enumerate().map(|(i, b)| buy_row(store, b, &format!("sl-{k}{i}"), s.session_present)));
                     let rest: Vec<&Buy> = p.best.iter().filter(|b| !is_pick(b)).collect();
                     let mut l = col().gap(px(S16)).child(small(how_to_buy(&p.best, s.session_present))).child(listed(p.best.iter().filter(is_pick).collect(), "p"));
                     if !rest.is_empty() {

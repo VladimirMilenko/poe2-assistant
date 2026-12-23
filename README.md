@@ -99,7 +99,7 @@ It's one `.exe`, with no Node, browser or Electron.
   - buy one.
 - Every result is tried on your character with Path of Building. A craft that depends on luck says so: "Better than yours roughly 1 in 3 times", with what a good result typically gives. The game keeps the real odds to itself, so these are estimates (`rust/src/craftplan.rs`).
 - A sure craft that beats the other ways becomes its own step, with exactly the gain you'll get.
-- *Look for one to buy* asks the trade site for that slot, only when you press it. The best offer shows with its price and what it does for you.
+- *Look for one to buy* asks the trade site for that slot, only when you press it. One offer is marked *Best one to buy*, with why; each of the others says how it compares. The strongest one wins, unless another gives nearly as much for clearly less (`shop::rank`).
 - Prices of currency, essences and runes come from poe.ninja, at most once an hour. Playing solo self-found, there are no prices and nothing to buy.
 
 **Trade links.**

@@ -4,7 +4,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::gear::{how_to_buy, offer_row};
+use super::gear::{how_to_buy, offer_rows};
 use super::tabs::{on, trim_num};
 use super::view::{ago_words, MainView};
 use super::*;
@@ -276,9 +276,9 @@ impl MainView {
         let open = self.is_open(&more);
         let others = f.buys.len().min(6) - 1;
         let shown = if open { others + 1 } else { 1 };
-        let offers = f.buys.iter().take(shown).enumerate().map(|(i, b)| offer_row(&self.store, b, &format!("fu-{}-{i}", x.id), s.session_present, x.loud && best && i == 0));
+        let offers = offer_rows(&self.store, &f.buys, shown, &format!("fu-{}", x.id), s.session_present, x.loud && best);
         let left_out = (open && f.unpriced > 0).then(|| label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item"))));
-        out.about.push(col().gap(px(0.)).child(rows(offers)).child(label(format!("{}{when}", how_to_buy(&f.buys, s.session_present))).max_w(px(620.))).children(left_out).into_any_element());
+        out.about.push(col().gap(px(0.)).child(offers).child(label(format!("{}{when}", how_to_buy(&f.buys, s.session_present))).max_w(px(620.))).children(left_out).into_any_element());
         out.acts.extend((others > 0).then(|| link(SharedString::from(format!("more-{}", x.id)), if open { "Show less".into() } else { format!("Show {others} more") }).on_click(Self::toggler(me, &more)).into_any_element()));
         out.acts.extend([again(), all]);
     }

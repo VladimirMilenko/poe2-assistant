@@ -260,7 +260,7 @@ pub struct SlotFind {
     /// listings on the site / tried with Path of Building
     pub total: u64,
     pub tried: usize,
-    /// upgrades, biggest gain first
+    /// upgrades, the one to buy first (`rank`)
     pub buys: Vec<Buy>,
     /// the same search on the trade site
     pub url: String,
@@ -298,8 +298,78 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
         key,
         at: Some(std::time::Instant::now()),
     };
-    out.buys.sort_by(|x, y| y.value.partial_cmp(&x.value).unwrap_or(std::cmp::Ordering::Equal));
+    rank(&mut out.buys, budget);
     Ok(out)
+}
+
+/// What an offer is worth buying: its gain, less up to a quarter of it for a price that takes the whole budget. So the strongest one
+/// wins, unless another gives nearly as much for clearly less.
+fn worth_buying(b: &Buy, budget: f64) -> f64 {
+    b.value * (1.0 - 0.25 * (b.price / budget.max(1.0)).min(2.0))
+}
+/// The one to buy first, then those that have something over it, then the rest.
+pub fn rank(buys: &mut [Buy], budget: f64) {
+    buys.sort_by(|x, y| worth_buying(y, budget).total_cmp(&worth_buying(x, budget)).then(x.price.total_cmp(&y.price)));
+    if let [best, rest @ ..] = buys {
+        rest.sort_by_key(|b| Against::of(best, b) == Against::Worse);
+    }
+}
+
+/// An offer next to the one to buy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Against {
+    Stronger,
+    Same,
+    Cheaper,
+    Damage,
+    Tankiness,
+    Worse,
+}
+impl Against {
+    fn of(best: &Buy, b: &Buy) -> Against {
+        // (less than half a percent is no difference; and of damage and tankiness, only what you'd notice counts)
+        if b.value > best.value + 0.005 {
+            Against::Stronger
+        } else if b.price < best.price - 0.05 {
+            Against::Cheaper
+        } else if b.value > best.value - 0.005 {
+            Against::Same
+        } else if b.delta.dps_pct >= best.delta.dps_pct + 3.0 {
+            Against::Damage
+        } else if b.delta.ehp_pct >= best.delta.ehp_pct + 3.0 {
+            Against::Tankiness
+        } else {
+            Against::Worse
+        }
+    }
+}
+/// "6 exalted": how far two prices are apart.
+fn apart(x: &Buy, y: &Buy) -> String {
+    let d = (x.price - y.price).abs();
+    if x.asked.is_none() && y.asked.is_none() { crate::trade::price_words((d * 10.0).round() / 10.0, "exalted") } else { crate::prices::about(d) }
+}
+/// Why the first of these (`rank`) is the one to buy. None: there's nothing to choose from.
+pub fn why_best(buys: &[Buy]) -> Option<String> {
+    let (best, rest) = buys.split_first().filter(|x| !x.1.is_empty())?;
+    let top = rest.iter().filter(|b| Against::of(best, b) == Against::Stronger).max_by(|x, y| x.value.total_cmp(&y.value));
+    Some(match top {
+        Some(t) => format!("Gives most of what the strongest one does, and costs {} less.", apart(t, best)),
+        None if rest.iter().all(|b| b.price > best.price - 0.05) => "Makes you strongest overall, and costs the least.".into(),
+        None => "Makes you strongest overall. The cheaper ones give clearly less.".into(),
+    })
+}
+/// What another offer has over the one to buy, and what it lacks.
+pub fn against(best: &Buy, b: &Buy) -> String {
+    let dearer = b.price > best.price + 0.05;
+    match Against::of(best, b) {
+        Against::Stronger => format!("Stronger overall, but costs {} more.", apart(b, best)),
+        Against::Cheaper => format!("Costs {} less, but gives less overall.", apart(b, best)),
+        Against::Same if dearer => format!("Just as good, but costs {} more.", apart(b, best)),
+        Against::Same => "Just as good, for the same price.".into(),
+        Against::Damage => format!("More damage, but weaker overall{}.", if dearer { " and costs more" } else { "" }),
+        Against::Tankiness => format!("More tankiness, but weaker overall{}.", if dearer { " and costs more" } else { "" }),
+        Against::Worse => format!("Weaker, and {}.", if dearer { "costs more" } else { "no cheaper" }),
+    }
 }
 
 /// A unique worth getting: an upgrade on your character right now, with what it sells for.
@@ -450,6 +520,27 @@ mod tests {
         assert_eq!(run((50, 0), (4, 3), false), (s("securable"), 0, false, 50, 10));
         assert_eq!(run((6, 0), (4, 3), false), (s("securable online"), 3, true, 10, 10));
         assert_eq!(run((0, 0), (0, 0), true), (s("securable online"), 0, false, 0, 0));
+    }
+    #[test]
+    fn one_offer_is_the_one_to_buy() {
+        // (price, gain, damage %, tankiness %) → their prices in order, and what is said about each
+        let run = |of: &[(f64, f64, f64, f64)]| {
+            let mut v: Vec<Buy> = of.iter().map(|x| Buy { delta: crate::assess::Delta { value: x.1, dps_pct: x.2, ehp_pct: x.3, ..Default::default() }, ..buy("Belt", x.0, x.1) }).collect();
+            rank(&mut v, 10.0);
+            let said: Vec<String> = why_best(&v).into_iter().chain(v.iter().skip(1).map(|b| against(&v[0], b))).collect();
+            (v.iter().map(|b| b.price).collect::<Vec<_>>(), said)
+        };
+        // nearly as good for much less
+        assert_eq!(run(&[(9.0, 0.50, 65.0, 0.0), (2.0, 0.47, 60.0, 0.0)]), (vec![2.0, 9.0], vec!["Gives most of what the strongest one does, and costs 7 exalted less.".into(), "Stronger overall, but costs 7 exalted more.".into()]));
+        // clearly better is worth its price; one that's only worse comes last, though it gives more than the cheap one
+        let (order, said) = run(&[(1.0, 0.10, 10.0, 0.0), (9.5, 0.45, 40.0, 0.0), (8.0, 0.50, 20.0, 37.0), (9.0, 0.20, 5.0, 16.0)]);
+        assert_eq!(order, [8.0, 9.5, 1.0, 9.0]);
+        assert_eq!(said, ["Makes you strongest overall. The cheaper ones give clearly less.", "More damage, but weaker overall and costs more.", "Costs 7 exalted less, but gives less overall.", "Weaker, and costs more."]);
+        // equals: the cheaper one
+        assert_eq!(run(&[(3.0, 0.2, 9.0, 0.0), (2.0, 0.2, 9.0, 0.0), (2.0, 0.2, 9.0, 0.0)]).1, ["Makes you strongest overall, and costs the least.", "Just as good, for the same price.", "Just as good, but costs 1 exalted more."]);
+        // nothing to choose from
+        assert_eq!(run(&[(3.0, 0.2, 9.0, 0.0)]).1, Vec::<String>::new());
+        assert_eq!(why_best(&[]), None);
     }
     #[test]
     fn fills_budget_by_value_per_orb() {

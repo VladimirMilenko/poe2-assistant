@@ -158,7 +158,13 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 .enumerate()
                 .map(|(i, b)| Buy { hideout_token: token().filter(|_| i < 2), whisper_token: token().filter(|_| i == 2), fee: Some(1200.0).filter(|_| i < 2), in_person: i == 2, again: i == 1, ..b })
                 .collect();
-            s.got_offers(&owner, "Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: best[..2].to_vec(), key: key.clone(), ..Default::default() }), cx);
+            let mut offers: Vec<Buy> = [("Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, (64.0, -2.0)), ("Doom Bolt, Bombard Crossbow", 9.5, (68.0, 0.0)), ("Rune Song, Tense Crossbow", 1.0, (21.0, 0.0)), ("Ghoul Core, Bombard Crossbow", 8.0, (30.0, 9.0)), ("Pain Thirst, Tense Crossbow", 7.0, (18.0, 0.0))]
+                .into_iter()
+                .map(|(name, price, by)| buy("Weapon 1", name, price, by))
+                .map(|b| Buy { value: b.delta.value, hideout_token: token(), fee: Some(1200.0), ..b })
+                .collect();
+            crate::shop::rank(&mut offers, 10.0);
+            s.got_offers(&owner, "Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: offers, key: key.clone(), ..Default::default() }), cx);
             s.got_shop(&owner, key, Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }), cx);
             let uniq = |name: &str, base: &str, slot: &str, impact: &str, price: Option<(f64, String)>| UniquePick { name: name.into(), base: base.into(), slot: slot.into(), req: 28.0, value: 0.1, impact: impact.into(), kind: crate::assess::VerdictKind::Upgrade, price, listed: 12, url: Some("https://example.invalid".into()) };
             // (the uniques were looked for with other gear on)
