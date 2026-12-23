@@ -49,6 +49,7 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
         return match v.kind {
             VerdictKind::BigUpgrade | VerdictKind::Upgrade => a("An upgrade", GOOD, format!("Better than {than}. It costs {p}."), true),
             VerdictKind::KeepForLater if v.blocked.is_some() => a("Not yet", INK, format!("Better than {than}, but {}. It costs {p}.", v.blocked.unwrap_or_default()), true),
+            VerdictKind::KeepForLater if v.once.is_some() => a("Finish it first", INK, format!("Better than {than} with {}. It costs {p}.", v.once.clone().unwrap_or_default()), true),
             VerdictKind::KeepForLater if v.waits => a("Not yet", INK, format!("Better than {than}, but it takes resistance you need in maps. It costs {p}."), true),
             VerdictKind::KeepForLater => a("Not yet", INK, format!("Better than {than}, but you need level {}. It costs {p}.", v.req_level), true),
             VerdictKind::Sidegrade => a("Don't buy it", SOFT, format!("No real difference from {than}, and it costs {p}."), false),
@@ -66,6 +67,7 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
             return a("Wear it", GOOD, line, true);
         }
         VerdictKind::KeepForLater if v.blocked.is_some() => return a("Not yet", INK, format!("Better than {than}, but {}.", v.blocked.unwrap_or_default()), true),
+        VerdictKind::KeepForLater if v.once.is_some() => return a("Finish it first", INK, format!("Better than {than} with {}.", v.once.clone().unwrap_or_default()), true),
         VerdictKind::KeepForLater if v.waits => return a("Not yet", INK, format!("Better than {than}, but it takes resistance you need in maps."), true),
         VerdictKind::KeepForLater => return a("Keep it", INK, format!("Better than {than}, but you need level {}. It's checked again when you get there.", v.req_level), true),
         VerdictKind::Sidegrade => return a("About the same", INK, format!("No real difference from {than}. Wear the one you like."), true),
@@ -364,6 +366,14 @@ impl MainView {
         let of = |x: f64| format!("{:.0}%", (x * 100.0).clamp(0.0, 999.0));
         if let Some(p) = v.vs_plan.filter(|p| *p >= 0.01) {
             rest.push(fact(format!("{} of the way to the item your build wears there.", of(p))));
+        }
+        // with its sockets filled (the figures above say it when that's what decides)
+        if let Some(f) = ch.finish.as_ref().filter(|_| v.once.is_none()) {
+            let mut line = |what: String, x: &crate::craftplan::Finished| {
+                rest.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("{what} {}:", list(&x.with)))).child(slim(gain_or(&crate::assess::delta(&x.stats, &ch.compare.base), true, "no real change"))));
+            };
+            f.item.iter().for_each(|x| line("With".into(), x));
+            f.worn.iter().for_each(|x| line("What you wear, with".into(), x));
         }
         for (slot, alt) in &v.alternatives {
             rest.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("As your {} instead:", slot_name(slot)))).child(slim(gain_or(alt, true, "no real change"))));

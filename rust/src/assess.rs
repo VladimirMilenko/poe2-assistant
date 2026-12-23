@@ -276,6 +276,30 @@ pub struct DropVerdict {
     pub waits: bool,
     /// better on paper, but not as you are: "something you use would stop working"
     pub blocked: Option<&'static str>,
+    /// only better once this is done to it: "a Greater Storm Rune in it"; the numbers are those of the finished item
+    pub once: Option<String>,
+}
+/// The verdict with sockets and runes in mind (`Assistant::finish`): an item that is only behind because its sockets are empty is worth
+/// finishing, when it's still better than what you wear with the same done to it.
+pub fn finished(v: &mut DropVerdict, f: &crate::assistant::Finish, c: &CompareResult, a: &Analysis) {
+    let of = |s: &Stats| {
+        let row = c.results.iter().find(|r| r.slot == v.slot)?.clone();
+        drop_verdict(&CompareResult { item: c.item.clone(), base: c.base.clone(), results: vec![CompareRow { stats: s.clone(), ..row }], error: None }, a)
+    };
+    let worn = f.worn.as_ref().and_then(|w| of(&w.stats)).map_or(0.0, |w| w.delta.value.max(0.0));
+    let item = f.item.as_ref().and_then(|x| Some((x, of(&x.stats)?)));
+    match item {
+        Some((x, done)) if matches!(v.kind, VerdictKind::Sidegrade | VerdictKind::Downgrade) && v.blocked.is_none() && done.kind.is_upgrade() && done.delta.value > worn + 0.02 => {
+            *v = DropVerdict { kind: VerdictKind::KeepForLater, once: Some(list(&x.with)), alternatives: std::mem::take(&mut v.alternatives), ..done };
+        }
+        // the other way round: the gain is only what yours is missing
+        item if v.kind.is_upgrade() && worn >= item.as_ref().map_or(v.delta.value, |i| i.1.delta.value.max(v.delta.value)) - 0.01 => {
+            if let Some(w) = &f.worn {
+                v.reasons.push(format!("Careful: with {} what you wear is as good.", list(&w.with)));
+            }
+        }
+        _ => {}
+    }
 }
 /// Why the numbers of this swap don't hold: Path of Building counts what you can't put on or use as if you could.
 fn blocked(d: &Delta) -> Option<&'static str> {
@@ -376,6 +400,7 @@ pub fn drop_verdict(c: &CompareResult, a: &Analysis) -> Option<DropVerdict> {
         alternatives: scored.iter().skip(1).map(|s| (s.0.clone(), s.2.clone())).collect(),
         waits,
         blocked: blocked.filter(|_| req_level <= level),
+        once: None,
     })
 }
 
@@ -895,6 +920,27 @@ mod tests {
         // the hits together are easier to survive, but the one that counts most isn't: there's nothing to show for it
         assert_eq!(of(true, at(20.0, 100.0, 1000.0, [850.0, 625.0])).0, VerdictKind::Sidegrade);
         assert_eq!(of(true, at(20.0, 100.0, 980.0, [850.0, 625.0])).0, VerdictKind::Downgrade);
+    }
+    #[test]
+    fn empty_sockets_are_no_reason_to_leave_an_item() {
+        use crate::assistant::Finish;
+        let at = |dps: f64| st(&[("CombinedDPS", dps), ("TotalEHP", 100.0)]);
+        let a = Analysis { you: Some(Default::default()), ..Default::default() };
+        let done = |dps: Option<f64>| dps.map(|d| crate::craftplan::Finished { with: vec!["a Storm Rune".into()], stats: at(d) });
+        let of = |now: f64, item: Option<f64>, worn: Option<f64>| {
+            let c = CompareResult { base: at(100.0), results: vec![CompareRow { slot: "Weapon 1".into(), valid: true, stats: at(now), current: None }], ..Default::default() };
+            let mut v = drop_verdict(&c, &a).unwrap();
+            finished(&mut v, &Finish { item: done(item), worn: done(worn) }, &c, &a);
+            v
+        };
+        let v = of(95.0, Some(120.0), None);
+        assert_eq!((v.kind, v.once.as_deref(), v.delta.dps_pct.round()), (VerdictKind::KeepForLater, Some("a Storm Rune"), 20.0));
+        // yours gains just as much from one
+        assert_eq!(of(95.0, Some(120.0), Some(125.0)).kind, VerdictKind::Downgrade);
+        assert_eq!(of(80.0, Some(95.0), None).kind, VerdictKind::Downgrade);
+        // better as it is: nothing to finish first. But when only the sockets make the difference, that's said
+        assert_eq!((of(110.0, Some(130.0), Some(105.0)).kind, of(110.0, Some(130.0), Some(105.0)).reasons.len()), (VerdictKind::BigUpgrade, 0));
+        assert_eq!(of(110.0, None, Some(112.0)).reasons, vec!["Careful: with a Storm Rune what you wear is as good."]);
     }
     #[test]
     fn an_item_that_switches_something_off_is_no_upgrade() {

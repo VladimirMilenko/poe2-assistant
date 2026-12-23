@@ -417,9 +417,9 @@ fn upkeep(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
     out.extend(new_runes(q, w, try_on)?);
     Ok(out)
 }
-/// The best runes for the armour you wear, on their own.
-pub fn runes_for_worn(q: &Ask, try_on: &mut Try) -> Result<Option<Found>> {
-    match q.worn.and_then(|r| Worn::read(q.gd, r)).filter(|w| is_armour(&w.base.ty)) {
+/// The best runes for something you wear, on their own. `free`: only where nothing is lost, so not in place of other runes.
+pub fn runes_for_worn(q: &Ask, free: bool, try_on: &mut Try) -> Result<Option<Found>> {
+    match q.worn.and_then(|r| Worn::read(q.gd, r)).filter(|w| if free { w.rarity != "NORMAL" && w.runes.len() < socket_limit(w.base).max(w.sockets) } else { is_armour(&w.base.ty) }) {
         Some(w) => new_runes(q, &w, try_on),
         None => Ok(None),
     }
@@ -449,6 +449,78 @@ fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     }
     let price = q.cost(&[(*name, fill as f64), ("Artificer's Orb", orbs as f64)][..if orbs > 0 { 2 } else { 1 }]);
     Ok(Some(sure(q, format!("Put {put} in your {}", called(&w.name)), how, &s, price, text)))
+}
+
+/// An item with everything done to it that is sure and cheap: a rune in every free socket, Artificer's Orbs for the sockets it can
+/// still get, and the last few percent of quality.
+#[derive(Clone, Debug)]
+pub struct Finished {
+    /// "a Greater Storm Rune", "an Artificer's Orb", "20% quality": what it takes, in words
+    pub with: Vec<String>,
+    pub stats: Stats,
+}
+/// `q.worn` is the item, as PoB text; `q.now` your character. None: there's nothing to do, or it doesn't help.
+pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
+    let Some(raw) = q.worn else { return Ok(None) };
+    let Some(w) = Worn::read(q.gd, raw).filter(|w| w.rarity != "NORMAL" && socket_limit(w.base) > 0 && (is_armour(&w.base.ty) || is_caster(&w.base.ty) || w.base.ty == "Focus" || w.base.wp.is_some())) else { return Ok(None) };
+    let Some(mut stats) = try_on(&[raw.to_string()])?.pop().flatten() else { return Ok(None) };
+    let (mut text, mut with) = (raw.to_string(), vec![]);
+    // (more than a few are too many for an item you may soon replace)
+    let uses = ((20.0 - w.quality) / if w.rarity == "MAGIC" { 2.0 } else { 1.0 }).ceil();
+    if let Some(t) = quality_currency(w.base).filter(|_| uses > 0.0 && uses <= 5.0).and_then(|_| w.with(&["Quality:"], &["Quality: 20".into()])) {
+        if let Some(s) = try_on(std::slice::from_ref(&t))?.pop().flatten().filter(|s| worth(s, &stats) > 0.002) {
+            (stats, text) = (s, t);
+            with.push("20% quality".to_string());
+        }
+    }
+    let limit = socket_limit(w.base).max(w.sockets);
+    let runes = runes_for(q.gd, w.base, q.level, q.now);
+    // one by one: with fire resistance full, the second rune is another one
+    let mut fill = |mut into: Vec<String>, mut stats: Stats| -> Result<(Vec<String>, Stats)> {
+        let Some(item) = Worn::read(q.gd, &text) else { return Ok((into, stats)) };
+        while into.len() < limit {
+            let sets: Vec<(&str, String)> = runes.iter().filter_map(|r| Some((r.0, item.with_runes(&[into.clone(), vec![r.0.to_string()]].concat())?))).collect();
+            let res = try_on(&sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>())?;
+            let best = sets.into_iter().zip(res).filter_map(|(s, r)| Some((s.0, r?))).map(|(n, r)| (worth(&r, &stats), n, r)).max_by(|x, y| x.0.total_cmp(&y.0));
+            // (into an item without its old runes the first new one may still give less than they did)
+            let Some((_, name, s)) = best.filter(|b| b.0 > 0.002 || into.len() + 1 < limit && !w.runes.is_empty()) else { break };
+            into.push(name.to_string());
+            stats = s;
+        }
+        Ok((into, stats))
+    };
+    let had = w.runes.len();
+    let (mut into, mut then) = fill(w.runes.clone(), stats.clone())?;
+    let mut put = into.split_off(had.min(into.len()));
+    let mut lost = false;
+    if had > 0 {
+        let (all, s) = fill(vec![], stats.clone())?;
+        // the runes in it are lost, so that has to be clearly better
+        if all.len() >= had && worth(&s, &then) >= 3.0 * BETTER {
+            (put, then, lost) = (all, s, true);
+        }
+    }
+    if !put.is_empty() {
+        stats = then;
+        let orbs = (put.len() + if lost { 0 } else { had }).saturating_sub(w.sockets);
+        put.sort_unstable();
+        let mut kinds: Vec<(String, usize)> = vec![];
+        for n in put {
+            match kinds.last_mut().filter(|k| k.0 == n) {
+                Some(k) => k.1 += 1,
+                None => kinds.push((n, 1)),
+            }
+        }
+        let mut words: Vec<String> = kinds.into_iter().map(|(n, k)| if k > 1 { format!("{} {n}s", number(k)) } else { article(&n) }).collect();
+        if lost {
+            *words.last_mut().unwrap() += if had > 1 { " in place of the runes in it" } else { " in place of the rune in it" };
+        }
+        if orbs > 0 {
+            words.push(if orbs > 1 { format!("{} Artificer's Orbs", number(orbs)) } else { "an Artificer's Orb".into() });
+        }
+        with = [words, with].concat();
+    }
+    Ok((!with.is_empty()).then_some(Finished { with, stats }))
 }
 
 /// One more stat on the item you wear: an essence (sure) or an orb (luck). Neither takes anything off it.
@@ -853,6 +925,25 @@ mod tests {
     fn by_life(texts: &[String]) -> Result<Vec<Option<Stats>>> {
         let life = |t: &String| t.lines().filter(|l| l.contains("maximum Life")).map(|l| if l.contains("{prefix}") { 10.0 } else { templ(l.rsplit('}').next().unwrap()).value }).sum::<f64>();
         Ok(texts.iter().map(|t| Some(stats(100.0 + life(t)))).collect())
+    }
+    #[test]
+    fn an_item_is_finished() {
+        let gd = game();
+        let market = Market::default();
+        // a character with 60% lightning resistance that wants 75%, and damage
+        let now = Stats::default();
+        let count = |raw: &str| -> f64 { raw.lines().filter(|l| *l == "Rune: Storm Rune").count() as f64 + 0.2 * raw.lines().filter(|l| *l == "Rune: Old Rune").count() as f64 };
+        let mut tries = |t: &[String]| -> Result<Vec<Option<Stats>>> { Ok(t.iter().map(|t| Some(Stats([("CombinedDPS".to_string(), 100.0 * (1.0 + 0.1 * count(t))), ("TotalEHP".to_string(), 100.0)].into_iter().collect()))).collect()) };
+        let bow = |sockets: &str| format!("Rarity: RARE\nDoom Core\nTense Crossbow\nItem Level: 22\nQuality: 20\n{sockets}LevelReq: 30\nImplicits: 0\nAdds 18 to 29 Physical Damage");
+        let mut with = |raw: String| {
+            let q = Ask { gd: &gd, essences: &[], worn: Some(&raw), base: &gd.bases[0], level: 20.0, ssf: true, market: &market, now: &now, with_target: &now, cant_buy: true };
+            finish(&q, &mut tries).unwrap().map(|f| f.with.join(", "))
+        };
+        assert_eq!(with(bow("")).as_deref(), Some("two Storm Runes, two Artificer's Orbs"));
+        assert_eq!(with(bow("Sockets: S S\nRune: Storm Rune\nRune: None\n")).as_deref(), Some("a Storm Rune"));
+        assert_eq!(with(bow("Sockets: S S\nRune: Storm Rune\nRune: Storm Rune\n")), None);
+        assert_eq!(with(bow("Sockets: S S\nRune: Old Rune\nRune: Old Rune\n")).as_deref(), Some("two Storm Runes in place of the runes in it"));
+        assert_eq!(with(bow("Sockets: S S\n") + "\nCorrupted"), None);
     }
     #[test]
     fn ways_are_honest() {

@@ -2015,11 +2015,14 @@ fn plan_respec_and_next(lab: &mut Lab, tree: &mut Tree, ctx: &Context, st: &mut 
     Ok(alone)
 }
 
-/// Resistances are short for maps: runes for the armour you wear, where no other step is about that slot. A sure way that needs no luck.
+/// Runes for what you wear, where no other step is about that slot: a sure way that needs no luck. Resistances are short for maps: for
+/// all armour, also in place of the runes in it now. Otherwise the two items that gain most, where a socket is free or an orb adds one.
 fn plan_runes(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut Drafts) -> anyhow::Result<()> {
     use crate::craftplan as cp;
-    let Some(gd) = lab.svc.assistant.gd.read().unwrap().clone().filter(|_| crate::maps::on() && !crate::maps::gaps(&st.now).is_empty()) else { return Ok(()) };
-    for slot in ["Helmet", "Body Armour", "Gloves", "Boots", "Weapon 2"] {
+    let Some(gd) = lab.svc.assistant.gd.read().unwrap().clone() else { return Ok(()) };
+    let short = crate::maps::on() && !crate::maps::gaps(&st.now).is_empty();
+    let mut found: Vec<Draft> = vec![];
+    for slot in ["Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots"].into_iter().filter(|s| !short || *s != "Weapon 1") {
         let id = format!("craft-{slot}");
         if lab.no.has(&id) || out.find.iter().any(|d| d.step.slot.as_deref() == Some(slot)) {
             continue;
@@ -2030,12 +2033,18 @@ fn plan_runes(lab: &mut Lab, a: &Analysis, ctx: &Context, st: &State, out: &mut 
             let c: Vec<Change> = t.iter().map(|t| Change::item(slot, t)).collect();
             Ok(lab.measure(&st.on, &c)?.into_iter().map(|r| r.filter(|r| !breaks(r, &st.now) && crate::boss::holds_up(r, &st.now))).collect())
         };
-        let Some(cp::Found { way, item: Some(text), .. }) = cp::runes_for_worn(&ask, &mut try_on)? else { continue };
+        let Some(cp::Found { way, item: Some(text), .. }) = cp::runes_for_worn(&ask, !short, &mut try_on)? else { continue };
         let mut d = draft(id, StepKind::Gear, Cost::Find, Tab::Gear, way.title.clone(), String::new(), way.how.clone(), Change::item(slot, &text));
         d.step.note = Some(STAYS_ON.into());
-        (d.step.slot, d.step.ways, d.resist) = (Some(slot.into()), vec![way], true);
-        out.find.push(d);
+        (d.step.slot, d.step.ways, d.resist) = (Some(slot.into()), vec![way], short);
+        found.push(d);
     }
+    if !short {
+        let gain = |d: &Draft| d.step.ways[0].gain.as_ref().map_or(0.0, |g| g.value);
+        found.sort_by(|x, y| gain(y).total_cmp(&gain(x)));
+        found.truncate(2);
+    }
+    out.find.extend(found);
     Ok(())
 }
 

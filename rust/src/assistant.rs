@@ -292,6 +292,13 @@ struct Held {
     run: u64,
 }
 
+/// See `Assistant::finish`.
+#[derive(Clone, Debug)]
+pub struct Finish {
+    pub item: Option<crate::craftplan::Finished>,
+    pub worn: Option<crate::craftplan::Finished>,
+}
+
 pub struct Assistant {
     pub pob: Arc<PobEngine>,
     pub gd: RwLock<Option<Arc<GameData>>>,
@@ -510,6 +517,28 @@ impl Assistant {
             v.push(crate::craft::not_for_you(&item));
         }
         v
+    }
+
+    /// A new item with runes in its sockets and what else is sure and cheap, and the same for what you wear in its slot: only then
+    /// are they compared fairly. None: neither has anything to gain, or it isn't that kind of item.
+    pub fn finish(&self, a: &Analysis, raw: &str, slot: &str) -> Result<Option<Finish>> {
+        let Some(gd) = self.gd.read().unwrap().clone() else { return Ok(None) };
+        let key = a.key.clone().unwrap_or_default();
+        let now = &a.you().state.stats;
+        let own = self.call_on(&key, "itemText", json!({ "raw": raw }))?["raw"].as_str().map(String::from);
+        let market = crate::craftplan::Market::default();
+        let done = |text: Option<&str>| -> Result<Option<crate::craftplan::Finished>> {
+            let q = crate::craftplan::Ask { gd: &gd, essences: &[], worn: text, base: &gd.bases[0], level: a.level(), ssf: true, market: &market, now, with_target: now, cant_buy: true };
+            crate::craftplan::finish(&q, &mut |t: &[String]| {
+                let cases: Vec<Value> = t.iter().map(|t| json!({ "items": { slot: t } })).collect();
+                let r = self.call_on(&key, "evalPlan", json!({ "cases": cases }))?;
+                Ok(r["results"].as_array().into_iter().flatten().map(|v| serde_json::from_value(v.clone()).ok()).collect())
+            })
+        };
+        let _aim = crate::maps::aim(a.maps);
+        crate::maps::look(now);
+        let (item, worn) = (done(own.as_deref())?, done(a.you().details.items.get(slot).map(|i| i.raw.as_str()))?);
+        Ok((item.is_some() || worn.is_some()).then_some(Finish { item, worn }))
     }
 
     /// Run a PoB bridge call on the character analysed under `key` (Err "stale" if PoB holds something else).

@@ -44,6 +44,14 @@ pub struct Failed {
     pub from_game: bool,
 }
 
+/// See `Assistant::finish`. Without an answer the item is judged as it is.
+fn finish(svc: &Services, a: &Analysis, c: &CompareResult, raw: &str) -> Option<crate::assistant::Finish> {
+    let v = drop_verdict(c, a)?;
+    svc.assistant.finish(a, raw, &v.slot).unwrap_or_else(|e| {
+        crate::logfile::log(format!("sockets: {e:#}"));
+        None
+    })
+}
 pub struct Check {
     pub raw: String,
     pub compare: CompareResult,
@@ -61,6 +69,8 @@ pub struct Check {
     pub price_busy: bool,
     /// what could make it worth money
     pub sale: crate::sale::Sale,
+    /// it and what you wear, with their sockets filled
+    pub finish: Option<crate::assistant::Finish>,
 }
 
 /// One item of a batch check (pasted items, the backpack, or kept items re-checked after a level-up).
@@ -849,11 +859,14 @@ impl Store {
         let svc = self.svc.clone();
         let req = self.request();
         let (raw2, req2) = (raw.clone(), req.clone());
-        let rx = bg(move || -> anyhow::Result<(Arc<Analysis>, CompareResult)> {
+        let rx = bg(move || -> anyhow::Result<(Arc<Analysis>, CompareResult, Option<crate::assistant::Finish>)> {
             for _ in 0..2 {
                 let a = svc.assistant.analyze(&req2)?;
                 match svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw2) {
-                    Ok(c) => return Ok((a, c)),
+                    Ok(c) => {
+                        let f = finish(&svc, &a, &c, &raw2);
+                        return Ok((a, c, f));
+                    }
                     Err(e) if e.to_string() == "stale" => {
                         // the cached analysis no longer matches what PoB holds: force a fresh run
                         *svc.assistant.last.lock().unwrap() = None;
@@ -877,13 +890,16 @@ impl Store {
                     return;
                 }
                 match r {
-                    Ok(Ok((a, c))) => {
+                    Ok(Ok((a, c, finish))) => {
                         if let Some(e) = &c.error {
                             crate::logfile::log(format!("item check: {e}"));
                             s.fail_check(&raw, "Can't read this one", UNREADABLE, from_game, cx);
                             return;
                         }
-                        let (v, flask) = s.judge(&c, &a);
+                        let (mut v, flask) = s.judge(&c, &a);
+                        if let (Some(v), Some(f)) = (v.as_mut(), &finish) {
+                            crate::assess::finished(v, f, &c, &a);
+                        }
                         if let Some(v) = &v {
                             s.st.history.retain(|h| h.raw != raw); // the same item again moves to the top
                             s.st.history.insert(
@@ -920,7 +936,7 @@ impl Store {
                             s.flash_at = Some(Instant::now());
                         }
                         let sale = s.sale_of(&raw);
-                        s.check = Some(Check { sale, raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
+                        s.check = Some(Check { sale, finish, raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
                         s.st.save();
                     }
                     Ok(Err(e)) => {
@@ -1518,7 +1534,10 @@ impl Store {
                     let a = svc.assistant.analyze(&req)?;
                     match svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw) {
                         Ok(c) if c.error.is_none() => {
-                            let v = drop_verdict(&c, &a);
+                            let mut v = drop_verdict(&c, &a);
+                            if let (Some(v), Some(f)) = (v.as_mut(), finish(&svc, &a, &c, &raw)) {
+                                crate::assess::finished(v, &f, &c, &a);
+                            }
                             let flask = crate::extras::flask_check(&c.item, a.level(), misc.as_deref());
                             let flask_impact = flask.as_ref().map(|f| f.impact());
                             rows.push(BulkRow {

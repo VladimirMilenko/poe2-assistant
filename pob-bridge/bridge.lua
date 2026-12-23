@@ -1119,6 +1119,12 @@ function Bridge.uniques(a)
 	return out
 end
 
+-- An item's text as PoB writes it: sockets and the runes in them by name, whatever text it was read from.
+function Bridge.itemText(a)
+	local item, err = newItem(a.raw)
+	if not item then return { error = err } end
+	return { raw = item:BuildRaw() }
+end
 function Bridge.parseItem(a)
 	local item, err = newItem(a.raw)
 	if not item then return { error = err } end
