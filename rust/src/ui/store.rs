@@ -1264,6 +1264,9 @@ impl Store {
                 let finds = s.slot_finds.values_mut().flatten().flat_map(|f| &mut f.buys);
                 let plan = s.shop.iter_mut().flatten().flat_map(|p| p.best.iter_mut().chain(&mut p.pick));
                 finds.chain(plan).filter(|b| b.listing == press.listing).for_each(|b| b.again = demand);
+                if r == Ok(Said::Done) && press.act == crate::travel::Act::Travel && !press.call.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(format!("\"{}\"", press.call)));
+                }
                 match r {
                     Ok(said) => s.toast(crate::travel::words(&press, &said), if said == Said::Done { Tone::Green } else if demand { Tone::Orange } else { Tone::Red }, cx),
                     Err(why) => s.toast(why, Tone::Red, cx),

@@ -279,13 +279,16 @@ pub struct DropVerdict {
     /// only better once this is done to it: "a Greater Storm Rune in it"; the numbers are those of the finished item
     pub once: Option<String>,
 }
+/// The verdict if the character came out with these stats, with something else done to the item.
+pub fn verdict_with(c: &CompareResult, a: &Analysis, slot: &str, s: &Stats) -> Option<DropVerdict> {
+    let row = c.results.iter().find(|r| r.slot == slot)?.clone();
+    drop_verdict(&CompareResult { item: c.item.clone(), base: c.base.clone(), results: vec![CompareRow { stats: s.clone(), ..row }], error: None }, a)
+}
 /// The verdict with sockets and runes in mind (`Assistant::finish`): an item that is only behind because its sockets are empty is worth
 /// finishing, when it's still better than what you wear with the same done to it.
 pub fn finished(v: &mut DropVerdict, f: &crate::assistant::Finish, c: &CompareResult, a: &Analysis) {
-    let of = |s: &Stats| {
-        let row = c.results.iter().find(|r| r.slot == v.slot)?.clone();
-        drop_verdict(&CompareResult { item: c.item.clone(), base: c.base.clone(), results: vec![CompareRow { stats: s.clone(), ..row }], error: None }, a)
-    };
+    let slot = v.slot.clone();
+    let of = |s: &Stats| verdict_with(c, a, &slot, s);
     let worn = f.worn.as_ref().and_then(|w| of(&w.stats)).map_or(0.0, |w| w.delta.value.max(0.0));
     let item = f.item.as_ref().and_then(|x| Some((x, of(&x.stats)?)));
     match item {
@@ -926,7 +929,7 @@ mod tests {
         use crate::assistant::Finish;
         let at = |dps: f64| st(&[("CombinedDPS", dps), ("TotalEHP", 100.0)]);
         let a = Analysis { you: Some(Default::default()), ..Default::default() };
-        let done = |dps: Option<f64>| dps.map(|d| crate::craftplan::Finished { with: vec!["a Storm Rune".into()], stats: at(d) });
+        let done = |dps: Option<f64>| dps.map(|d| crate::craftplan::Finished { with: vec!["a Storm Rune".into()], takes: vec![], stats: at(d) });
         let of = |now: f64, item: Option<f64>, worn: Option<f64>| {
             let c = CompareResult { base: at(100.0), results: vec![CompareRow { slot: "Weapon 1".into(), valid: true, stats: at(now), current: None }], ..Default::default() };
             let mut v = drop_verdict(&c, &a).unwrap();

@@ -457,6 +457,8 @@ fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
 pub struct Finished {
     /// "a Greater Storm Rune", "an Artificer's Orb", "20% quality": what it takes, in words
     pub with: Vec<String>,
+    /// the same by name, with how many of each
+    pub takes: Vec<(String, f64)>,
     pub stats: Stats,
 }
 /// `q.worn` is the item, as PoB text; `q.now` your character. None: there's nothing to do, or it doesn't help.
@@ -464,13 +466,14 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
     let Some(raw) = q.worn else { return Ok(None) };
     let Some(w) = Worn::read(q.gd, raw).filter(|w| w.rarity != "NORMAL" && socket_limit(w.base) > 0 && (is_armour(&w.base.ty) || is_caster(&w.base.ty) || w.base.ty == "Focus" || w.base.wp.is_some())) else { return Ok(None) };
     let Some(mut stats) = try_on(&[raw.to_string()])?.pop().flatten() else { return Ok(None) };
-    let (mut text, mut with) = (raw.to_string(), vec![]);
+    let (mut text, mut with, mut takes) = (raw.to_string(), vec![], vec![]);
     // (more than a few are too many for an item you may soon replace)
     let uses = ((20.0 - w.quality) / if w.rarity == "MAGIC" { 2.0 } else { 1.0 }).ceil();
-    if let Some(t) = quality_currency(w.base).filter(|_| uses > 0.0 && uses <= 5.0).and_then(|_| w.with(&["Quality:"], &["Quality: 20".into()])) {
+    if let Some((c, t)) = quality_currency(w.base).filter(|_| uses > 0.0 && uses <= 5.0).and_then(|c| Some((c, w.with(&["Quality:"], &["Quality: 20".into()])?))) {
         if let Some(s) = try_on(std::slice::from_ref(&t))?.pop().flatten().filter(|s| worth(s, &stats) > 0.002) {
             (stats, text) = (s, t);
             with.push("20% quality".to_string());
+            takes.push((c.to_string(), uses));
         }
     }
     let limit = socket_limit(w.base).max(w.sockets);
@@ -511,6 +514,8 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
                 None => kinds.push((n, 1)),
             }
         }
+        takes.extend(kinds.iter().map(|(n, k)| (n.clone(), *k as f64)));
+        takes.extend((orbs > 0).then(|| ("Artificer's Orb".to_string(), orbs as f64)));
         let mut words: Vec<String> = kinds.into_iter().map(|(n, k)| if k > 1 { format!("{} {n}s", number(k)) } else { article(&n) }).collect();
         if lost {
             *words.last_mut().unwrap() += if had > 1 { " in place of the runes in it" } else { " in place of the rune in it" };
@@ -520,7 +525,7 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
         }
         with = [words, with].concat();
     }
-    Ok((!with.is_empty()).then_some(Finished { with, stats }))
+    Ok((!with.is_empty()).then_some(Finished { with, takes, stats }))
 }
 
 /// One more stat on the item you wear: an essence (sure) or an orb (luck). Neither takes anything off it.
@@ -992,7 +997,7 @@ mod tests {
         step.id = "craft-Belt".into();
         step.ways = vec![way(WayKind::CraftWorn, 0.01, None)];
         p.steps.insert(0, step);
-        let buy = crate::shop::Buy { slot: "Belt".into(), name: "Corpse Lash".into(), raw: String::new(), price: 3.0, asked: None, value: 0.4, delta: Delta { value: 0.4, ..Default::default() }, impact: "tankiness +30%".into(), kind: crate::assess::VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false };
+        let buy = crate::shop::Buy { slot: "Belt".into(), name: "Corpse Lash".into(), raw: String::new(), price: 3.0, asked: None, value: 0.4, delta: Delta { value: 0.4, ..Default::default() }, impact: "tankiness +30%".into(), kind: crate::assess::VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false, exact: Default::default() };
         with_offer(&mut p, &crate::shop::SlotFind { buys: vec![buy], ..nothing });
         let w = &p.steps[1].ways[0];
         assert_eq!((p.steps[1].title.as_str(), w.kind, w.price, w.estimate), ("Find a better belt", WayKind::Buy, Some(3.0), false));

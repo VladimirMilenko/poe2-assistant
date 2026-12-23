@@ -34,6 +34,9 @@ pub struct Press {
     search: String,
     seller: String,
     cost: String,
+    /// where it lies in the shop, and its name to search for there
+    place: Option<String>,
+    pub call: String,
     /// the site said "in demand" and the player pressed again
     anyway: bool,
 }
@@ -56,6 +59,8 @@ impl Press {
                 _ => price,
             },
             anyway: b.again,
+            place: b.exact.place.clone(),
+            call: b.exact.call.clone(),
         })
     }
 }
@@ -129,7 +134,11 @@ pub fn words(p: &Press, s: &Said) -> String {
         _ => format!("{n} seconds"),
     };
     match s {
-        Said::Done if p.act == Act::Travel => format!("You're on the way to {}'s hideout. Buy it from the merchant there, for {}.", p.seller, p.cost),
+        Said::Done if p.act == Act::Travel => {
+            let place = p.place.as_ref().map(|t| format!(" It's {t}.")).unwrap_or_default();
+            let call = if p.call.is_empty() { String::new() } else { format!(" Its name, {}, is copied: paste it in the shop's search box.", p.call) };
+            format!("You're on the way to {}'s hideout. Buy it from the merchant there, for {}.{place}{call}", p.seller, p.cost)
+        }
         Said::Done => format!("Message sent. {} can invite you to a party now.", crate::assess::cap(&p.seller)),
         Said::InDemand => "Others want this one too, so it may be gone when you get there. Press Go anyway to travel.".into(),
         Said::NotInGame => format!("The trade site can't see your character in the game. Log in with the same account, then press {button} again."),
@@ -288,7 +297,7 @@ mod tests {
         format!("{}.{}.c2lnbmF0dXJl", b(json!({ "alg": "HS256" })), b(json!({ "tok": "hideout", "iat": exp - 300, "exp": exp })))
     }
     fn go(token: String, anyway: bool) -> Press {
-        Press { act: Act::Travel, token, listing: "abc".into(), search: "Q1".into(), seller: "Kala".into(), cost: "6 exalted and 1,200 gold".into(), anyway }
+        Press { act: Act::Travel, token, listing: "abc".into(), search: "Q1".into(), seller: "Kala".into(), cost: "6 exalted and 1,200 gold".into(), anyway, place: None, call: String::new() }
     }
     struct Fake {
         answers: VecDeque<(u16, String)>,

@@ -76,7 +76,7 @@ fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud:
                 s.toast("Copied. Paste it in the game's chat.", Tone::Gray, cx);
             }))
     };
-    row().flex_none().gap(px(S4)).child(main).child(site_button(format!("{id}-site"), "Open this listing on the trade site", url))
+    row().flex_none().gap(px(S4)).child(main).child(site_button(format!("{id}-site"), "Open exactly this one on the trade site", url))
 }
 /// Small icon button that opens a web page.
 fn site_button(id: String, tip: &'static str, url: String) -> Button {
@@ -135,10 +135,17 @@ pub(super) fn offer_rows(store: &Entity<Store>, buys: &[Buy], n: usize, id: &str
 }
 /// `over`, `under`: lines above its name and under what it does.
 fn offer(store: &Entity<Store>, b: &Buy, id: &str, session: bool, over: Option<Div>, under: Option<String>, loud: bool) -> Div {
+    // what's on it, so you know it when you see it: as in the game for the one to buy, in a few lines for the others
+    let x = &b.exact;
+    let on_it = col()
+        .gap(px(0.))
+        .py(px(S4))
+        .map(|d| if over.is_some() { d.children(x.stats.iter().map(|t| small(t.clone()))) } else { d.children((!x.stats.is_empty()).then(|| small(x.stats.join(", ")))) })
+        .children(x.place.as_ref().map(|t| label(format!("In the seller's shop: {}.", t.trim_start_matches("in the ")))));
     plain_row()
         .flex_wrap()
         .gap_y(px(S8))
-        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).children(over).child(body(b.name.clone())).child(gain_text(&b.impact)).children(under.map(label)).when(b.in_person, |d| d.child(label("Sold in person"))))
+        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).children(over).child(body(b.name.clone())).child(gain_text(&b.impact)).children(b.exact.done.clone().map(label)).children(under.map(label)).child(on_it).when(b.in_person, |d| d.child(label("Sold in person"))))
         .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, session, loud)))
 }
 

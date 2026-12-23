@@ -144,6 +144,13 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 fee: None,
                 in_person: false,
                 again: false,
+                exact: crate::shop::Exact {
+                    stats: ["Adds 21 to 34 Fire Damage", "Adds 3 to 61 Lightning Damage", "78% increased Physical Damage", "14% increased Attack Speed", "+18 to Dexterity"].map(String::from).to_vec(),
+                    call: name.split(',').next().unwrap_or_default().into(),
+                    place: Some("in the tab \u{201c}For Sale\u{201d}, column 5, row 4".into()),
+                    done: (price == 6.0).then(|| "That's with a Greater Storm Rune, which adds about 1 exalted. As it's sold: damage +41%, tankiness -2%.".into()),
+                    extra: 0.0,
+                },
             };
             // as with a trade site session: one to travel to, one that others want too, one to write to
             s.session_present = true;
@@ -236,7 +243,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             }
             let buy = |slot: &str, name: &str, price: f64, asked: Option<(f64, String)>, dps_pct: f64| {
                 let delta = crate::assess::Delta { value: (1.0 + dps_pct / 100.0).ln(), dps_pct, ehp_pct: -2.0, ..Default::default() };
-                Buy { slot: slot.into(), name: name.into(), raw: String::new(), price, asked, value: delta.value, impact: crate::assess::impact_text(&delta), delta, kind: crate::assess::VerdictKind::Upgrade, whisper: "@seller hi".into(), seller: "Seller".into(), url: "https://example.invalid".into(), seller_url: "https://example.invalid".into(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false }
+                Buy { slot: slot.into(), name: name.into(), raw: String::new(), exact: Default::default(), price, asked, value: delta.value, impact: crate::assess::impact_text(&delta), delta, kind: crate::assess::VerdictKind::Upgrade, whisper: "@seller hi".into(), seller: "Seller".into(), url: "https://example.invalid".into(), seller_url: "https://example.invalid".into(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false }
             };
             for (i, slot) in slots.into_iter().take(2).enumerate() {
                 let buys = if i == 0 && state == "offer" { vec![buy(&slot, "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, None, 64.0), buy(&slot, "Doom Loop, Bombard Crossbow", 9.0, Some((1.0, "chaos".into())), 41.0), buy(&slot, "Rift Bane, Bombard Crossbow", 2.0, None, 22.0)] } else { vec![] };

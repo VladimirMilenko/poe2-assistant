@@ -15,6 +15,21 @@ const PER_SLOT: usize = 10;
 /// Slots searched (highest build priority first); each costs two trade requests (none when cached).
 const MAX_SLOTS: usize = 8;
 
+/// What tells one listing from all the others like it, and what's still to be done to the item.
+#[derive(Clone, Debug, Default)]
+pub struct Exact {
+    /// what it says on the item, line by line
+    pub stats: Vec<String>,
+    /// what it's called in the game, to search for in the seller's shop
+    pub call: String,
+    /// where it lies there: "in the tab "For Sale", column 5, row 4"
+    pub place: Option<String>,
+    /// its gain counts on this: "With a Storm Rune in it … As it's sold: damage +10%."
+    pub done: Option<String>,
+    /// what that costs on top, in Exalted Orbs (one each for what has no known price)
+    pub extra: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Buy {
     pub slot: String,
@@ -47,10 +62,15 @@ pub struct Buy {
     pub in_person: bool,
     /// the site said others want it too: the next press travels all the same
     pub again: bool,
+    pub exact: Exact,
 }
 impl Buy {
+    /// with what its runes cost
+    fn total(&self) -> f64 {
+        self.price + self.exact.extra
+    }
     pub fn per_ex(&self) -> f64 {
-        self.value / self.price.max(1.0)
+        self.value / self.total().max(1.0)
     }
     /// "6 exalted", "1 divine (about 300 exalted)"
     pub fn price_words(&self) -> String {
@@ -98,9 +118,10 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     // (the trade module paces requests by the limits the site reports, so this never trips a lockout)
     for s in slots.iter() {
         let key = a.key.clone().unwrap_or_default();
+        let mut worn = Default::default();
         let found = look(
             |listed| find(s, level, &ids, budget, league, PER_SLOT, listed),
-            |l, url, in_person| try_listing(assistant, &key, &a, &s.slot, l, url, league, in_person),
+            |l, url, in_person| try_listing(assistant, &key, &a, &s.slot, l, url, league, in_person, &mut worn),
             league,
             false,
         );
@@ -187,8 +208,32 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
     crate::trade::search_fetch(league, &crate::trade::among(&q, listed), n).map(Some)
 }
 
-/// Try one trade listing on your character; an upgrade becomes a Buy.
-fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, in_person: bool) -> Option<Buy> {
+/// What's still to be done to an offer (`Assistant::finish_new`) that makes it better: the verdict then, in words, and what it costs.
+fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64)> {
+    // (no rune makes up for this much)
+    if now.delta.value < -0.4 {
+        return None;
+    }
+    let f = assistant.finish_new(a, raw, &now.slot).ok()??;
+    let v = crate::assess::verdict_with(c, a, &now.slot, &f.stats).filter(|v| v.delta.value > now.delta.value + 0.005)?;
+    let rates = crate::prices::known(league);
+    let price = |n: &str| rates.as_ref().and_then(|r| r.of(n));
+    let known = f.takes.iter().all(|t| price(&t.0).is_some());
+    let cost: f64 = f.takes.iter().map(|(n, k)| price(n).unwrap_or(1.0) * k).sum();
+    let adds = known.then_some(cost).map(|x| format!(", which adds {}", crate::prices::about(x))).unwrap_or_default();
+    Some((v, format!("That's with {}{adds}. As it's sold: {}.", crate::assess::list(&f.with), now.impact), cost))
+}
+
+/// Where an offer lies in the seller's shop. The site counts from 0.
+fn place(stash: &Value) -> Option<String> {
+    let (x, y) = (stash["x"].as_u64()? + 1, stash["y"].as_u64()? + 1);
+    let tab = stash["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(|n| format!("in the tab \u{201c}{n}\u{201d}, ")).unwrap_or_default();
+    Some(format!("{tab}column {x}, row {y}"))
+}
+
+/// Try one trade listing on your character; an upgrade becomes a Buy. It counts with runes in its sockets, and so does what you wear:
+/// `worn` keeps what that would give you, by slot.
+fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, in_person: bool, worn: &mut std::collections::HashMap<String, f64>) -> Option<Buy> {
     let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
     if l["gone"] == true {
         return None; // sold since
@@ -215,15 +260,24 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         }
     };
     let v = drop_verdict(&c, a)?;
+    let (v, done, extra) = finished(assistant, a, &c, &raw, &v, league).map_or((v, None, 0.0), |(v, t, x)| (v, Some(t), x));
+    let yours = *worn.entry(v.slot.clone()).or_insert_with(|| {
+        let f = assistant.finish_worn(a, &v.slot).ok().flatten();
+        f.and_then(|f| crate::assess::verdict_with(&c, a, &v.slot, &f.stats)).map_or(0.0, |w| w.delta.value.max(0.0))
+    });
     if dbg {
-        eprintln!("[shop]   {} ex  {:?} {:.3}  {}", price, v.kind, v.delta.value, c.item.display_name());
+        eprintln!("[shop]   {} ex  {:?} {:.3} (yours with runes {yours:.3})  {}  {}", price, v.kind, v.delta.value, c.item.display_name(), done.as_deref().unwrap_or(""));
     }
-    if !v.kind.is_upgrade() || v.delta.value <= 0.0 {
+    // (one that's only better because yours has an empty socket isn't)
+    if !v.kind.is_upgrade() || v.delta.value <= if yours > 0.0 { yours + 0.02 } else { 0.0 } {
         return None;
     }
     Some(Buy {
         slot: slot.to_string(),
-        name: c.item.display_name(),
+        name: match (c.item.display_name(), l["item"]["baseType"].as_str()) {
+            (n, Some(b)) if !n.contains(b) => format!("{n}, {b}"),
+            (n, _) => n,
+        },
         raw,
         price,
         asked,
@@ -241,14 +295,28 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         fee: l["listing"]["fee"].as_f64(),
         in_person,
         again: false,
+        exact: Exact {
+            stats: crate::extras::api_item_stats(&l["item"]),
+            call: crate::extras::api_item_name(&l["item"]),
+            place: place(&l["listing"]["stash"]).filter(|_| !in_person),
+            done,
+            extra,
+        },
     })
 }
 
-/// The trade site showing just this seller's listings of this item's base (usually exactly the one).
+/// The trade site showing just this item: this seller's, of this base, with this item level and exactly these kinds of stats.
 fn seller_url(search_url: &str, account: &Value, item: &Value) -> String {
     let (Some(acc), Some(base)) = (account.as_str(), item["baseType"].as_str().or(item["typeLine"].as_str())) else { return search_url.to_string() };
     let Some((site, _id)) = search_url.rsplit_once('/') else { return search_url.to_string() };
-    let q = serde_json::json!({ "query": { "status": { "option": "any" }, "type": base, "filters": { "trade_filters": { "filters": { "account": { "input": acc } } } } }, "sort": { "price": "asc" } });
+    let mut q = serde_json::json!({ "query": { "status": { "option": "any" }, "type": base, "filters": { "trade_filters": { "filters": { "account": { "input": acc } } } } }, "sort": { "price": "asc" } });
+    if let Some(l) = item["ilvl"].as_u64() {
+        q["query"]["filters"]["type_filters"] = serde_json::json!({ "filters": { "ilvl": { "min": l, "max": l } } });
+    }
+    let stats: Vec<Value> = item["extended"]["hashes"]["explicit"].as_array().into_iter().flatten().filter_map(|h| h[0].as_str()).map(|id| serde_json::json!({ "id": id })).collect();
+    if !stats.is_empty() {
+        q["query"]["stats"] = serde_json::json!([{ "type": "and", "filters": stats }]);
+    }
     format!("{site}?q={}", urlencoding::encode(&q.to_string()))
 }
 
@@ -280,9 +348,10 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
     let level = a.level();
     let s = a.items.as_ref().and_then(|l| l.slots.get(slot).cloned()).ok_or_else(|| anyhow::anyhow!("no such slot"))?;
     let key = a.key.clone().unwrap_or_default();
+    let mut worn = Default::default();
     let found = look(
         |listed| find(&s, level, &ids, budget, league, PER_SLOT_DEEP, listed),
-        |l, url, in_person| try_listing(assistant, &key, &a, slot, l, url, league, in_person),
+        |l, url, in_person| try_listing(assistant, &key, &a, slot, l, url, league, in_person, &mut worn),
         league,
         true,
     )?
@@ -305,11 +374,11 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
 /// What an offer is worth buying: its gain, less up to a quarter of it for a price that takes the whole budget. So the strongest one
 /// wins, unless another gives nearly as much for clearly less.
 fn worth_buying(b: &Buy, budget: f64) -> f64 {
-    b.value * (1.0 - 0.25 * (b.price / budget.max(1.0)).min(2.0))
+    b.value * (1.0 - 0.25 * (b.total() / budget.max(1.0)).min(2.0))
 }
 /// The one to buy first, then those that have something over it, then the rest.
 pub fn rank(buys: &mut [Buy], budget: f64) {
-    buys.sort_by(|x, y| worth_buying(y, budget).total_cmp(&worth_buying(x, budget)).then(x.price.total_cmp(&y.price)));
+    buys.sort_by(|x, y| worth_buying(y, budget).total_cmp(&worth_buying(x, budget)).then(x.total().total_cmp(&y.total())));
     if let [best, rest @ ..] = buys {
         rest.sort_by_key(|b| Against::of(best, b) == Against::Worse);
     }
@@ -330,7 +399,7 @@ impl Against {
         // (less than half a percent is no difference; and of damage and tankiness, only what you'd notice counts)
         if b.value > best.value + 0.005 {
             Against::Stronger
-        } else if b.price < best.price - 0.05 {
+        } else if b.total() < best.total() - 0.05 {
             Against::Cheaper
         } else if b.value > best.value - 0.005 {
             Against::Same
@@ -343,28 +412,30 @@ impl Against {
         }
     }
 }
-/// "6 exalted": how far two prices are apart.
+/// "6 exalted more", "about 2 exalted less, runes included": what `x` costs next to `y`.
 fn apart(x: &Buy, y: &Buy) -> String {
-    let d = (x.price - y.price).abs();
-    if x.asked.is_none() && y.asked.is_none() { crate::trade::price_words((d * 10.0).round() / 10.0, "exalted") } else { crate::prices::about(d) }
+    let d = x.total() - y.total();
+    let runes = x.exact.extra != y.exact.extra;
+    let much = if x.asked.is_none() && y.asked.is_none() && !runes { crate::trade::price_words((d.abs() * 10.0).round() / 10.0, "exalted") } else { crate::prices::about(d.abs()) };
+    format!("{much} {}{}", if d < 0.0 { "less" } else { "more" }, if runes { ", runes included" } else { "" })
 }
 /// Why the first of these (`rank`) is the one to buy. None: there's nothing to choose from.
 pub fn why_best(buys: &[Buy]) -> Option<String> {
     let (best, rest) = buys.split_first().filter(|x| !x.1.is_empty())?;
     let top = rest.iter().filter(|b| Against::of(best, b) == Against::Stronger).max_by(|x, y| x.value.total_cmp(&y.value));
     Some(match top {
-        Some(t) => format!("Gives most of what the strongest one does, and costs {} less.", apart(t, best)),
-        None if rest.iter().all(|b| b.price > best.price - 0.05) => "Makes you strongest overall, and costs the least.".into(),
+        Some(t) => format!("Gives most of what the strongest one does, and costs {}.", apart(best, t)),
+        None if rest.iter().all(|b| b.total() > best.total() - 0.05) => "Makes you strongest overall, and costs the least.".into(),
         None => "Makes you strongest overall. The cheaper ones give clearly less.".into(),
     })
 }
 /// What another offer has over the one to buy, and what it lacks.
 pub fn against(best: &Buy, b: &Buy) -> String {
-    let dearer = b.price > best.price + 0.05;
+    let dearer = b.total() > best.total() + 0.05;
     match Against::of(best, b) {
-        Against::Stronger => format!("Stronger overall, but costs {} more.", apart(b, best)),
-        Against::Cheaper => format!("Costs {} less, but gives less overall.", apart(b, best)),
-        Against::Same if dearer => format!("Just as good, but costs {} more.", apart(b, best)),
+        Against::Stronger => format!("Stronger overall, but costs {}.", apart(b, best)),
+        Against::Cheaper => format!("Costs {}, but gives less overall.", apart(b, best)),
+        Against::Same if dearer => format!("Just as good, but costs {}.", apart(b, best)),
         Against::Same => "Just as good, for the same price.".into(),
         Against::Damage => format!("More damage, but weaker overall{}.", if dearer { " and costs more" } else { "" }),
         Against::Tankiness => format!("More tankiness, but weaker overall{}.", if dearer { " and costs more" } else { "" }),
@@ -469,15 +540,19 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
 mod tests {
     use super::*;
     fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false }
+        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false, exact: Default::default() }
     }
     #[test]
     fn seller_link_narrows_to_the_listing() {
-        let u = seller_url("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123", &serde_json::json!("Seller#1234"), &serde_json::json!({ "baseType": "Iron Cap" }));
+        let u = seller_url("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123", &serde_json::json!("Seller#1234"), &serde_json::json!({ "baseType": "Iron Cap", "ilvl": 23, "extended": { "hashes": { "explicit": [["explicit.stat_1", [0]], ["explicit.stat_2", [1]]] } } }));
         assert!(u.starts_with("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q="));
         let q: Value = serde_json::from_str(&urlencoding::decode(u.split("?q=").nth(1).unwrap()).unwrap()).unwrap();
         assert_eq!(q["query"]["type"], "Iron Cap");
         assert_eq!(q["query"]["filters"]["trade_filters"]["filters"]["account"]["input"], "Seller#1234");
+        assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["ilvl"], serde_json::json!({ "min": 23, "max": 23 }));
+        assert_eq!(q["query"]["stats"][0]["filters"], serde_json::json!([{ "id": "explicit.stat_1" }, { "id": "explicit.stat_2" }]));
+        assert_eq!(place(&serde_json::json!({ "name": "For Sale", "x": 4, "y": 3 })).unwrap(), "in the tab \u{201c}For Sale\u{201d}, column 5, row 4");
+        assert_eq!(place(&Value::Null), None);
     }
     #[test]
     fn prices_in_other_currencies() {
@@ -538,6 +613,10 @@ mod tests {
         assert_eq!(said, ["Makes you strongest overall. The cheaper ones give clearly less.", "More damage, but weaker overall and costs more.", "Costs 7 exalted less, but gives less overall.", "Weaker, and costs more."]);
         // equals: the cheaper one
         assert_eq!(run(&[(3.0, 0.2, 9.0, 0.0), (2.0, 0.2, 9.0, 0.0), (2.0, 0.2, 9.0, 0.0)]).1, ["Makes you strongest overall, and costs the least.", "Just as good, for the same price.", "Just as good, but costs 1 exalted more."]);
+        // the same price, but one needs dearer runes
+        let mut v = vec![Buy { exact: Exact { extra: 3.5, ..Default::default() }, ..buy("Belt", 1.0, 0.56) }, Buy { exact: Exact { extra: 1.5, ..Default::default() }, ..buy("Belt", 1.0, 0.54) }];
+        rank(&mut v, 10.0);
+        assert_eq!((why_best(&v).unwrap(), against(&v[0], &v[1])), ("Gives most of what the strongest one does, and costs about 2 exalted less, runes included.".into(), "Stronger overall, but costs about 2 exalted more, runes included.".into()));
         // nothing to choose from
         assert_eq!(run(&[(3.0, 0.2, 9.0, 0.0)]).1, Vec::<String>::new());
         assert_eq!(why_best(&[]), None);

@@ -184,6 +184,10 @@ pub fn api_item_text(it: &Value) -> Option<String> {
             t += &format!("--------\nRequires: Level {v}\n");
         }
     }
+    let sockets = it["sockets"].as_array().into_iter().flatten().filter(|s| s["type"] == "rune").count();
+    if sockets > 0 {
+        t += &format!("--------\nSockets:{}\n", " S".repeat(sockets));
+    }
     if let Some(il) = it["ilvl"].as_i64() {
         t += &format!("--------\nItem Level: {il}\n");
     }
@@ -207,6 +211,17 @@ pub fn api_item_text(it: &Value) -> Option<String> {
         t += "--------\nCorrupted\n";
     }
     Some(t)
+}
+
+/// What it says on an item from the site, line by line as in the game, its own stats first.
+pub fn api_item_stats(it: &Value) -> Vec<String> {
+    let own = ["explicitMods", "desecratedMods", "fracturedMods", "implicitMods"].iter().flat_map(|k| mods(it, k));
+    own.chain(mods(it, "runeMods").into_iter().map(|m| format!("{m} (rune)"))).map(|m| m.replace('\n', ", ")).collect()
+}
+/// What it's called in the game: "Doom Bolt", or "Seething Tense Crossbow" for one without a name of its own.
+pub fn api_item_name(it: &Value) -> String {
+    let own = it["name"].as_str().filter(|n| !n.is_empty()).or(it["typeLine"].as_str());
+    clean(own.unwrap_or_default())
 }
 
 /// Items in the character's backpack, when the account API includes it.
