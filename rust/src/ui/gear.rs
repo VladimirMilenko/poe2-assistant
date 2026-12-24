@@ -48,8 +48,9 @@ pub fn loss_block(l: &crate::uniqueloss::Loss, worn: &[(String, String)]) -> Div
 }
 
 /// Buttons to reach a seller. With your website session: travel to their hideout / have the game send the whisper
-/// (the trade site's own buttons). Without: copy the whisper. Always: open the listing on the trade site.
-fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud: bool) -> Div {
+/// (the trade site's own buttons). Without: copy the whisper. Always: open the listing on the trade site. `show`: on the way to
+/// the seller, where the item lies in their shop is what you need next.
+fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud: bool, show: impl Fn(&mut App) + 'static) -> Div {
     let who = if b.seller.is_empty() { "the seller".to_string() } else { b.seller.clone() };
     let act = |k: &str, t: &'static str| {
         let key = SharedString::from(format!("{id}-{k}"));
@@ -62,19 +63,34 @@ fn seller_actions(store: &Entity<Store>, b: &Buy, id: &str, session: bool, loud:
             crate::travel::Act::Travel => ("Travel", format!("Travel to {who}'s hideout now. You need to be in the game.")),
             crate::travel::Act::Whisper => ("Whisper", format!("The game sends the message to {who} for you. You need to be in the game.")),
         };
-        act("go", name).tooltip(tip).on_click(on(store, move |s, cx| s.press_seller(p.clone(), cx)))
+        act("go", name).tooltip(tip).on_click({
+            let go = on(store, move |s, cx| s.press_seller(p.clone(), cx));
+            move |e, w, cx| {
+                show(cx);
+                go(e, w, cx)
+            }
+        })
     } else if b.whisper.is_empty() || !b.in_person {
         // instant buyout: nobody to write to, only the site's own button
-        return row().flex_none().child(act("op", "Open").tooltip("Opens it on the trade site. Press Travel to Hideout there. With your trade site session in Setup, one click here takes you to the seller.").on_click(move |_, _, cx| cx.open_url(&url)));
+        return row().flex_none().child(act("op", "Open").tooltip("Opens it on the trade site. Press Travel to Hideout there. With your trade site session in Setup, one click here takes you to the seller.").on_click(move |_, _, cx| {
+            show(cx);
+            cx.open_url(&url)
+        }));
     } else {
         let whisper = b.whisper.clone();
         act("wh", "Copy message")
             .tooltip(format!("Copies the message to {who}. Paste it in the game's chat. With your trade site session in Setup, one click sends it."))
             .blocked(whisper.is_empty())
-            .on_click(on(store, move |s, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()));
-                s.toast("Copied. Paste it in the game's chat.", Tone::Gray, cx);
-            }))
+            .on_click({
+                let copy = on(store, move |s, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(whisper.clone()));
+                    s.toast("Copied. Paste it in the game's chat.", Tone::Gray, cx);
+                });
+                move |e, w, cx| {
+                    show(cx);
+                    copy(e, w, cx)
+                }
+            })
     };
     row().flex_none().gap(px(S4)).child(main).child(site_button(format!("{id}-site"), "Open exactly this one on the trade site", url))
 }
@@ -84,10 +100,13 @@ fn site_button(id: String, tip: &'static str, url: String) -> Button {
 }
 
 const EARLIER: &str = "Tried on your character as it was then. Search again for the gains now.";
-/// Said once above results: what the button next to each one does.
+/// Said once above results: what the button next to each one does. Empty when that button says it all.
 pub(super) fn how_to_buy(buys: &[Buy], session: bool) -> String {
     let (person, instant) = (buys.iter().any(|b| b.in_person), buys.iter().any(|b| !b.in_person));
     let ended = session && buys.iter().any(|b| b.fee.is_some()) && buys.iter().all(|b| b.hideout_token.is_none());
+    if session && !person && !ended {
+        return String::new();
+    }
     let mut say = vec![];
     if person && !instant {
         say.push("Nothing better turned up for instant buyout, so these are sold in person.");
@@ -116,55 +135,113 @@ pub(super) fn how_to_buy(buys: &[Buy], session: bool) -> String {
     say.join(" ")
 }
 
-/// Something for sale: name, what it does for you, price, how to get it. `loud`: getting it is the page's main action.
-fn buy_row(s: &Store, store: &Entity<Store>, b: &Buy, id: &str) -> Div {
-    offer(s, store, b, id, Some(label(cap(&slot_name(&b.slot)))), None, false)
-}
-/// The first `n` offers for one slot: the one to buy, with why, then the others, each with how it compares to that one.
-/// `loud`: getting the first is the page's main action.
-pub(super) fn offer_rows(s: &Store, store: &Entity<Store>, buys: &[Buy], n: usize, id: &str, loud: bool) -> Div {
-    let why = crate::shop::why_best(buys);
-    rows(buys.iter().take(n).enumerate().map(|(i, b)| {
-        let (over, under) = match (&why, i) {
-            (Some(w), 0) => (Some(small("Best one to buy").text_color(c(ACCENT)).font_weight(FontWeight::MEDIUM)), Some(w.clone())),
-            (Some(_), _) => (None, Some(crate::shop::against(&buys[0], b))),
-            _ => (None, None),
-        };
-        offer(s, store, b, &format!("{id}-{i}"), over, under, loud && i == 0)
-    }))
-}
-/// `over`, `under`: lines above its name and under what it does.
-fn offer(s: &Store, store: &Entity<Store>, b: &Buy, id: &str, over: Option<Div>, under: Option<String>, loud: bool) -> Div {
-    // what's on it, so you know it when you see it: as in the game for the one to buy, in a few lines for the others
+/// What's on an offer and where it lies, so you know it when you see it, and what it is as it's sold. None: nothing to tell.
+fn on_it(b: &Buy) -> Option<Div> {
     let x = &b.exact;
-    let on_it = col()
-        .gap(px(0.))
-        .py(px(S4))
-        .map(|d| if over.is_some() { d.children(x.stats.iter().map(|t| small(t.clone()))) } else { d.children((!x.stats.is_empty()).then(|| small(x.stats.join(", ")))) })
-        .children(x.place.as_ref().map(|t| label(format!("In the seller's shop: {}.", t.trim_start_matches("in the ")))));
-    plain_row()
-        .flex_wrap()
-        .gap_y(px(S8))
-        .child(col().gap(px(0.)).flex_1().min_w(px(200.)).children(over).child(body(b.name.clone())).child(gain_text(&b.impact)).children(super::path::of_offer(s, b)).children(b.exact.done.clone().map(label)).children(under.map(label)).child(on_it).when(b.in_person, |d| d.child(label("Sold in person"))))
-        .child(row().flex_none().gap(px(S16)).child(body(b.price_words()).flex_none().font_features(tabular())).child(seller_actions(store, b, id, s.session_present, loud)))
+    if x.stats.is_empty() && x.place.is_none() && x.done.is_none() && !b.in_person {
+        return None;
+    }
+    let place = x.place.as_ref().map(|t| small(format!("In the seller's shop: {}.", t.trim_start_matches("in the "))));
+    Some(col().gap(px(S8)).children(place).child(col().gap(px(0.)).children(x.stats.iter().map(|t| small(t.clone())))).children(x.done.clone().map(label)).when(b.in_person, |d| d.child(label("Sold in person"))))
+}
+/// Its details are open or not whatever place it has in the list.
+fn offer_key(id: &str, b: &Buy) -> String {
+    format!("offer-{}", if b.listing.is_empty() { id } else { &b.listing })
+}
+/// Opens the details `key`, and leaves them open.
+fn shower(me: &Entity<MainView>, key: String) -> impl Fn(&mut App) + 'static {
+    let me = me.clone();
+    move |cx| {
+        me.update(cx, |v, cx| {
+            if !v.is_open(&key) {
+                v.open(&key);
+                cx.notify();
+            }
+        })
+    }
 }
 
 /// Upgrades found on trade for one slot, the one to buy first.
-fn slot_find_list(s: &Store, f: &crate::shop::SlotFind, slot: &str, store: &Entity<Store>) -> Div {
+fn slot_find_list(s: &Store, f: &crate::shop::SlotFind, slot: &str, offers: Div) -> Div {
     let url = f.url.clone();
     let head = if f.buys.is_empty() {
         format!("Nothing better for sale under {} exalted. The app tried the {} best of {}.", trim_num(f.budget), f.tried, f.total)
     } else {
-        format!("{} better than yours, of {} for sale. {}", cap(&count(f.buys.len())), f.total, how_to_buy(&f.buys, s.session_present))
+        format!("{} better than yours, of {} for sale. {}", cap(&count(f.buys.len())), f.total, how_to_buy(&f.buys, s.session_present)).trim_end().to_string()
     };
     col()
         .gap(px(S4))
         .child(row().gap(px(S16)).child(small(head).flex_1()).child(link(SharedString::from(format!("fu-open-{slot}")), "See them all").flex_none().on_click(move |_, _, cx| cx.open_url(&url))))
         .when(f.unpriced > 0, |d| d.child(label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item")))))
-        .child(offer_rows(s, store, &f.buys, 6, &format!("fu-{slot}"), false))
+        .child(offers)
 }
 
 impl MainView {
+    /// The first `n` offers for one slot: the one to buy, with why, then the others on a line each, opening to how they compare to
+    /// that one. `loud`: getting the first is the page's main action.
+    pub(super) fn offer_rows(&self, s: &Store, buys: &[Buy], n: usize, id: &str, loud: bool, me: &Entity<Self>) -> Div {
+        let why = crate::shop::why_best(buys);
+        rows(buys.iter().take(n).enumerate().map(|(i, b)| {
+            let id = format!("{id}-{i}");
+            if i > 0 {
+                return self.other_offer(s, b, &id, None, Some(crate::shop::against(&buys[0], b)), me);
+            }
+            let over = why.as_ref().map(|_| small("Best one to buy").text_color(c(ACCENT)).font_weight(FontWeight::MEDIUM));
+            self.offer(s, b, &id, over, why.clone(), loud, me)
+        }))
+    }
+    /// One to buy: what it gives, what goes in it, what that costs together, and the button to get it. `over`: a line above its name.
+    fn offer(&self, s: &Store, b: &Buy, id: &str, over: Option<Div>, why: Option<String>, loud: bool, me: &Entity<Self>) -> Div {
+        let key = offer_key(id, b);
+        let open = self.is_open(&key);
+        let known = on_it(b).map(|d| (link(SharedString::from(format!("{id}-more")), if open { "Hide details" } else { "Details" }).on_click(Self::toggler(me, &key)), d));
+        let (more, details) = known.unzip();
+        // (the details open under the button, so it stays where it was pressed)
+        let top = row()
+            .gap(px(S16))
+            .flex_wrap()
+            .gap_y(px(S8))
+            .child(
+                col()
+                    .gap(px(0.))
+                    .flex_1()
+                    .min_w(px(200.))
+                    .children(over)
+                    .child(body(b.name.clone()))
+                    .child(gain_text(&b.impact))
+                    .children(super::path::of_offer(s, b))
+                    .children(why.map(label)),
+            )
+            .child(row().flex_none().gap(px(S16)).child(body(super::path::cost(s, b)).flex_none().font_features(tabular())).child(seller_actions(&self.store, b, id, s.session_present, loud, shower(me, key.clone()))));
+        col().gap(px(0.)).py(px(14.)).child(top).children(more.map(|l| row().child(l))).children(details.filter(|_| open).map(|d| self.reveal(&key, d)))
+    }
+    /// Any other: a line that opens. `over`: a line above its name; `against`: how it compares to the one to buy.
+    fn other_offer(&self, s: &Store, b: &Buy, id: &str, over: Option<Div>, against: Option<String>, me: &Entity<Self>) -> Div {
+        let key = offer_key(id, b);
+        let open = self.is_open(&key);
+        let takes = !b.exact.takes.is_empty();
+        let details = || col().gap(px(0.)).pb(px(S16)).children(super::path::of_offer(s, b)).children(against.map(label)).children(on_it(b));
+        col()
+            .gap(px(0.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_x(px(S24))
+                    .child(
+                        press_row(SharedString::from(format!("{id}-row")))
+                            .py(px(S8))
+                            .flex_1()
+                            .min_w(px(260.))
+                            .child(col().gap(px(0.)).flex_1().children(over).child(body(b.name.clone())).child(gain_text(&b.impact)))
+                            .child(col().gap(px(0.)).flex_none().items_end().child(body(super::path::cost(s, b)).font_features(tabular())).when(takes, |d| d.child(label("runes included"))))
+                            .child(chevron(open))
+                            .on_click(Self::toggler(me, &key)),
+                    )
+                    .child(seller_actions(&self.store, b, id, s.session_present, false, shower(me, key.clone()))),
+            )
+            .when(open, |d| d.child(self.reveal(&key, details())))
+    }
+
     pub fn gear_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let a = match self.need_analysis(cx) {
             Ok(a) => a,
@@ -288,16 +365,12 @@ impl MainView {
         let busy = s.slot_busy.as_deref() == Some(slot);
         let mut d = col().gap(px(S24));
 
-        // the plan's own words, when it starts with this slot
+        // what to do, when the plan starts with this slot (the page's sentence says what and why)
         if let Some(st) = step {
-            d = d.child(
-                col()
-                    .gap(px(S4))
-                    .child(body(sentences(&st.title)))
-                    .when(!st.why.is_empty(), |d| d.child(small(sentences(&st.why))))
-                    .children(st.ways.first().filter(|_| on_worn(st)).and_then(|w| super::path::of_way(s, w, slot)))
-                    .when(st.kind == StepKind::Wear || on_worn(st), |d| d.children((!st.how.is_empty()).then(|| how_lines(&st.how, false)))),
-            );
+            if st.kind == StepKind::Wear || on_worn(st) {
+                let takes = st.ways.first().filter(|_| on_worn(st)).and_then(|w| super::path::of_way(s, w, slot));
+                d = d.child(col().gap(px(S4)).children(takes).children((!st.how.is_empty()).then(|| how_lines(&st.how, false))));
+            }
         } else if let Some(st) = s.brain.iter().flat_map(|p| p.steps.iter()).find(|x| x.kind == StepKind::Wear && x.slot.as_deref() == Some(slot)) {
             // a later step: what to wear, without the numbers (they count after the steps before it)
             d = d.child(col().gap(px(S4)).child(body(sentences(&st.title))).children((!st.how.is_empty()).then(|| how_lines(&st.how, false))));
@@ -307,7 +380,7 @@ impl MainView {
             Some(Ok(f)) => {
                 // buying replaces a unique: the gains leave out its skills and unmeasured effects
                 let lost = crate::uniqueloss::for_slot(a, slot).filter(|_| !f.buys.is_empty()).and_then(|l| crate::uniqueloss::summary(&l));
-                d = d.child(slot_find_list(s, f, slot, store)).children(lost.map(|t| note(Tone::Orange, t)));
+                d = d.child(slot_find_list(s, f, slot, self.offer_rows(s, &f.buys, 6, &format!("fu-{slot}"), false, me))).children(lost.map(|t| note(Tone::Orange, t)));
             }
             None => {}
         }
@@ -443,11 +516,13 @@ impl MainView {
                 let mut results = col().gap(px(0.)).child(press_row("shop-open").child(body(sum).flex_1()).child(chevron(open)).on_click(Self::toggler(me, "shop")));
                 if open {
                     let is_pick = |b: &&Buy| p.pick.iter().any(|x| x.slot == b.slot);
-                    let listed = |v: Vec<&Buy>, k: &str| rows(v.into_iter().enumerate().map(|(i, b)| buy_row(s, store, b, &format!("sl-{k}{i}"))));
+                    let slot = |b: &Buy| Some(label(cap(&slot_name(&b.slot))));
+                    let picks = rows(p.best.iter().filter(is_pick).enumerate().map(|(i, b)| self.offer(s, b, &format!("sl-p{i}"), slot(b), None, false, me)));
                     let rest: Vec<&Buy> = p.best.iter().filter(|b| !is_pick(b)).collect();
-                    let mut l = col().gap(px(S16)).child(small(how_to_buy(&p.best, s.session_present))).child(listed(p.best.iter().filter(is_pick).collect(), "p"));
+                    let about = Some(how_to_buy(&p.best, s.session_present)).filter(|t| !t.is_empty());
+                    let mut l = col().gap(px(S16)).pt(px(S8)).children(about.map(small)).child(picks);
                     if !rest.is_empty() {
-                        l = l.child(col().gap(px(S4)).child(label("Also better than what you wear")).child(listed(rest, "r")));
+                        l = l.child(col().gap(px(S4)).child(label("Also better than what you wear")).child(rows(rest.into_iter().enumerate().map(|(i, b)| self.other_offer(s, b, &format!("sl-r{i}"), slot(b), None, me)))));
                     }
                     if !p.nothing.is_empty() {
                         l = l.child(label(format!("Nothing better under your budget for: {}.", list(&p.nothing.iter().map(|x| slot_name(x)).collect::<Vec<_>>()))));

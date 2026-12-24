@@ -35,6 +35,11 @@ fn answer(ch: &Check, v: &DropVerdict, s: &Store) -> Answer {
     let worn = s.analysis.as_ref().and_then(|a| a.you.as_ref()).and_then(|y| y.details.items.get(&v.slot)).map(|i| i.summary.display_name());
     let than = worn.clone().unwrap_or_else(|| format!("your {slot}"));
     let a = |word, ink, line: String, wear| Answer { word, ink, line, wear };
+    // what would finish it, and what that costs, is shown under this in pictures
+    let pictured = ch.finish.as_ref().and_then(|f| f.item.as_ref()).map_or(false, |f| !f.takes.is_empty());
+    if ch.flask.is_none() && v.kind == VerdictKind::KeepForLater && v.blocked.is_none() && v.once.is_some() && pictured {
+        return a("Finish it first", INK, format!("Better than {than} with this done:"), true);
+    }
     if let Some(f) = &ch.flask {
         return match f.kind {
             Some(VerdictKind::Upgrade) => a("Use it", GOOD, f.line.clone(), true),
@@ -372,12 +377,19 @@ impl MainView {
         }
         // with its sockets filled (the figures above say it when that's what decides)
         if let Some(f) = ch.finish.as_ref().filter(|_| v.once.is_none()) {
+            let mut lines: Vec<Div> = vec![];
             let mut line = |what: String, x: &crate::craftplan::Finished| {
-                rest.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("{what} {}:", list(&x.with)))).child(slim(gain_or(&crate::assess::delta(&x.stats, &ch.compare.base), true, "no real change"))));
+                lines.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("{what} {}:", list(&x.with)))).child(slim(gain_or(&crate::assess::delta(&x.stats, &ch.compare.base), true, "no real change"))));
             };
-            f.item.iter().for_each(|x| line("With".into(), x));
+            // (in pictures, with what they cost; in words when there's nothing to buy)
+            let pictured = super::path::of_check(s, ch);
+            f.item.iter().filter(|_| pictured.is_none()).for_each(|x| line("With".into(), x));
             f.worn.iter().for_each(|x| line("What you wear, with".into(), x));
-            rest.extend(super::path::of_check(s, ch));
+            if let (Some(p), Some(x)) = (pictured, f.item.as_ref()) {
+                let gives = slim(gain_or(&crate::assess::delta(&x.stats, &ch.compare.base), true, "no real change"));
+                rest.push(col().gap(px(0.)).child(p).child(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact("With that done:")).child(gives)));
+            }
+            rest.extend(lines);
         }
         for (slot, alt) in &v.alternatives {
             rest.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("As your {} instead:", slot_name(slot)))).child(slim(gain_or(alt, true, "no real change"))));

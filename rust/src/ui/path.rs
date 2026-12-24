@@ -11,6 +11,7 @@ use crate::shop::Buy;
 
 /// Where it starts: an item for sale, the one you wear, or a white one.
 pub struct Start {
+    /// empty when the line above already says which item it is
     pub name: String,
     /// under the name: what the seller asks, or where you have it from
     pub about: String,
@@ -18,8 +19,8 @@ pub struct Start {
     pub slot: String,
     /// what it costs, in Exalted Orbs. None: nobody knows
     pub price: Option<f64>,
-    /// said after the sum
-    pub plus: &'static str,
+    /// said after the sum. None: what it costs together stands next to it already
+    pub plus: Option<&'static str>,
 }
 
 /// All of it together. None when the price of a part isn't known: half a sum would be a wrong one.
@@ -33,7 +34,7 @@ fn part_name(name: &str, n: f64) -> String {
 }
 
 fn tile(art: Option<std::path::PathBuf>, glyph: Ico, name: String, under: String) -> Div {
-    row().flex_none().gap(px(S8)).child(art_tile(art, glyph, 40.)).child(col().gap(px(0.)).max_w(px(170.)).child(small(name).text_color(c(INK))).child(label(under)))
+    row().flex_none().gap(px(S8)).child(art_tile(art, glyph, 40.)).child(if name.is_empty() { small(under).max_w(px(170.)) } else { col().gap(px(0.)).max_w(px(170.)).child(small(name).text_color(c(INK))).child(label(under)) })
 }
 fn sign(t: &'static str) -> Div {
     body(t).flex_none().text_color(c(FAINT))
@@ -64,24 +65,36 @@ pub fn path(s: &Store, start: Start, takes: &[(String, f64)]) -> Option<Div> {
             .py(px(S8))
             .child(tile(start.art, slot_icon(&start.slot), start.name, start.about))
             .children(parts)
-            .when_some(total, |d, t| d.child(row().flex_none().gap(px(S12)).child(sign("=")).child(small(format!("{}{}", about(t), start.plus)).text_color(c(INK)).font_weight(FontWeight::MEDIUM)))),
+            .when_some(total.zip(start.plus), |d, (t, plus)| d.child(row().flex_none().gap(px(S12)).child(sign("=")).child(small(format!("{}{plus}", about(t))).text_color(c(INK)).font_weight(FontWeight::MEDIUM)))),
     )
 }
 
-/// An offer with what has to go in it.
+/// An offer with what has to go in it. Goes under its name, next to `cost`.
 pub fn of_offer(s: &Store, b: &Buy) -> Option<Div> {
     let art = b.exact.icon.as_deref().and_then(crate::art::cached);
-    let name = if b.exact.call.is_empty() { b.name.clone() } else { b.exact.call.clone() };
-    path(s, Start { name, about: b.price_words(), art, slot: b.slot.clone(), price: Some(b.price), plus: "" }, &b.exact.takes)
+    path(s, Start { name: String::new(), about: b.price_words(), art, slot: b.slot.clone(), price: Some(b.price), plus: None }, &b.exact.takes)
 }
-/// A craft on what you wear, or on a white item.
+/// What you pay for an offer in all: what the seller asks, and what has to go in it.
+pub fn cost(s: &Store, b: &Buy) -> String {
+    cost_words(b, s.prices().as_deref())
+}
+fn cost_words(b: &Buy, prices: Option<&Prices>) -> String {
+    if b.exact.takes.is_empty() {
+        return b.price_words();
+    }
+    match sum(Some(b.price), &b.exact.takes, prices) {
+        Some(t) => about(t),
+        None => format!("over {}", crate::trade::price_words(b.price, "exalted")),
+    }
+}
+/// A craft on what you wear, or on a white item. Goes under its title, which names the item you wear.
 pub fn of_way(s: &Store, w: &Way, slot: &str) -> Option<Div> {
     let new = w.kind == WayKind::CraftNew;
     let art = s.art_for(&[&w.on]);
-    let (name, about) = if new { (format!("White {}", w.on), "you find or buy it".into()) } else { (w.on.clone(), "you have it".into()) };
-    path(s, Start { name, about, art, slot: slot.into(), price: Some(0.0), plus: if new { " a try, plus the item" } else { "" } }, &w.takes)
+    let (name, about) = if new { (format!("White {}", w.on), "you find or buy it".into()) } else { (String::new(), "you have it".into()) };
+    path(s, Start { name, about, art, slot: slot.into(), price: Some(0.0), plus: Some(if new { " a try, plus the item" } else { "" }) }, &w.takes)
 }
-/// A checked item with what would finish it.
+/// A checked item with what would finish it. Goes where its name has been said.
 pub fn of_check(s: &Store, ch: &super::store::Check) -> Option<Div> {
     let (it, f) = (&ch.compare.item, ch.finish.as_ref()?.item.as_ref()?);
     let name = it.display_name();
@@ -94,12 +107,12 @@ pub fn of_check(s: &Store, ch: &super::store::Check) -> Option<Div> {
         }
         None => ("you have it".into(), Some(0.0)),
     };
-    path(s, Start { name, about, art, slot, price, plus: "" }, &f.takes)
+    path(s, Start { name: String::new(), about, art, slot, price, plus: Some("") }, &f.takes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{part_name, sum, Prices};
+    use super::{cost_words, part_name, sum, Prices};
     #[test]
     fn adds_up() {
         let p = Prices { ex: [("storm rune".to_string(), 1.5), ("artificer's orb".to_string(), 0.5)].into(), ..Default::default() };
@@ -108,6 +121,10 @@ mod tests {
         assert_eq!(sum(Some(6.0), &two, Some(&p)), Some(10.0));
         // a part without a price, or an item without one: no sum
         assert_eq!((sum(Some(6.0), &t(&[("Storm Rune", 1.0), ("Odd Rune", 1.0)]), Some(&p)), sum(None, &two, Some(&p)), sum(Some(6.0), &two, None)), (None, None, None));
+        let mut b = crate::shop::made_up("Belt", 6.0, 0.1);
+        assert_eq!(cost_words(&b, Some(&p)), "6 exalted");
+        b.exact.takes = two.clone();
+        assert_eq!([cost_words(&b, Some(&p)), cost_words(&b, None)], ["about 10 exalted", "over 6 exalted"]);
         assert_eq!([part_name("Storm Rune", 1.0), part_name("Storm Rune", 2.0), part_name("Armourer's Scrap", 5.0)], ["Storm Rune", "2 × Storm Rune", "About 5 × Armourer's Scrap"]);
     }
 }

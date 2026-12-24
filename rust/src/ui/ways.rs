@@ -4,7 +4,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::gear::{how_to_buy, offer_rows};
+use super::gear::how_to_buy;
 use super::tabs::{on, trim_num};
 use super::view::{ago_words, MainView};
 use super::*;
@@ -204,7 +204,8 @@ impl MainView {
             let open = self.is_open(&key);
             out.about.push(body(format!("{}.", w.title)).into_any_element());
             out.acts.push(x.button("make", if open { "Hide how" } else { "Show me how" }, !open).on_click(Self::toggler(me, &key)).into_any_element());
-            out.acts.extend(w.price.map(|p| label(format!("Costs {} a try, plus the item", crate::prices::about(p))).into_any_element()));
+            // (opened, the row of pictures says it)
+            out.acts.extend(w.price.filter(|_| !open || w.takes.is_empty()).map(|p| label(format!("Costs {} a try, plus the item", crate::prices::about(p))).into_any_element()));
             out.opened = open.then(|| self.reveal(&key, col().gap(px(S8)).children(super::path::of_way(s, w, x.slot)).child(how_lines(&w.how, true)).child(label(GUESS).max_w(px(620.)))));
         }
         if buy {
@@ -219,7 +220,7 @@ impl MainView {
             out.rest.push(self.fold(&format!("ways-{}", x.id), name, Some(in_short(&get).into()), None, || each(&get), me));
         }
         if !yours.is_empty() {
-            let name = if x.id.starts_with("craft-") { "Also makes it better" } else { "Until you find one: make yours better" };
+            let name = if x.id.starts_with("craft-") { "Also makes it better" } else if found.map_or(false, |f| f.as_ref().map_or(false, |f| !f.buys.is_empty())) { "Or make yours better" } else { "Until you find one: make yours better" };
             out.rest.push(self.fold(&format!("yours-{}", x.id), name, Some(in_short(&yours).into()), None, || each(&yours), me));
         }
         out
@@ -232,7 +233,10 @@ impl MainView {
             return plain_row().flex_wrap().gap_y(px(S8)).child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(w.title.clone())).child(small(about))).child(self.look(s, x.slot, x.button("buy", LOOK, false)));
         }
         let inside = || col().gap(px(S8)).children(super::path::of_way(s, w, x.slot)).child(how_lines(&w.how, w.kind == WayKind::CraftNew)).into_any_element();
-        self.fold(&format!("way-{}-{}", x.id, w.title), w.title.clone(), Some(odds_and_price(w, x.worn).into()), w.gain.as_ref().map(|g| gain_end(g, false).max_w(px(170.))), inside, me)
+        let key = format!("way-{}-{}", x.id, w.title);
+        // (opened, the row of pictures says what it costs)
+        let price = w.price.filter(|_| !self.is_open(&key) || w.takes.is_empty());
+        self.fold(&key, w.title.clone(), Some(odds_and_price(&Way { price, ..w.clone() }, x.worn).into()), w.gain.as_ref().map(|g| gain_end(g, false).max_w(px(170.))), inside, me)
     }
 
     /// `b` asks the trade site for this slot.
@@ -276,9 +280,10 @@ impl MainView {
         let open = self.is_open(&more);
         let others = f.buys.len().min(6) - 1;
         let shown = if open { others + 1 } else { 1 };
-        let offers = offer_rows(s, &self.store, &f.buys, shown, &format!("fu-{}", x.id), x.loud && best);
+        let offers = self.offer_rows(s, &f.buys, shown, &format!("fu-{}", x.id), x.loud && best, me);
         let left_out = (open && f.unpriced > 0).then(|| label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item"))));
-        out.about.push(col().gap(px(0.)).child(offers).child(label(format!("{}{when}", how_to_buy(&f.buys, s.session_present))).max_w(px(620.))).children(left_out).into_any_element());
+        let about = Some(format!("{}{when}", how_to_buy(&f.buys, s.session_present)).trim().to_string()).filter(|t| !t.is_empty());
+        out.about.push(col().gap(px(0.)).child(offers).children(about.map(|t| label(t).max_w(px(620.)))).children(left_out).into_any_element());
         out.acts.extend((others > 0).then(|| link(SharedString::from(format!("more-{}", x.id)), if open { "Show less".into() } else { format!("Show {others} more") }).on_click(Self::toggler(me, &more)).into_any_element()));
         out.acts.extend([again(), all]);
     }

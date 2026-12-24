@@ -93,6 +93,10 @@ impl Todo {
             rare,
         }
     }
+    /// Opened, a row of pictures shows what it takes, with the cost.
+    fn pictured(&self) -> bool {
+        self.craft.as_ref().map_or(false, |w| !w.takes.is_empty())
+    }
     fn from_advice(a: &Advice, an: &Analysis) -> Self {
         let slot = a.id.strip_prefix("gear-").or(a.id.strip_prefix("planitem-")).map(String::from);
         let mut how: Vec<String> = a.how.iter().chain(&a.detail).map(|t| sentences(t)).collect();
@@ -382,7 +386,11 @@ impl MainView {
     /// A step without its name: what to do, the button for the best way to do it, how to say no, and other ways behind a line.
     /// `loud`: it's the page's main card.
     fn todo_body(&self, s: &Store, t: &Todo, loud: bool, me: &Entity<Self>) -> Div {
-        let (how, exact) = shorter(&t.how);
+        let (mut how, exact) = shorter(&t.how);
+        // found one: what to look for is only in the exact stats now
+        if !exact.is_empty() && t.slot.as_deref().and_then(|x| s.found(x)).map_or(false, |f| f.as_ref().map_or(false, |f| !f.buys.is_empty())) {
+            how.retain(|h| !h.starts_with("Look for "));
+        }
         let ways = self.ways(s, For { id: &t.id, slot: t.slot.as_deref().unwrap_or(""), worn: t.worn, loud }, &t.ways, me);
         let mut acts = ways.acts;
         // nothing to start on from here: the page where it's done
@@ -392,7 +400,7 @@ impl MainView {
             acts.insert(0, go.on_click(t.go(me)).into_any_element());
         }
         if loud && !t.rare {
-            acts.extend(t.takes.clone().map(|x| label(x).into_any_element()));
+            acts.extend(t.takes.clone().filter(|_| !t.pictured()).map(|x| label(x).into_any_element()));
         }
         let (no, choices) = self.say_no(s, &t.id, me).unzip();
         let mut lines: Vec<Div> = vec![];
@@ -431,7 +439,7 @@ impl MainView {
             .gap(px(0.))
             .child(
                 press_row(SharedString::from(key.clone()))
-                    .child(col().gap(px(0.)).flex_1().child(body(t.title.clone())).children(t.takes.clone().map(label)))
+                    .child(col().gap(px(0.)).flex_1().child(body(t.title.clone())).children(t.takes.clone().filter(|_| !open || !t.pictured()).map(label)))
                     .children(t.gives.as_ref().and_then(Promise::end))
                     .children(t.now.clone().filter(|_| t.gives.is_none()).map(|n| body(n).flex_none().text_color(c(WARN)).font_features(tabular())))
                     .child(chevron(open))

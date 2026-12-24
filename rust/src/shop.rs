@@ -545,12 +545,15 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
     out
 }
 
+/// An offer for tests.
+#[cfg(test)]
+pub(crate) fn made_up(slot: &str, price: f64, value: f64) -> Buy {
+    Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false, exact: Default::default() }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    fn buy(slot: &str, price: f64, value: f64) -> Buy {
-        Buy { slot: slot.into(), name: slot.into(), raw: String::new(), price, asked: None, value, delta: Default::default(), impact: String::new(), kind: VerdictKind::Upgrade, whisper: String::new(), seller: String::new(), url: String::new(), seller_url: String::new(), hideout_token: None, whisper_token: None, listing: String::new(), fee: None, in_person: false, again: false, exact: Default::default() }
-    }
+    use super::{made_up as buy, *};
     #[test]
     fn seller_link_narrows_to_the_listing() {
         let u = seller_url("https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123", &serde_json::json!("Seller#1234"), &serde_json::json!({ "baseType": "Iron Cap", "ilvl": 23, "extended": { "hashes": { "explicit": [["explicit.stat_1", [0]], ["explicit.stat_2", [1]]] } } }));
