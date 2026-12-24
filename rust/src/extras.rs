@@ -140,6 +140,28 @@ pub fn character_json() -> Option<std::sync::Arc<Value>> {
     v
 }
 
+/// The account's character without what every kill changes and no number depends on: experience, and how full the flasks are.
+/// (With those in it every zone change looked like a new character, and everything was calculated again, next to the game.)
+pub fn what_counts(json: &str) -> String {
+    static LAST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, out)) = last.as_ref().filter(|l| l.0 == json) {
+        return out.clone();
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(json) else { return json.to_string() };
+    let ch = if v["character"].is_object() { &mut v["character"] } else { &mut v };
+    let Some(ch) = ch.as_object_mut() else { return json.to_string() };
+    ch.remove("experience");
+    for it in ch.values_mut().filter_map(Value::as_array_mut).flatten() {
+        if let Some(p) = it.get_mut("properties").and_then(Value::as_array_mut) {
+            p.retain(|p| !p["name"].as_str().map_or(false, |n| n.starts_with("Currently has")));
+        }
+    }
+    let out = v.to_string();
+    *last = Some((json.to_string(), out.clone()));
+    out
+}
+
 fn clean(s: &str) -> String {
     // "[Charges|Frenzy Charge]" → "Frenzy Charge"; "[Guard]" → "Guard"
     static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[(?:[^|\]]*\|)?([^\]]*)\]").unwrap());
@@ -547,6 +569,17 @@ pub fn boss_prep(a: &Analysis, util: Option<&UtilityAdvice>, boss: Option<&crate
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_kill_is_not_a_new_character() {
+        let ch = |xp: u64, full: u32, level: u32| {
+            serde_json::json!({ "character": { "name": "Ann", "level": level, "experience": xp, "equipment": [{ "typeLine": "Life Flask", "properties": [{ "name": "Consumes {0} of {1} Charges on use", "values": [["10", 0]] }, { "name": "Currently has {0} Charges", "values": [[full.to_string(), 0]] }] }] } }).to_string()
+        };
+        assert_eq!(super::what_counts(&ch(1, 10, 37)), super::what_counts(&ch(900, 55, 37)));
+        assert_ne!(super::what_counts(&ch(1, 10, 37)), super::what_counts(&ch(1, 10, 38)));
+        let v: serde_json::Value = serde_json::from_str(&super::what_counts(&ch(1, 10, 37))).unwrap();
+        assert_eq!((v["character"]["name"].as_str(), v["character"]["equipment"][0]["properties"].as_array().map(|p| p.len())), (Some("Ann"), Some(1)));
+        assert_eq!(super::what_counts("not json"), "not json");
+    }
     #[test]
     fn asking_prices() {
         assert_eq!(super::asking_price("Rarity: Rare\nGale Core\n--------\nNote: ~b/o 30 divine\n").as_deref(), Some("30 divine"));

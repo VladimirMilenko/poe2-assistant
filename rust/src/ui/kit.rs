@@ -124,7 +124,7 @@ pub fn text_font() -> SharedString {
 /// Figures that line up in columns.
 pub fn tabular() -> FontFeatures {
     static F: OnceLock<FontFeatures> = OnceLock::new();
-    F.get_or_init(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))).clone()
+    F.get_or_init(|| FontFeatures::new("tnum".parse().ok().map(|t| (t, 1)))).clone()
 }
 
 // ───────── layout ─────────

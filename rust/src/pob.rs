@@ -288,7 +288,8 @@ impl PobEngine {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            // no window; and below normal priority: when the game needs the processor, it gets it first
+            cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         }
         let mut child = cmd.spawn().context("starting the Path of Building engine")?;
         let stdin = child.stdin.take().unwrap();

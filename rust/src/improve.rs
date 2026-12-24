@@ -58,7 +58,7 @@ pub struct Improve {
 }
 
 pub fn all(assistant: &Assistant, req: &Request, ssf: bool, market: &cp::Market) -> Result<Improve> {
-    let a = assistant.analyze(req)?;
+    let a = assistant.analyze_again(req)?;
     let key = a.key.clone().unwrap_or_default();
     let mut out = Improve { key: key.clone(), ..Default::default() };
     let Some(gd) = assistant.gd.read().unwrap().clone() else { return Ok(out) };

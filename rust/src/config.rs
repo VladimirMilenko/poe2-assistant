@@ -224,8 +224,14 @@ impl AppState {
         }
         let dir = paths::state_dir();
         let _ = std::fs::create_dir_all(&dir);
+        static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(t) = serde_json::to_string(self) {
-            write_whole(&dir.join("app-state.json"), &t);
+            // (nothing new: the disk is left alone)
+            if last.as_ref() != Some(&t) {
+                write_whole(&dir.join("app-state.json"), &t);
+                *last = Some(t);
+            }
         }
     }
     /// Current setup as a profile.

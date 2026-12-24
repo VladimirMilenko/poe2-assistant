@@ -177,9 +177,10 @@ impl Services {
             Ok(data) => {
                 use sha1::Digest;
                 let json = serde_json::to_string(&data)?;
-                let hash = hex::encode(sha1::Sha1::digest(json.as_bytes()));
-                let changed = config::stored_character().map_or(true, |p| p.hash != hash);
-                if changed {
+                let hash = hex::encode(sha1::Sha1::digest(crate::extras::what_counts(&json).as_bytes()));
+                let before = config::stored_character();
+                let changed = before.as_ref().map_or(true, |p| p.hash != hash);
+                if before.map_or(true, |p| p.hash != hash || p.json != json) {
                     config::store_character(&StoredCharacter { hash, at: now_ms(), name: name.clone(), json });
                 }
                 self.account.set_poe(json!({ "lastSync": now_ms(), "lastError": null }));
@@ -310,13 +311,21 @@ impl Services {
         std::thread::spawn(move || {
             let Ok(mut cb) = arboard::Clipboard::new() else { return };
             let mut last: Option<String> = None; // ignore what was on the clipboard before watching started
+            let mut seen = None;
             while flag.load(Ordering::SeqCst) {
+                // opening the clipboard gets in the way of whoever is copying: only when there's something new on it
+                let now = crate::winsys::clipboard_no();
+                if now.is_some() && now == seen {
+                    std::thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
                 // the game holds the clipboard for a moment while copying: a failed read is not "the clipboard changed"
                 // (treating it as empty made the same item look new again and re-check it, keeping the overlay card up)
                 let Ok(raw) = cb.get_text() else {
                     std::thread::sleep(Duration::from_millis(300));
                     continue;
                 };
+                seen = now;
                 let text = raw.replace('\r', "").trim().to_string();
                 match &last {
                     None => last = Some(text),

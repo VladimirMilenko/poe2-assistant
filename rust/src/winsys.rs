@@ -89,6 +89,35 @@ pub fn chime() {
 }
 
 /// Is Path of Exile 2 running? (any PathOfExile*.exe)
+/// Counts up with everything that is copied. None: not known here.
+pub fn clipboard_no() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        return (n != 0).then_some(n);
+    }
+    #[cfg(not(windows))]
+    None
+}
+/// This thread gives way to others: to the game before anything else.
+pub fn give_way() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+/// Processor time this process has used, in milliseconds: (all of it, in the system's code).
+#[cfg(all(windows, feature = "shots"))]
+pub fn cpu_ms() -> (f64, f64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [a, b, k, u] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u) };
+    let ms = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+    (ms(k) + ms(u), ms(k))
+}
 pub fn game_running() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};

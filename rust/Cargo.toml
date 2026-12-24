@@ -1,12 +1,14 @@
 [package]
 name = "poe2-helper"
-version = "0.9.8"
+version = "0.9.9"
 edition = "2021"
 license = "MIT"
 description = "PoE2 Assistant — Path of Building powered in-game helper (native, GPUI)"
 
 [dependencies]
-gpui-kit = "1.1.0"
+# gpui-fast: draws only when something changed. The default backend repaints every window, hidden ones too, at every refresh of
+# the screen, which is felt next to a game
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,7 +35,7 @@ texture2ddecoder = "0.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Diagnostics_Debug", "Win32_System_Registry"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_DataExchange"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

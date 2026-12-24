@@ -19,6 +19,7 @@ pub fn bg<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> flume::R
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
+            crate::winsys::give_way();
             let _ = tx.send(f());
         })
         .expect("thread");
@@ -120,6 +121,8 @@ pub struct Store {
     /// counts plan runs: only the newest one may answer
     plan_no: Arc<AtomicU64>,
     /// failed runs in a row for this analysis
+    /// when the plan was worked out: prices move on
+    plan_at: Option<Instant>,
     plan_tries: u8,
     /// what is remembered about advice for this character and build (`st.learn`): set with the first plan
     pub track: Option<String>,
@@ -260,6 +263,7 @@ impl Store {
             brain_busy: false,
             plan_no: Default::default(),
             xp_seen: None,
+            plan_at: None,
             plan_tries: 0,
             track: None,
             replanning: false,
@@ -467,6 +471,8 @@ impl Store {
                     if self.st.use_account {
                         self.analyze(cx);
                     }
+                } else if self.st.use_account && !self.busy && !self.brain_busy && (self.error.is_some() || self.analysis.is_none() || self.plan_at.map_or(false, |t| t.elapsed() > Duration::from_secs(3600))) {
+                    self.analyze(cx); // (it didn't work before, or what things cost is old)
                 }
             }
             Event::AccountError(e) => {
@@ -547,7 +553,7 @@ impl Store {
         self.analysis.is_none() && self.unread()
     }
     pub fn request(&self) -> Request {
-        let cj = if self.st.use_account { self.synced().map(|c| c.json) } else { None };
+        let cj = if self.st.use_account { self.synced().map(|c| crate::extras::what_counts(&c.json)) } else { None };
         // the character's own level, not the one of its last analysis: the request must not change because it was answered
         let level = cj.as_deref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()).and_then(|v| v["character"]["level"].as_f64().or(v["level"].as_f64()));
         Request {
@@ -638,6 +644,7 @@ impl Store {
     pub fn analyze(&mut self, cx: &mut Context<Self>) {
         self.follow_act();
         let req = self.request();
+        self.svc.assistant.want(&req);
         self.make_room(&req);
         self.stop_waiting();
         self.ways.outdated();
@@ -797,6 +804,7 @@ impl Store {
                 match r {
                     Ok((a, p, news, ctx)) => {
                         s.plan_tries = 0;
+                        s.plan_at = Some(Instant::now());
                         s.replanning = false;
                         if let Some(t) = s.st.learn.get_mut(Some(&track)) {
                             t.keep(&a, &p, news, now_ms());
@@ -821,6 +829,20 @@ impl Store {
                         if !s.busy && s.plan_tries < 2 {
                             s.plan_tries += 1;
                             s.analyze(cx);
+                        } else if !s.busy && e == "stale" && s.plan_tries < 5 {
+                            // something else keeps loading its own character: let it finish, and keep what's on the page
+                            s.plan_tries += 1;
+                            s.brain_busy = true;
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(Duration::from_secs(5)).await;
+                                let _ = this.update(cx, |s, cx| {
+                                    if s.plan_no.load(Ordering::SeqCst) == no {
+                                        s.brain_busy = false;
+                                        s.analyze(cx);
+                                    }
+                                });
+                            })
+                            .detach();
                         } else if !s.busy {
                             s.brain = None; // of an earlier state of the character
                             s.replanning = false;
@@ -1695,7 +1717,7 @@ impl Store {
         let owner = req.owner();
         let rx = bg(move || {
             let look = |raw: String| {
-                let a = svc.assistant.analyze(&req).ok()?;
+                let a = svc.assistant.analyze_again(&req).ok()?;
                 let c = svc.assistant.compare(a.key.as_deref().unwrap_or(""), &raw).ok().filter(|c| c.error.is_none())?;
                 Some((raw, drop_verdict(&c, &a)?))
             };
@@ -1957,6 +1979,7 @@ impl Store {
                         s.improve = Some(i).filter(|i| Some(i.key.as_str()) == a.key.as_deref());
                         s.path_art(cx);
                     }
+                    Err(e) if e == crate::assistant::CHANGED => {} // (the new one's plan brings its own)
                     Err(e) => crate::logfile::log(format!("making gear better: {e}")),
                 }
                 s.think_of_other(cx);
@@ -1964,6 +1987,10 @@ impl Store {
             });
         })
         .detach();
+    }
+    #[cfg(feature = "shots")]
+    pub fn tried_again(&self) -> u8 {
+        self.plan_tries
     }
     /// The answer to that, if it's about the character as it is.
     pub fn improved(&self) -> Option<&crate::improve::Improve> {

@@ -128,7 +128,13 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     // (the trade module paces requests by the limits the site reports, so this never trips a lockout)
     for s in slots.iter() {
         // (this takes a minute: something else may have been calculated meanwhile)
-        let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
+        let key = match assistant.analyze_again(req) {
+            Ok(a) => a.key.clone().unwrap_or_default(),
+            Err(e) => {
+                plan.stopped = Some(format!("{e:#}"));
+                break;
+            }
+        };
         let mut worn = Default::default();
         let found = look(
             |listed| find(s, level, &ids, budget, league, PER_SLOT, listed),
@@ -520,7 +526,7 @@ pub fn uniques(assistant: &Assistant, req: &Request, league: &str, price: bool) 
         if dbg && i % 25 == 0 {
             eprintln!("[uniques] {i} tried");
         }
-        let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
+        let key = assistant.analyze_again(req)?.key.clone().unwrap_or_default();
         let Ok(c) = assistant.compare(&key, &u.raw) else { continue };
         if c.error.is_some() {
             continue;

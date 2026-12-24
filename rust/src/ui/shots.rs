@@ -379,6 +379,29 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     };
     let event = |name: &str| Event::Character { changed: true, level: None, name: name.into() };
 
+    // ── kills between two looks at the account ──
+    let key = store.read_with(cx, |s, _| s.request().key());
+    {
+        let mut v: serde_json::Value = serde_json::from_str(&was.json).unwrap_or_default();
+        let ch = if v["character"].is_object() { &mut v["character"] } else { &mut v };
+        ch["experience"] = serde_json::json!(ch["experience"].as_f64().unwrap_or(0.0) + 5000.0);
+        store_character(&crate::config::StoredCharacter { json: v.to_string(), ..was.clone() });
+    }
+    check(store.read_with(cx, |s, _| s.request().key()) == key, "more experience: still the same character, nothing to calculate");
+    store_character(&was);
+
+    // ── the character changes while its items are tried ──
+    for (i, late) in [0u64, 60, 200].into_iter().enumerate() {
+        store.update(cx, |s, cx| s.improve_worn(cx));
+        wait(late, cx).await;
+        store.update(cx, |s, cx| {
+            s.st.act = if i % 2 == 0 { "2" } else { "4" }.into();
+            s.analyze(cx);
+        });
+        let done = settle(store, 60, cx).await;
+        check(done && store.read_with(cx, |s, _| s.brain.is_some() && fits(s) && s.improved().is_some() && s.tried_again() == 0), &format!("changed {late} ms into trying items: the new plan and the new items are there at once"));
+    }
+
     // ── the overlay goes through the advice, and round again ──
     let many = store.read_with(cx, |s, _| s.brain.as_ref().map_or(0, |p| p.steps.iter().map(|x| &x.title).collect::<std::collections::HashSet<_>>().len()));
     let mut seen = vec![];
@@ -621,6 +644,13 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
             println!("{}", if fails == 0 { "OVERLAY OK" } else { "OVERLAY FAILED" });
             store.update(cx, |s, _| s.svc.pob.kill());
             std::process::exit(fails);
+        }
+        if std::env::args().any(|a| a == "--idle") {
+            settle(&store, wait, cx).await;
+            let h = main.0.update(cx, |_, w, _| overlay::handle(w)).unwrap_or(0);
+            overlay::cost_check(&store, h, cx).await;
+            store.update(cx, |s, _| s.svc.pob.kill());
+            std::process::exit(0);
         }
         if std::env::args().any(|a| a == "--drill") {
             let fails = drill(&store, cx).await;

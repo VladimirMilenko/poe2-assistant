@@ -285,6 +285,8 @@ fn engine_id() -> String {
     format!("{}|{}|{}|{}", crate::paths::pob_version().unwrap_or_default(), crate::paths::pob_commit().unwrap_or_default(), hex::encode(&h.finalize()[..8]), env!("CARGO_PKG_VERSION"))
 }
 
+pub const CHANGED: &str = "Your character changed meanwhile.";
+
 /// The character PoB holds.
 struct Held {
     /// `Request::loads`
@@ -312,6 +314,8 @@ pub struct Assistant {
     /// what plans measured, by `Request::loads`, the latest first: also for a character that is loaded once more
     measured: Mutex<Vec<(String, Arc<Mutex<crate::brain::Measured>>)>>,
     pub last: Mutex<Option<Arc<Analysis>>>,
+    /// `Request::loads` of what the pages are about now. None: nobody said (command line)
+    wanted: Mutex<Option<String>>,
     tree: Mutex<Option<Arc<TreeLayout>>>,
     misc: Mutex<Option<Arc<crate::extras::Misc>>>,
     /// calculated target builds, oldest first; None = not read from disk yet
@@ -320,7 +324,7 @@ pub struct Assistant {
 
 impl Assistant {
     pub fn new(pob: Arc<PobEngine>) -> Self {
-        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), held: Mutex::new(None), measured: Mutex::new(vec![]), last: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
+        Assistant { pob, gd: RwLock::new(None), lock: Mutex::new(()), held: Mutex::new(None), measured: Mutex::new(vec![]), last: Mutex::new(None), wanted: Mutex::new(None), tree: Mutex::new(None), misc: Mutex::new(None), plans: Mutex::new(None) }
     }
 
     /// Forget everything PoB-derived (after a PoB update/restart).
@@ -367,6 +371,19 @@ impl Assistant {
         let m: Arc<crate::extras::Misc> = Arc::new(self.pob.call("misc", json!({}))?);
         *self.misc.lock().unwrap() = Some(m.clone());
         Ok(m)
+    }
+
+    /// The pages are about this one from now on.
+    pub fn want(&self, p: &Request) {
+        *self.wanted.lock().unwrap() = Some(p.loads());
+    }
+    /// `analyze`, for work that takes a while and asks again: a character that has been replaced meanwhile isn't loaded once more.
+    /// (It would push out the new one, whose plan then loads that again, and so on.)
+    pub fn analyze_again(&self, p: &Request) -> Result<Arc<Analysis>> {
+        if !self.holds_who(p) && self.wanted.lock().unwrap().as_ref().map_or(false, |w| *w != p.loads()) {
+            bail!(CHANGED);
+        }
+        self.analyze(p)
     }
 
     /// Same request as the analysis PoB currently holds → reuse it.

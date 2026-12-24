@@ -888,7 +888,7 @@ fn spend(lab: &mut Lab, on: &Change, now: &Stats, t: &Tree, gone: &[i64], s: &Sc
 }
 /// See `Lab::enough`.
 const SOFT_EVALS: usize = 1500;
-const LAST_SECS: f64 = 20.0;
+const LAST_SECS: f64 = 60.0;
 
 /// Refund branches that do little and spend the points better, if it's clearly worth the gold.
 struct Respec {

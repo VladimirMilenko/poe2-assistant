@@ -47,6 +47,9 @@ impl MainView {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         // the component library re-applies its theme when a window opens; put our colours back
         super::apply_theme(cx);
+        // nothing moves while another window is in front: a spinner behind the game would draw this whole window again and again
+        cx.set_reduce_motion(!window.is_window_active());
+        cx.observe_window_activation(window, |_, window, cx| cx.set_reduce_motion(!window.is_window_active())).detach();
         cx.observe_window_appearance(window, |_, _, cx| super::apply_theme(cx)).detach();
         let st = store.read(cx).st.clone();
         let ta = |ph: &str, v: &str, window: &mut Window, cx: &mut Context<Self>| {

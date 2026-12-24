@@ -17,6 +17,8 @@ use crate::combat::{dps_of, ehp_of};
 
 const VERDICT_SECS: u64 = 12;
 const CARD_W: f32 = 360.;
+/// How long after a change a card is looked after closely.
+const LIVELY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Card {
@@ -35,6 +37,8 @@ pub struct OverlayView {
     /// last time the mouse was over the item card: it stays up while you read it
     hover_at: Option<std::time::Instant>,
     was_visible: bool,
+    /// the card may change its height until then: it's looked after with every frame
+    lively: std::time::Instant,
     hwnd: isize,
     /// device pixels per logical pixel, of the screen the card is on
     scale: f32,
@@ -73,16 +77,22 @@ pub fn open(store: Entity<Store>, cx: &mut App) {
 
 impl OverlayView {
     fn new(store: Entity<Store>, which: Card, hwnd: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |v, _, cx| {
+            v.lively = std::time::Instant::now() + LIVELY;
+            cx.notify();
+        })
+        .detach();
         // keep the window on the card: shown where the card belongs, sized to it, hidden when there's no card.
         // The window itself is only touched after `update` has returned: Windows reports the new size at once, and gpui drops
         // that report while the app is in use. The card would then stay painted at its old height, with the rest left blank.
         cx.spawn(async move |this, cx| {
             let mut placed: Option<(i32, i32, i32, i32)> = None;
+            let mut lively = true;
             loop {
-                // a card that's up can change its height with any frame
-                cx.background_executor().timer(Duration::from_millis(if placed.is_some() { 16 } else { 60 })).await;
+                // (most of the time nothing changes, and the game needs the time more)
+                cx.background_executor().timer(Duration::from_millis(if lively { 16 } else { 100 })).await;
                 let r = this.update(cx, |v, cx| {
+                    lively = v.drag || v.lively > std::time::Instant::now();
                     let scale = v.scale;
                     // while Windows moves the card, leave the window alone; when it's dropped, remember where
                     if v.drag {
@@ -110,11 +120,13 @@ impl OverlayView {
                     let want = v.visible(cx);
                     if want != v.was_visible {
                         v.was_visible = want;
+                        v.lively = std::time::Instant::now() + LIVELY;
                         *v.rect.borrow_mut() = None; // the last card's size says nothing about this one
                         cx.notify();
                     }
                     // an upgrade flash animates for 1.6 s
                     if v.which == Card::Verdict && v.store.read(cx).flash_at.map_or(false, |t| t.elapsed() < Duration::from_millis(1700)) {
+                        lively = true;
                         cx.notify();
                     }
                     // the tracker sits inside the card's 1 px border
@@ -151,14 +163,14 @@ impl OverlayView {
             }
         })
         .detach();
-        OverlayView { store, which, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: false, hwnd, scale: window.scale_factor() }
+        OverlayView { store, which, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: false, lively: std::time::Instant::now() + LIVELY, hwnd, scale: window.scale_factor() }
     }
 
     /// A card that isn't tied to a desktop position (screenshots).
     #[cfg(feature = "shots")]
     pub fn preview(store: Entity<Store>, hud: bool, _: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        OverlayView { store, which: if hud { Card::Hud } else { Card::Verdict }, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: true, hwnd: 0, scale: 1.0 }
+        OverlayView { store, which: if hud { Card::Hud } else { Card::Verdict }, rect: Default::default(), drag: false, dismissed: None, hover_at: None, was_visible: true, lively: std::time::Instant::now(), hwnd: 0, scale: 1.0 }
     }
 
     /// Where the card goes on screen (logical px).
@@ -279,6 +291,39 @@ pub async fn size_check(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     fails
 }
 
+/// Developer check (`--shots x --idle`): what the app costs next to a game. The real windows, far outside the screen: doing nothing,
+/// and while a plan is worked out.
+#[cfg(feature = "shots")]
+pub async fn cost_check(store: &Entity<Store>, main: isize, cx: &mut AsyncApp) {
+    store.update(cx, |s, _| {
+        (s.st.hud_pos, s.st.verdict_pos) = (Some((-9000., 40.)), Some((-8000., 40.)));
+        (s.st.hud, s.overlay_visible) = (true, true);
+        (s.check, s.way) = (None, None);
+    });
+    cx.update(|cx| open(store.clone(), cx));
+    native::place(main, (-14000, 40, 1980, 1320));
+    cx.background_executor().timer(Duration::from_secs(3)).await;
+    let drawn = |cx: &mut AsyncApp| cx.update(|_| DRAWN.with(|d| d.replace(0)));
+    drawn(cx);
+    let (a, t) = (crate::winsys::cpu_ms(), std::time::Instant::now());
+    cx.background_executor().timer(Duration::from_secs(12)).await;
+    let (b, s) = (crate::winsys::cpu_ms(), t.elapsed().as_secs_f64());
+    println!("idle: {:.2}% of a core ({:.2}% system), overlay drawn {} times in {s:.0} s", (b.0 - a.0) / s / 10.0, (b.1 - a.1) / s / 10.0, drawn(cx));
+    store.update(cx, |s, cx| s.think(cx));
+    let (a, t) = (crate::winsys::cpu_ms(), std::time::Instant::now());
+    while store.read_with(cx, |s, _| s.brain_busy || s.improve_busy) && t.elapsed() < Duration::from_secs(40) {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+    }
+    let (b, s) = (crate::winsys::cpu_ms(), t.elapsed().as_secs_f64());
+    println!("planning for {s:.1} s: {:.0} ms of processor time in the app itself, overlay drawn {} times", b.0 - a.0, drawn(cx));
+}
+#[cfg(feature = "shots")]
+pub fn handle(w: &Window) -> isize {
+    native::hwnd(w)
+}
+#[cfg(feature = "shots")]
+thread_local!(static DRAWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 /// The card: one flat, opaque surface with a hairline edge, so it holds against any scene behind it. The 1 px border is part
 /// of how the window is sized.
 fn panel(width: f32) -> Div {
@@ -299,6 +344,8 @@ fn rect_tracker(slot: Rc<RefCell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
 
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "shots")]
+        DRAWN.with(|d| d.set(d.get() + 1));
         let store = self.store.clone();
         let s = store.read(cx);
         self.scale = window.scale_factor();

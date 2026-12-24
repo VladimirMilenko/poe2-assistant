@@ -78,14 +78,15 @@ pub fn run() {
             }
             None => Bounds::centered(None, size(px(1320.), px(880.)), cx),
         };
+        let start_hidden = std::env::args().any(|a| a == "--tray");
         let opts = WindowOptions {
+            show: !start_hidden,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("PoE2 Assistant".into()), ..Default::default() }),
             window_min_size: Some(size(px(820.), px(560.))),
             ..Default::default()
         };
         let s2 = store.clone();
-        let start_hidden = std::env::args().any(|a| a == "--tray");
         gpui_kit::open_window(opts, cx, move |window, cx| {
             let s3 = s2.clone();
             window.on_window_should_close(cx, move |_, cx| {
@@ -104,11 +105,6 @@ pub fn run() {
             });
             let hwnd = dark_titlebar(window);
             s2.update(cx, |s, _| s.hwnd = hwnd);
-            if start_hidden {
-                if let Some(h) = hwnd {
-                    crate::winsys::show_window(h, false);
-                }
-            }
             cx.new(|cx| view::MainView::new(s2, window, cx))
         })
         .detach_and_log_err(cx);
