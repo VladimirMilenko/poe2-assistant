@@ -47,6 +47,7 @@ pub struct Services {
     syncing: Mutex<()>,
     soon_gen: AtomicU64,
     level_gen: AtomicU64,
+    passive_gen: AtomicU64,
     clip_on: Arc<AtomicBool>,
 }
 
@@ -66,6 +67,7 @@ impl Services {
             syncing: Mutex::new(()),
             soon_gen: AtomicU64::new(0),
             level_gen: AtomicU64::new(0),
+            passive_gen: AtomicU64::new(0),
             clip_on: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -178,13 +180,10 @@ impl Services {
                 use sha1::Digest;
                 let json = serde_json::to_string(&data)?;
                 let hash = hex::encode(sha1::Sha1::digest(crate::extras::what_counts(&json).as_bytes()));
-                let before = config::stored_character();
-                let changed = before.as_ref().map_or(true, |p| p.hash != hash);
-                if before.map_or(true, |p| p.hash != hash || p.json != json) {
-                    config::store_character(&StoredCharacter { hash, at: now_ms(), name: name.clone(), json });
-                }
+                let ahead = self.ahead_of(&name, &json);
+                let level = ahead.level.or(data["character"]["level"].as_u64().map(|l| l as u32));
+                let changed = self.keep(StoredCharacter { hash, at: now_ms(), name: name.clone(), json, ahead });
                 self.account.set_poe(json!({ "lastSync": now_ms(), "lastError": null }));
-                let level = data["character"]["level"].as_u64().map(|l| l as u32);
                 self.emit(Event::Character { changed, level, name: name.clone() });
                 Ok((changed, level, name))
             }
@@ -193,6 +192,48 @@ impl Services {
                 self.emit(Event::AccountError(e.to_string()));
                 Err(e)
             }
+        }
+    }
+
+    /// What the game's log has on top of the character the account gave.
+    fn ahead_of(&self, name: &str, json: &str) -> crate::taken::Ahead {
+        let (log, level) = {
+            let s = self.log.status.lock().unwrap();
+            (s.passives.clone(), s.levels.get(name).copied())
+        };
+        let links = if log.is_empty() { None } else { crate::taken::Links::newest() };
+        crate::taken::ahead(json, &log, level, links.as_deref())
+    }
+    /// Store it if anything is new. True if something numbers depend on is.
+    fn keep(&self, c: StoredCharacter) -> bool {
+        let before = config::account_character();
+        if before.as_ref().map_or(false, |p| p.name == c.name && p.json == c.json && p.ahead == c.ahead) {
+            return false;
+        }
+        let counts = |c: &StoredCharacter| crate::extras::what_counts(&crate::taken::put_on(&c.json, &c.ahead));
+        let changed = before.map_or(true, |p| p.name != c.name || counts(&p) != counts(&c));
+        config::store_character(&c);
+        changed
+    }
+    /// Passives were taken or refunded in the game: count them now, the account may take minutes. (A moment later, because
+    /// several are often taken in a row.)
+    fn passives_soon(self: &Arc<Self>) {
+        let gen = self.passive_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2_500));
+            if me.passive_gen.load(Ordering::SeqCst) == gen {
+                me.count_log();
+            }
+        });
+    }
+    pub fn count_log(&self) {
+        let _g = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut c) = config::account_character().filter(|c| self.account.poe().character.as_deref() == Some(&c.name)) else { return };
+        c.ahead = self.ahead_of(&c.name, &c.json);
+        if self.keep(c.clone()) {
+            let level = serde_json::from_str::<serde_json::Value>(&c.json).ok().and_then(|v| v["character"]["level"].as_u64().or(v["level"].as_u64())).map(|l| l as u32);
+            self.emit(Event::Character { changed: true, level: c.ahead.level.or(level), name: c.name });
         }
     }
 
@@ -238,6 +279,7 @@ impl Services {
                 self.emit(Event::Area(a));
                 self.sync_soon(5_000);
             }
+            LogEvent::Passives => self.passives_soon(),
             LogEvent::Death(n) => self.emit(Event::Death(n)),
             LogEvent::AreaLevel(l, code) => self.emit(Event::AreaLevel(l, code)),
         }

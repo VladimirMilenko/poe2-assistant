@@ -145,6 +145,8 @@ pub enum LogEvent {
     Death(String),
     /// monster level and area id ("G1_4") of the area just generated
     AreaLevel(u32, String),
+    /// passives were taken or refunded: `LogStatus::passives` has them (also what was in the log already)
+    Passives,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -157,6 +159,10 @@ pub struct LogStatus {
     pub area_level: Option<u32>,
     /// "G1_4"
     pub area_code: Option<String>,
+    /// passives taken and refunded since the login (at a login the account gets the whole character)
+    pub passives: Vec<crate::taken::Logged>,
+    /// levels reached since the login, by character
+    pub levels: std::collections::HashMap<String, u32>,
 }
 
 // "... : Kalandra (Mercenary) is now level 33"   /   "... : You have entered Clearfell."   /   "[SCENE] Set Source [Clearfell]"
@@ -164,6 +170,9 @@ static LEVEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] : (.+?) \(([
 static AREA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] : You have entered (.+?)\.?\s*$").unwrap());
 static DEATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] : (.+?) has been slain\.?\s*$").unwrap());
 static GEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"Generating level (\d+) area "([^"]*)""#).unwrap());
+// "...] Successfully allocated passive skill id: crossbow16, name: Crossbow Reload Speed"   (or "unallocated")
+static PASSIVE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\] Successfully (un)?allocated passive skill id: (\S+), name: ").unwrap());
+static LOGIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\S+ \S+ \*+ LOG FILE OPENING|\] Connected to \S*login\S* in ").unwrap());
 static SCENE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[SCENE\] Set Source \[(.+?)\]").unwrap());
 
 pub struct ClientLogWatcher {
@@ -207,13 +216,20 @@ impl ClientLogWatcher {
                         if let Ok(mut f) = std::fs::File::open(&file) {
                             let mut buf = Vec::with_capacity((size - pos) as usize);
                             if f.seek(SeekFrom::Start(pos)).is_ok() && f.take(size - pos).read_to_end(&mut buf).is_ok() {
-                                pos = size;
-                                for line in String::from_utf8_lossy(&buf).lines() {
-                                    if let Some(ev) = parse(line, &status) {
-                                        if !initial {
-                                            on_event(ev);
-                                        }
+                                // (up to the last whole line: the rest of it is still being written)
+                                let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                                pos += whole as u64;
+                                let mut passives = false;
+                                for line in String::from_utf8_lossy(&buf[..whole]).lines() {
+                                    match parse(line, &status) {
+                                        // (several at once are one change)
+                                        Some(LogEvent::Passives) => passives = true,
+                                        Some(ev) if !initial => on_event(ev),
+                                        _ => {}
                                     }
+                                }
+                                if passives {
+                                    on_event(LogEvent::Passives);
                                 }
                             }
                         }
@@ -242,7 +258,18 @@ pub(crate) fn parse(line: &str, status: &Mutex<LogStatus>) -> Option<LogEvent> {
         let mut s = status.lock().unwrap();
         s.character = Some(c[1].to_string());
         s.level = Some(level);
+        s.levels.insert(c[1].to_string(), level);
         return Some(LogEvent::Level { character: c[1].to_string(), class_name: c[2].to_string(), level });
+    }
+    if let Some(c) = PASSIVE_RE.captures(line) {
+        status.lock().unwrap().passives.push(crate::taken::Logged { id: c[2].to_string(), on: c.get(1).is_none() });
+        return Some(LogEvent::Passives);
+    }
+    if LOGIN_RE.is_match(line) {
+        let mut s = status.lock().unwrap();
+        s.passives.clear();
+        s.levels.clear();
+        return None;
     }
     let area = AREA_RE.captures(line).or_else(|| SCENE_RE.captures(line))?[1].trim().to_string();
     let mut s = status.lock().unwrap();
@@ -266,6 +293,14 @@ mod tests {
         assert!(matches!(ev("2026/12/21 10:00:03 123 abc [INFO Client 1] : You have entered Clearfell."), Some(LogEvent::Area(a)) if a == "Clearfell"));
         assert!(ev("2026/12/21 10:00:04 123 abc [INFO Client 1] : You have entered Clearfell.").is_none());
         assert_eq!(st.lock().unwrap().area_level, Some(23));
+        assert!(matches!(ev("2026/12/24 23:26:44 1 f [INFO Client 1] Successfully allocated passive skill id: ranged29_, name: Projectile Damage"), Some(LogEvent::Passives)));
+        assert!(matches!(ev("2026/12/24 23:26:45 1 f [INFO Client 1] Successfully unallocated passive skill id: crossbow16, name: Crossbow Reload Speed"), Some(LogEvent::Passives)));
+        assert!(ev("2026/12/24 23:26:46 1 f [INFO Client 1] #Someone: Successfully allocated passive skill id: x, name: y").is_none());
+        let got: Vec<_> = st.lock().unwrap().passives.iter().map(|p| (p.id.clone(), p.on)).collect();
+        assert_eq!(got, [("ranged29_".to_string(), true), ("crossbow16".to_string(), false)]);
+        assert_eq!(st.lock().unwrap().levels.get("AsTex"), Some(&33));
+        assert!(ev("2026/12/24 23:30:00 1 4 [INFO Client 1] Connected to fra.login.pathofexile2.com in 0ms.").is_none());
+        assert!(st.lock().unwrap().passives.is_empty() && st.lock().unwrap().levels.is_empty());
         assert_eq!(st.lock().unwrap().area_code.as_deref(), Some("G1_4"));
     }
 }

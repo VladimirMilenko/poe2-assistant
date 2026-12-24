@@ -266,14 +266,25 @@ impl AppState {
 }
 
 /// The character last synced from the PoE account (.cache/character.json).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoredCharacter {
     pub hash: String,
     pub at: i64,
     pub name: String,
     pub json: String,
+    /// passives and levels the game's log has and the account doesn't yet
+    #[serde(default, skip_serializing_if = "crate::taken::Ahead::is_empty")]
+    pub ahead: crate::taken::Ahead,
 }
+/// The character as it is now: the account's, with what the game's log has on top.
 pub fn stored_character() -> Option<StoredCharacter> {
+    account_character().map(|mut c| {
+        c.json = crate::taken::put_on(&c.json, &std::mem::take(&mut c.ahead));
+        c
+    })
+}
+/// The character as the account last gave it.
+pub fn account_character() -> Option<StoredCharacter> {
     std::fs::read_to_string(paths::state_dir().join("character.json")).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 pub fn store_character(c: &StoredCharacter) {

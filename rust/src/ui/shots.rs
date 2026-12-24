@@ -375,7 +375,7 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         let ch = if v["character"].is_object() { &mut v["character"] } else { &mut v };
         ch["level"] = serde_json::json!(level as i64);
         ch["name"] = serde_json::json!(name);
-        store_character(&crate::config::StoredCharacter { hash: format!("{name}{level}"), at: 0, name: name.into(), json: v.to_string() });
+        store_character(&crate::config::StoredCharacter { hash: format!("{name}{level}"), at: 0, name: name.into(), json: v.to_string(), ..Default::default() });
     };
     let event = |name: &str| Event::Character { changed: true, level: None, name: name.into() };
 
@@ -440,7 +440,7 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         if let Some(h) = ch["passives"]["hashes"].as_array_mut() {
             h.extend(nodes[..n].iter().map(|n| serde_json::json!(n)));
         }
-        store_character(&crate::config::StoredCharacter { hash: format!("points{n}"), at: 0, name: was.name.clone(), json: v.to_string() });
+        store_character(&crate::config::StoredCharacter { hash: format!("points{n}"), at: 0, name: was.name.clone(), json: v.to_string(), ..Default::default() });
         store.update(cx, |s, cx| s.on_event(event(&was.name), cx));
         let done = settle(store, 60, cx).await;
         let r = store.read_with(cx, |s, _| s.st.learn.get(s.track.as_deref()).map(|t| t.results.clone())).unwrap_or_default();
@@ -449,6 +449,40 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     store_character(&was);
     store.update(cx, |s, cx| s.on_event(event(&was.name), cx));
     let _ = settle(store, 60, cx).await;
+
+    // ── a passive taken in the game, which the account doesn't show yet ──
+    let links = crate::taken::Links::newest();
+    let ids: Vec<String> = nodes.iter().filter_map(|n| links.as_ref()?.name(*n)).collect();
+    if !ids.is_empty() && ids.len() == nodes.len() {
+        let svc = store.read_with(cx, |s, _| s.svc.clone());
+        let picked = svc.account.poe().character;
+        svc.account.set_poe(serde_json::json!({ "character": was.name }));
+        let left = store.read_with(cx, |s, _| s.request().key());
+        // (this PC's own log may be about the same character, further on)
+        let empty = || {
+            let mut s = svc.log.status.lock().unwrap();
+            s.passives.clear();
+            s.levels.clear();
+        };
+        empty();
+        for on in [true, false] {
+            svc.log.status.lock().unwrap().passives.extend(ids.iter().map(|id| crate::taken::Logged { id: id.clone(), on }));
+            let svc = svc.clone();
+            let _ = super::store::bg(move || svc.count_log()).recv_async().await;
+            wait(300, cx).await;
+            let done = settle(store, 60, cx).await;
+            let (has, same, fit) = store.read_with(cx, |s, _| {
+                let has = |a: &crate::model::Analysis| nodes.iter().filter(|n| a.you().details.node_ids.contains(n)).count();
+                (s.analysis.as_deref().map_or(0, has), s.request().key() == left, fits(s))
+            });
+            let what = format!("passives {} in the game's log count at once", if on { "taken" } else { "refunded" });
+            check(done && fit && same != on && has == if on { nodes.len() } else { 0 }, &format!("{what} ({has} of {} there, plan in: {done}, for this character: {fit}, as before: {same})", nodes.len()));
+        }
+        empty();
+        svc.account.set_poe(serde_json::json!({ "character": picked }));
+    } else {
+        check(false, "the passives of the plan by their names in the log");
+    }
 
     // ── a level-up, and an item checked while the plan for it is being worked out ──
     let kept = own.lines().map(|l| if l.starts_with("Physical Damage:") { "Physical Damage: 300-500".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n");

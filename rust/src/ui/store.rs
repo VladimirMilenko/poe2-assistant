@@ -1270,7 +1270,7 @@ impl Store {
                     if !changed {
                         // (another character may have been picked while this one was read)
                         if !s.unread() {
-                            s.toast("Nothing changed since the last update.", Tone::Gray, cx);
+                            s.toast("Nothing new yet. The game's servers are often behind: new gear and gems can take ten minutes to show up.", Tone::Gray, cx);
                         }
                         if s.analysis.is_none() {
                             s.analyze(cx);
