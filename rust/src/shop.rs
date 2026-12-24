@@ -32,6 +32,10 @@ pub struct Exact {
     pub icon: Option<String>,
     /// what that costs on top, in Exalted Orbs (one each for what has no known price)
     pub extra: f64,
+    /// would also be right for the finished build
+    pub fits: Option<crate::fits::Fit>,
+    /// it's first because of that: another one is a touch better now (`rank`)
+    pub tipped: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -121,7 +125,8 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
     let mut plan = ShopPlan { budget, ..Default::default() };
     // (the trade module paces requests by the limits the site reports, so this never trips a lockout)
     for s in slots.iter() {
-        let key = a.key.clone().unwrap_or_default();
+        // (this takes a minute: something else may have been calculated meanwhile)
+        let key = assistant.analyze(req)?.key.clone().unwrap_or_default();
         let mut worn = Default::default();
         let found = look(
             |listed| find(s, level, &ids, budget, league, PER_SLOT, listed),
@@ -279,6 +284,7 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
     if !v.kind.is_upgrade() || v.delta.value <= if yours > 0.0 { yours + 0.02 } else { 0.0 } {
         return None;
     }
+    let fits = assistant.fits(a, &raw, &v.slot);
     Some(Buy {
         slot: slot.to_string(),
         name: match (c.item.display_name(), l["item"]["baseType"].as_str()) {
@@ -303,6 +309,8 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         in_person,
         again: false,
         exact: Exact {
+            fits,
+            tipped: false,
             stats: crate::extras::api_item_stats(&l["item"]),
             call: crate::extras::api_item_name(&l["item"]),
             place: place(&l["listing"]["stash"]).filter(|_| !in_person),
@@ -385,9 +393,22 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
 fn worth_buying(b: &Buy, budget: f64) -> f64 {
     b.value * (1.0 - 0.25 * (b.total() / budget.max(1.0)).min(2.0))
 }
+/// What may be given up at most for one that also fits the finished build: less than what counts as an upgrade, and a tenth of the gain.
+const CLOSE: f64 = 0.015;
+fn close(best: &Buy, b: &Buy, budget: f64) -> bool {
+    let room = CLOSE.min(0.1 * best.value);
+    b.value >= best.value - room && worth_buying(b, budget) >= worth_buying(best, budget) - room && b.total() <= best.total() + 0.05 * budget.max(1.0)
+}
 /// The one to buy first, then those that have something over it, then the rest.
 pub fn rank(buys: &mut [Buy], budget: f64) {
+    buys.iter_mut().for_each(|b| b.exact.tipped = false);
     buys.sort_by(|x, y| worth_buying(y, budget).total_cmp(&worth_buying(x, budget)).then(x.total().total_cmp(&y.total())));
+    // (once, and against the best one: many small steps never add up)
+    let tip = buys.first().filter(|b| b.exact.fits.is_none()).and_then(|best| buys.iter().position(|b| b.exact.fits.is_some() && close(best, b, budget)));
+    if let Some(i) = tip {
+        buys[..=i].rotate_right(1);
+        buys[0].exact.tipped = true;
+    }
     if let [best, rest @ ..] = buys {
         rest.sort_by_key(|b| Against::of(best, b) == Against::Worse);
     }
@@ -432,6 +453,12 @@ fn apart(x: &Buy, y: &Buy) -> String {
 pub fn why_best(buys: &[Buy]) -> Option<String> {
     let (best, rest) = buys.split_first().filter(|x| !x.1.is_empty())?;
     let top = rest.iter().filter(|b| Against::of(best, b) == Against::Stronger).max_by(|x, y| x.value.total_cmp(&y.value));
+    if best.exact.tipped {
+        return Some(match top.filter(|t| t.value > best.value + CLOSE && t.total() > best.total() + 0.05) {
+            Some(t) => format!("Gives most of what the strongest one does, costs {}, and also fits your final build.", apart(best, t)),
+            None => "About as good as the strongest one, and it also fits your final build.".into(),
+        });
+    }
     Some(match top {
         Some(t) => format!("Gives most of what the strongest one does, and costs {}.", apart(best, t)),
         None if rest.iter().all(|b| b.total() > best.total() - 0.05) => "Makes you strongest overall, and costs the least.".into(),
@@ -441,6 +468,12 @@ pub fn why_best(buys: &[Buy]) -> Option<String> {
 /// What another offer has over the one to buy, and what it lacks.
 pub fn against(best: &Buy, b: &Buy) -> String {
     let dearer = b.total() > best.total() + 0.05;
+    // (the sentences below take for granted that the first one is worth the most now)
+    if best.exact.tipped && b.exact.fits.is_none() && !dearer && b.value > best.value - 0.005 {
+        let less = if b.total() < best.total() - 0.05 { format!(" and costs {}", apart(b, best)) } else { String::new() };
+        let how = if b.value > best.value + 0.005 { "A little stronger now" } else { "Just as good now" };
+        return format!("{how}{less}, but the first one also fits your final build.");
+    }
     match Against::of(best, b) {
         Against::Stronger => format!("Stronger overall, but costs {}.", apart(b, best)),
         Against::Cheaper => format!("Costs {}, but gives less overall.", apart(b, best)),
@@ -632,6 +665,35 @@ mod tests {
         // nothing to choose from
         assert_eq!(run(&[(3.0, 0.2, 9.0, 0.0)]).1, Vec::<String>::new());
         assert_eq!(why_best(&[]), None);
+    }
+    #[test]
+    fn the_final_build_only_decides_between_close_ones() {
+        // (price, gain, fits) → order by (price, gain), was one moved up, what is said
+        let run = |of: &[(f64, f64, bool)]| {
+            let mut v: Vec<Buy> = of.iter().map(|x| Buy { delta: crate::assess::Delta { value: x.1, ..Default::default() }, exact: Exact { fits: x.2.then_some(crate::fits::Fit::Kind), ..Default::default() }, ..buy("Belt", x.0, x.1) }).collect();
+            rank(&mut v, 10.0);
+            let once: Vec<(f64, f64)> = v.iter().map(|b| (b.price, b.value)).collect();
+            rank(&mut v, 10.0);
+            assert_eq!(once, v.iter().map(|b| (b.price, b.value)).collect::<Vec<_>>());
+            let said: Vec<String> = why_best(&v).into_iter().chain(v.iter().skip(1).map(|b| against(&v[0], b))).collect();
+            (once, v[0].exact.tipped, said)
+        };
+        let (order, tipped, said) = run(&[(2.0, 0.2, false), (2.0, 0.19, true)]);
+        assert_eq!((order[0].1, tipped), (0.19, true));
+        assert_eq!(said, ["About as good as the strongest one, and it also fits your final build.", "A little stronger now, but the first one also fits your final build."]);
+        // clearly worse, small gains, dearer: no
+        assert_eq!(run(&[(2.0, 0.2, false), (2.0, 0.17, true)]).0[0].1, 0.2);
+        assert_eq!(run(&[(2.0, 0.05, false), (2.0, 0.044, true)]).0[0].1, 0.05);
+        assert_eq!(run(&[(2.0, 0.05, false), (2.0, 0.046, true)]).0[0].1, 0.046);
+        assert!(!run(&[(2.0, 0.2, false), (3.0, 0.2, true)]).1);
+        let (order, _, said) = run(&[(2.0, 0.2, false), (2.4, 0.2, true)]);
+        assert_eq!((order[0].0, said[1].as_str()), (2.4, "Just as good now and costs 0.4 exalted less, but the first one also fits your final build."));
+        // step by step never goes past the best one
+        assert!(!run(&[(2.0, 0.2, false), (2.0, 0.188, false), (2.0, 0.176, true)]).1);
+        let (order, _, said) = run(&[(9.0, 0.5, false), (2.0, 0.47, false), (2.0, 0.46, true)]);
+        assert_eq!((order[0].1, said[0].as_str()), (0.46, "Gives most of what the strongest one does, costs 7 exalted less, and also fits your final build."));
+        // the best one fits anyway: nothing is moved
+        assert!(!run(&[(2.0, 0.2, true), (2.0, 0.19, true)]).1);
     }
     #[test]
     fn fills_budget_by_value_per_orb() {

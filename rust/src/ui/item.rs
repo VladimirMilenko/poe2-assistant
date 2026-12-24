@@ -341,6 +341,13 @@ impl MainView {
         // selling is the next thing to do with an item you leave (not with one somebody else sells)
         let listed = crate::extras::asking_price(&ch.raw).is_some();
         let sell = !listed && !a.wear && ch.price.is_none() && !ch.price_busy && can_price(ch, s);
+        let fits = ch.fits.and_then(|f| match (f, v.kind) {
+            (_, VerdictKind::CantUse) | (crate::fits::Fit::Kind, VerdictKind::Downgrade) => None,
+            // (the one you wear)
+            (crate::fits::Fit::Same, _) if s.analysis.as_ref().and_then(|a| a.you().details.items.get(&v.slot)).map_or(false, |w| w.summary.display_name() == name) => None,
+            (crate::fits::Fit::Same, k) if !k.is_upgrade() && !listed => Some("Your final build wears this one, so keep it for later."),
+            _ => Some(f.mark()),
+        });
         let first = col()
             .gap(px(S24))
             .child(
@@ -353,7 +360,8 @@ impl MainView {
                             .gap(px(S8))
                             .child(body(inks(&[(format!("{name}  "), INK), (format!("{base}{}", slot_name(&v.slot)), FAINT)])))
                             .child(hero(a.word, T_HERO, a.ink).ml(px(-3.)))
-                            .child(body(a.line).max_w(px(620.)).text_color(c(SOFT))),
+                            .child(body(a.line).max_w(px(620.)).text_color(c(SOFT)))
+                            .children(fits.map(small)),
                     )
                     .children(art.map(|p| art_tile(Some(p), slot_icon(&v.slot), 96.))),
             )

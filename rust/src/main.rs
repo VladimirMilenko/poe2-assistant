@@ -22,7 +22,9 @@ mod craft;
 mod craftplan;
 mod decline;
 mod filter;
+mod fits;
 mod journey;
+mod lean;
 mod learn;
 mod logfile;
 mod trade;
@@ -173,6 +175,11 @@ mod selftest {
         println!("campaign rewards seen on the character: {:?}", crate::journey::inferred(&a));
         if let Some(p) = &a.plan {
             println!("plan: {} ({} nodes)", p.name, p.details.node_ids.len());
+            println!("balance: {:?} from the build, tankiness counts {}. {}", crate::lean::weight(&p.details), crate::combat::tank_weight(), crate::lean::says(Some(&a)));
+            // (what it wears itself has to fit)
+            let fit = |i: &std::collections::BTreeMap<String, crate::model::DetailItem>| i.iter().map(|(slot, x)| format!("{slot} {:?}", s.assistant.fits(&a, &x.raw, slot))).collect::<Vec<_>>().join(", ");
+            println!("fits the final build, its own: {}", fit(&p.details.items));
+            println!("fits the final build, yours: {}", a.you.as_ref().map(|y| fit(&y.details.items)).unwrap_or_default());
         }
         if let Some(i) = &a.items {
             println!("item layer: {} slots, archetype {}, elements {:?}", i.slots.len(), i.archetype, i.elements);
@@ -334,7 +341,7 @@ mod selftest {
                             Ok(f) => {
                                 println!("slot {slot} round {round} ({} ms): {} listed, {} tried, {} upgrades", t.elapsed().as_millis(), f.total, f.tried, f.buys.len());
                                 for b in f.buys.iter().take(6) {
-                                    println!("  {:>5} ex  {} — {}  {}", b.price, b.name, b.impact, b.exact.done.as_deref().unwrap_or(""));
+                                    println!("  {:>5} ex  {} — {}  {} fits {:?} tipped {}", b.price, b.name, b.impact, b.exact.done.as_deref().unwrap_or(""), b.exact.fits, b.exact.tipped);
                                     println!("           takes {:?}, picture {:?}", b.exact.takes, b.exact.icon.as_deref().map(|u| u.len()));
                                     println!("        {} [{}]", b.exact.place.as_deref().unwrap_or("no place"), b.exact.stats.join(", "));
                                 }

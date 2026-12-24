@@ -172,7 +172,7 @@ fn at(table: &[f64; 22], level: u32) -> f64 {
 const FEW: [f64; 2] = [4.0, 6.0];
 const FEW_HARDCORE: [f64; 2] = [6.0, 9.0];
 fn few() -> [f64; 2] {
-    if tank_weight() > 1.0 { FEW_HARDCORE } else { FEW }
+    if crate::combat::hardcore() { FEW_HARDCORE } else { FEW }
 }
 /// (hits survived, type, biggest hit of it) for your weakest type. A type without a number can't kill you; without any number there's
 /// nothing to say. Chaos counts for less, as in Path of Building: monsters do less of it.
@@ -389,7 +389,7 @@ fn steps_hold(p: &BrainPlan, check: &mut dyn FnMut(bool, &str)) {
         before = &s.after;
     }
     // (in hardcore surviving is worth that)
-    check(dps_of(&p.full) >= 0.9 * dps_of(&p.now) || tank_weight() > 1.0, "the plan ends with less damage than now");
+    check(dps_of(&p.full) >= 0.9 * dps_of(&p.now) || crate::combat::hardcore(), "the plan ends with less damage than now");
 }
 fn say(both: &Outcomes, now: &Stats) -> String {
     let one = |o: &Outcome| format!("{} / {} / {} fire, cold, lightning, {:.0} damage, {:.0} tankiness", o.resist[0], o.resist[1], o.resist[2], o.damage, o.tanky);

@@ -71,6 +71,8 @@ pub struct Check {
     pub sale: crate::sale::Sale,
     /// it and what you wear, with their sockets filled
     pub finish: Option<crate::assistant::Finish>,
+    /// would also be right for the finished build
+    pub fits: Option<crate::fits::Fit>,
 }
 
 /// One item of a batch check (pasted items, the backpack, or kept items re-checked after a level-up).
@@ -335,7 +337,7 @@ impl Store {
         })
         .detach();
         s.check_app_update(false, cx);
-        crate::combat::set_hardcore(s.st.hardcore.unwrap_or(false));
+        crate::combat::set_play(s.play());
         #[cfg(debug_assertions)]
         if let Ok(t) = std::env::var("POE2_TOAST") {
             s.toast(t, Tone::Red, cx); // debug builds: preview a notification
@@ -548,6 +550,7 @@ impl Store {
             combat: CombatReq { mode: self.st.combat_mode.clone(), overrides: self.st.combat_overrides.clone() },
             boss: self.boss_aim().map(|b| b.fight()),
             maps: self.maps_now(),
+            play: self.play(),
         }
     }
 
@@ -687,11 +690,9 @@ impl Store {
                         s.refresh_filter(false, cx);
                         s.refresh_art(cx);
                         s.load_misc(cx);
-                        let hc_before = crate::combat::tank_weight() > 1.0;
                         s.league_name = s.league();
-                        if s.hc_mode() != hc_before {
+                        if s.play() != crate::combat::play() {
                             // the league says hardcore (or not): re-score everything with the right tankiness weight
-                            crate::combat::set_hardcore(s.hc_mode());
                             s.rescore(cx);
                         }
                         // the plan needs the league (no "buy" steps without trading); another analysis brings its own plan
@@ -924,9 +925,10 @@ impl Store {
                             }
                         }
                         let craft = v.as_ref().map(|v| s.svc.assistant.drop_craft(&raw, a.level(), &v.slot, v.kind.is_upgrade() || v.kind == crate::assess::VerdictKind::KeepForLater)).unwrap_or_default();
+                        let fits = v.as_ref().filter(|_| flask.is_none()).and_then(|v| s.svc.assistant.fits(&a, &raw, &v.slot));
                         let new = s.analysis.as_ref().map_or(true, |x| x.key != a.key);
                         // (the other way was taken meanwhile: what's on screen is the newer one)
-                        if req.maps == s.maps_now() {
+                        if req.maps == s.maps_now() && req.play == s.play() {
                             s.adopt(a, req, cx);
                             if new && !s.busy {
                                 s.think(cx); // the running plan, if any, was for the analysis before
@@ -938,7 +940,7 @@ impl Store {
                             s.flash_at = Some(Instant::now());
                         }
                         let sale = s.sale_of(&raw);
-                        s.check = Some(Check { sale, finish, raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
+                        s.check = Some(Check { fits, sale, finish, raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
                         s.path_art(cx);
                         s.st.save();
                     }
@@ -1886,7 +1888,7 @@ impl Store {
     }
     /// Re-run the analysis from scratch (play mode changed: values are scored differently).
     pub fn rescore(&mut self, cx: &mut Context<Self>) {
-        crate::combat::set_hardcore(self.hc_mode());
+        crate::combat::set_play(self.play());
         *self.svc.assistant.last.lock().unwrap() = None;
         self.shop = None;
         self.slot_finds.clear();
@@ -1945,6 +1947,17 @@ impl Store {
     /// Hardcore: one death ends the character — tankiness counts for more everywhere.
     pub fn hc_mode(&self) -> bool {
         self.st.hardcore.unwrap_or_else(|| self.league_name.as_deref().map_or(false, |l| l.contains("Hardcore") || l.starts_with("HC")))
+    }
+    /// What decides how much staying alive counts.
+    pub fn play(&self) -> crate::combat::Play {
+        crate::combat::Play { hardcore: self.hc_mode(), balance: self.st.balance }
+    }
+    pub fn set_balance(&mut self, b: crate::combat::Balance, cx: &mut Context<Self>) {
+        if self.st.balance != b {
+            self.st.balance = b;
+            self.save(cx);
+            self.rescore(cx);
+        }
     }
     pub fn league(&self) -> Option<String> {
         if self.st.use_account { self.synced() } else { config::stored_character() }

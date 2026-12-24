@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use crate::model::ExtraItem;
 
-fn slot_map(id: &str) -> Option<&'static str> {
+pub(crate) fn slot_map(id: &str) -> Option<&'static str> {
     Some(match id {
         "Weapon1" => "Weapon 1",
         "Offhand1" => "Weapon 2",

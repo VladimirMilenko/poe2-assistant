@@ -228,6 +228,9 @@ pub struct Request {
     /// in maps: what to be ready for, and whether resistances come first
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "crate::maps::in_request")]
     pub maps: Option<crate::maps::Maps>,
+    /// scored for this way to play: an answer for another one is of no use
+    #[serde(skip_serializing_if = "crate::combat::Play::is_default")]
+    pub play: crate::combat::Play,
 }
 impl Request {
     pub fn key(&self) -> String {
@@ -236,9 +239,9 @@ impl Request {
         h.update(serde_json::to_string(self).unwrap_or_default());
         hex::encode(&h.finalize()[..8])
     }
-    /// The key of what PoB has to load for it: what maps ask for changes the advice, not the character.
+    /// The key of what PoB has to load for it: what maps ask for and what counts for you change the advice, not the character.
     fn loads(&self) -> String {
-        Request { maps: None, ..self.clone() }.key()
+        Request { maps: None, play: Default::default(), ..self.clone() }.key()
     }
     pub fn is_empty(&self) -> bool {
         self.plan.trim().is_empty() && self.character.trim().is_empty() && self.character_json.is_none()
@@ -507,6 +510,11 @@ impl Assistant {
         Ok(t)
     }
 
+    /// See `fits` (text only: nothing is asked of Path of Building).
+    pub fn fits(&self, a: &Analysis, raw: &str, slot: &str) -> Option<crate::fits::Fit> {
+        let gd = self.gd.read().unwrap().clone()?;
+        crate::fits::of(a, raw, slot, &gd)
+    }
     /// Craft / vendor advice for a dropped item (needs game data).
     pub fn drop_craft(&self, raw: &str, level: f64, slot: &str, worth_it: bool) -> Vec<String> {
         let Some(gd) = self.gd.read().unwrap().clone() else { return vec![] };
@@ -645,6 +653,7 @@ impl Assistant {
         let pob = &*self.pob;
         // from here on PoB holds something else, also when this fails halfway
         *self.held.lock().unwrap() = None;
+        let scored = crate::combat::play_no();
         pob.start()?;
         let run = pob.run_id();
         let plan_src = detect_source(&p.plan);
@@ -686,6 +695,8 @@ impl Assistant {
         }
 
         // ── combat: what your build does to enemies → realistic fight conditions for every calculation ──
+        // (nothing has been scored yet. Without a build, or with one for another class, both count as usual)
+        crate::combat::follow(crate::lean::of_plan(out.plan.as_ref(), &you_st.class_name));
         let c0: CombatProfile = pob.call("combat", json!({}))?;
         let preset = preset_for(&c0, &mode, overrides);
         let mut values = preset.values.clone();
@@ -753,7 +764,8 @@ impl Assistant {
         out.at = chrono::Utc::now().timestamp_millis();
         let out = Arc::new(out);
         *self.held.lock().unwrap() = Some(Held { who: p.loads(), made: vec![out.clone()], run });
-        *self.last.lock().unwrap() = Some(out.clone());
+        // (what counts was changed on the way: one half is scored like this, the other like that, so nobody gets it again)
+        *self.last.lock().unwrap() = Some(out.clone()).filter(|_| crate::combat::play_no() == scored);
         Ok(out)
     }
 
@@ -966,5 +978,11 @@ mod tests {
         assert_eq!(me.owner().0, req("Ann", "Mercenary", 36, "other").owner().0);
         assert_ne!(me.owner(), req("Ann", "Mercenary", 36, "other").owner());
         assert_ne!(me.owner(), Request { plan: "build".into(), ..Default::default() }.owner());
+        // another way to play is another answer, for the same character
+        use crate::combat::{Balance, Play};
+        let safer = Request { play: Play { balance: Balance::Safer, ..Default::default() }, ..me.clone() };
+        let hard = Request { play: Play { hardcore: true, ..Default::default() }, ..me.clone() };
+        assert!(safer.key() != me.key() && hard.key() != me.key() && safer.key() != hard.key() && safer.owner() == me.owner() && safer.loads() == me.loads());
+        assert!(!serde_json::to_string(&me).unwrap().contains("\"play\""));
     }
 }

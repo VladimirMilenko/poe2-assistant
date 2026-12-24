@@ -152,6 +152,8 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                     takes: if price == 6.0 { vec![("Artificer's Orb".into(), 2.0), ("Greater Storm Rune".into(), 2.0)] } else { vec![] },
                     icon: None,
                     extra: if price == 6.0 { 3.5 } else { 0.0 },
+                    fits: (price == 6.0 || price == 8.0).then_some(crate::fits::Fit::Kind),
+                    tipped: false,
                 },
             };
             // as with a trade site session: one to travel to, one that others want too, one to write to
@@ -474,6 +476,25 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     check(store.read_with(cx, |s, _| s.boss_aim().is_none() && s.boss_shown().map_or(false, |b| b.name.starts_with("Viper"))), "past the boss: the switch goes off");
     let done = settle(store, 60, cx).await;
     check(done && store.read_with(cx, |s, _| fits(s) && s.brain.as_ref().map_or(false, |p| p.boss.is_none())), "and the plan is the normal one again");
+
+    // ── what counts: damage or staying alive ──
+    use crate::combat::{play, tank_weight, Balance};
+    // (each slot's best rare and what it's worth)
+    let worth = |s: &Store| s.analysis.as_ref().and_then(|a| a.items.as_ref().map(|i| i.slots.values().map(|x| format!("{} {:.4}", x.slot, x.priority)).collect::<Vec<_>>().join(", ")));
+    let even = store.read_with(cx, |s, _| worth(s));
+    store.update(cx, |s, cx| s.set_balance(Balance::Safer, cx));
+    let done = settle(store, 60, cx).await;
+    let safer = store.read_with(cx, |s, _| worth(s));
+    check(done && safer != even && tank_weight() == 1.2 && store.read_with(cx, |s, _| fits(s) && s.play() == play()), "staying alive counts more: everything is worked out again");
+    // changed twice while it's being worked out
+    store.update(cx, |s, cx| s.set_balance(Balance::Damage, cx));
+    wait(900, cx).await;
+    store.update(cx, |s, cx| s.set_balance(Balance::Safer, cx));
+    wait(300, cx).await;
+    store.update(cx, |s, cx| s.set_balance(Balance::Build, cx));
+    let done = settle(store, 60, cx).await;
+    let back = store.read_with(cx, |s, _| worth(s));
+    check(done && back == even && store.read_with(cx, |s, _| fits(s) && s.play() == play()), "back and forth in the middle of it: the numbers are the first ones again");
 
     // ── another character ──
     let other = "Someone else";

@@ -4,6 +4,7 @@
 //!  - stat probes: what a typical roll of each stat does for YOU (PoB recalculation), used for priorities and item weights
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 use crate::engine::{res_vector, templ, GameData};
 use crate::model::{Capabilities, CombatProfile, Probes, Situation, Stats};
@@ -46,14 +47,41 @@ pub fn ms_of(s: &Stats) -> f64 {
         1.0
     }
 }
-/// How much tankiness counts against damage: 0.8 normally, 1.6 in hardcore (one death ends the character).
-static TANK_WEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(80);
-pub fn tank_weight() -> f64 {
-    TANK_WEIGHT.load(std::sync::atomic::Ordering::Relaxed) as f64 / 100.0
+/// What counts more, damage or staying alive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Balance { #[default] Build, Damage, Even, Safer }
+/// How you play, as far as it decides what an item is worth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Play { pub hardcore: bool, pub balance: Balance }
+impl Play { pub fn is_default(&self) -> bool { *self == Play::default() } }
+
+/// How much tankiness counts against damage. 0.8 is the middle; in hardcore it counts double (one death ends the character).
+fn weight_of(p: Play, build: f64) -> f64 {
+    (match p.balance { Balance::Build => build, Balance::Damage => 0.5, Balance::Even => 0.8, Balance::Safer => 1.2 }) * if p.hardcore { 2.0 } else { 1.0 }
 }
-pub fn set_hardcore(on: bool) {
-    TANK_WEIGHT.store(if on { 160 } else { 80 }, std::sync::atomic::Ordering::Relaxed);
+static HARDCORE: AtomicBool = AtomicBool::new(false);
+static BALANCE: AtomicU8 = AtomicU8::new(0);
+/// what the build you follow asks for, in percent (`lean`)
+static BUILD: AtomicU32 = AtomicU32::new(80);
+pub fn play() -> Play {
+    Play { hardcore: hardcore(), balance: match BALANCE.load(Relaxed) { 1 => Balance::Damage, 2 => Balance::Even, 3 => Balance::Safer, _ => Balance::Build } }
 }
+/// how often that was changed
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+pub fn play_no() -> u32 { CHANGES.load(Relaxed) }
+pub fn set_play(p: Play) {
+    if p != play() {
+        set_hardcore(p.hardcore);
+        BALANCE.store(p.balance as u8, Relaxed);
+        CHANGES.fetch_add(1, Relaxed);
+    }
+}
+pub fn hardcore() -> bool { HARDCORE.load(Relaxed) }
+pub fn set_hardcore(on: bool) { HARDCORE.store(on, Relaxed); }
+/// The build that's followed from now on. None: nothing to go by.
+pub fn follow(build: Option<f64>) { BUILD.store((build.unwrap_or(0.8) * 100.0).round() as u32, Relaxed); }
+pub fn tank_weight() -> f64 { weight_of(play(), BUILD.load(Relaxed) as f64 / 100.0) }
 /// value of a change = ln(DPS ratio) + w·ln(EHP ratio) + 1.5·Δmovement speed (≈ % gain, scale-free; w = tank_weight)
 pub fn value_of(after: &Stats, before: &Stats) -> f64 {
     ((dps_of(after) + 1.0) / (dps_of(before) + 1.0)).ln() + tank_weight() * ((ehp_of(after) + 1.0) / (ehp_of(before) + 1.0)).ln() + 1.5 * (ms_of(after) - ms_of(before))
@@ -272,4 +300,17 @@ pub fn probe_weights(lines: &[String], res: &Probes, gd: Option<&GameData>, leve
     }
     let max = unit.values().copied().fold(1e-6, f64::max);
     unit.into_iter().map(|(k, v)| (k, (10.0 * v / max).min(10.0))).collect()
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::{weight_of, Balance, Play};
+    #[test]
+    fn hardcore_doubles_whatever_was_picked() {
+        let w = |hardcore, balance, build| weight_of(Play { hardcore, balance }, build);
+        for (b, soft) in [(Balance::Build, 0.65), (Balance::Damage, 0.5), (Balance::Even, 0.8), (Balance::Safer, 1.2)] {
+            assert_eq!((w(false, b, 0.65), w(true, b, 0.65)), (soft, soft * 2.0));
+        }
+        assert_eq!(weight_of(Play::default(), 0.8), 0.8);
+    }
 }

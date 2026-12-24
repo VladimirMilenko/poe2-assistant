@@ -9,6 +9,7 @@ use super::store::Store;
 use super::tabs::{action_row, on, switch_row};
 use super::view::{ago, MainView};
 use super::*;
+use crate::combat::Balance;
 use crate::assess::Tone;
 
 /// A text field with its button. The field takes the room there is; both are as high as the library draws a field.
@@ -208,7 +209,7 @@ impl MainView {
             _ => "Lights up what your build wants on the ground.".into(),
         };
         v.push(self.fold("loot-filter", "Loot filter", Some(about.into()), Some(small(if f.enabled { "On" } else { "Off" })), || self.filter_part(s, store).into_any_element(), me).into_any_element());
-        v.push(self.fold("play-mode", "How you play", Some("Trading or solo self-found, and what a death costs.".into()), Some(small(format!("{}, {}", if s.ssf_mode() { "Solo" } else { "Trading" }, if s.hc_mode() { "hardcore" } else { "softcore" }))), || self.mode_part(s, store).into_any_element(), me).into_any_element());
+        v.push(self.fold("play-mode", "How you play", Some("Trading or solo self-found, what a death costs, and damage or staying alive.".into()), Some(small(format!("{}, {}{}", if s.ssf_mode() { "Solo" } else { "Trading" }, if s.hc_mode() { "hardcore" } else { "softcore" }, match s.st.balance { Balance::Build => "", Balance::Damage => ", more damage", Balance::Even => ", balanced", Balance::Safer => ", safer" }))), || self.mode_part(s, store).into_any_element(), me).into_any_element());
         v
     }
 
@@ -256,7 +257,7 @@ impl MainView {
             let ctl = segmented(id, &[(None, "By league"), (Some(false), names[0]), (Some(true), names[1])], &cur, move |v: &Option<bool>, _, cx| st2.update(cx, |s, cx| set(s, *v, cx)));
             row().flex_wrap().gap_x(px(S16)).gap_y(px(S8)).child(body(what).w(px(96.)).flex_none()).child(ctl)
         };
-        inside(format!("Your league{league} decides unless you pick. Solo self-found hides everything about trading. Hardcore makes staying alive count twice as much in every recommendation."))
+        inside(format!("Your league{league} decides unless you pick. Solo self-found hides everything about trading. Hardcore makes staying alive count twice as much, whatever you pick below."))
             .child(choice("pm-ssf", "Trading", ["Trade", "Solo self-found"], ssf, |s, v, cx| {
                 let hc = s.st.hardcore;
                 s.set_play_mode(v, hc, cx)
@@ -265,6 +266,18 @@ impl MainView {
                 let ssf = s.st.ssf;
                 s.set_play_mode(ssf, v, cx)
             }))
+            .child({
+                let st2 = store.clone();
+                let of = [(Balance::Build, "By build"), (Balance::Damage, "More damage"), (Balance::Even, "Balanced"), (Balance::Safer, "Safer")];
+                let ctl = segmented("pm-balance", &of, &s.st.balance, move |v: &Balance, _, cx| {
+                    let v = *v;
+                    st2.update(cx, |s, cx| s.set_balance(v, cx))
+                });
+                col()
+                    .gap(px(S4))
+                    .child(row().flex_wrap().gap_x(px(S16)).gap_y(px(S8)).child(body("What counts").w(px(96.)).flex_none()).child(ctl))
+                    .when(s.st.balance == Balance::Build, |d| d.child(small(crate::lean::says(s.analysis.as_deref()))))
+            })
     }
 
     /// Things you can add: the coach, trading in one click, several setups.

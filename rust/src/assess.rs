@@ -1,5 +1,5 @@
 //! Turns Path of Building numbers into verdicts and ranked advice, in plain words a casual player can act on.
-//! "value" of a change = 1.0·ln(DPS ratio) + 0.8·ln(EHP ratio) + 1.5·Δmovement speed  (≈ % gain, scale-free)
+//! "value" of a change = 1.0·ln(DPS ratio) + tank_weight·ln(EHP ratio) + 1.5·Δmovement speed  (≈ % gain, scale-free)
 use crate::combat::{dps_of, ehp_of, ms_of};
 use crate::model::*;
 

@@ -102,6 +102,9 @@ pub struct AppState {
     /// solo self-found / hardcore: None = from the league name
     pub ssf: Option<bool>,
     pub hardcore: Option<bool>,
+    /// damage against staying alive: by the build you follow unless you pick
+    #[serde(deserialize_with = "crate::learn::lenient")]
+    pub balance: crate::combat::Balance,
     /// chime + flash on the overlay when a copied item is an upgrade
     pub upgrade_alert: bool,
     /// advice you turned down and how earlier advice turned out, per character and build
@@ -187,6 +190,7 @@ impl Default for AppState {
             shop_budget: 10.0,
             ssf: None,
             hardcore: None,
+            balance: Default::default(),
             upgrade_alert: true,
             learn: Default::default(),
             bosses: BTreeMap::new(),
@@ -291,6 +295,10 @@ mod tests {
         // one odd part doesn't take the rest with it
         std::fs::write(&file, r#"{"planLabel":"Mine","bosses":{"Ann":7}}"#).unwrap();
         assert_eq!(AppState::load_from(&dir), st);
+        std::fs::write(&file, r#"{"planLabel":"Mine","balance":"odd"}"#).unwrap();
+        assert_eq!(AppState::load_from(&dir), st);
+        std::fs::write(&file, r#"{"planLabel":"Mine","balance":"safer"}"#).unwrap();
+        assert_eq!(AppState::load_from(&dir), AppState { balance: crate::combat::Balance::Safer, ..st });
         assert!(!dir.join("app-state.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
