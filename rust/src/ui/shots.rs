@@ -148,8 +148,10 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                     stats: ["Adds 21 to 34 Fire Damage", "Adds 3 to 61 Lightning Damage", "78% increased Physical Damage", "14% increased Attack Speed", "+18 to Dexterity"].map(String::from).to_vec(),
                     call: name.split(',').next().unwrap_or_default().into(),
                     place: Some("in the tab \u{201c}For Sale\u{201d}, column 5, row 4".into()),
-                    done: (price == 6.0).then(|| "That's with a Greater Storm Rune, which adds about 1 exalted. As it's sold: damage +41%, tankiness -2%.".into()),
-                    extra: 0.0,
+                    done: (price == 6.0).then(|| "The gain counts with all of that done. As it's sold: damage +41%, tankiness -2%.".into()),
+                    takes: if price == 6.0 { vec![("Artificer's Orb".into(), 2.0), ("Greater Storm Rune".into(), 2.0)] } else { vec![] },
+                    icon: None,
+                    extra: if price == 6.0 { 3.5 } else { 0.0 },
                 },
             };
             // as with a trade site session: one to travel to, one that others want too, one to write to

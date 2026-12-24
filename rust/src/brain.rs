@@ -115,6 +115,10 @@ pub struct Way {
     pub gain: Option<Delta>,
     /// Exalted Orbs, when known
     pub price: Option<f64>,
+    /// the orbs, runes and essences it uses, in order, with how many of each
+    pub takes: Vec<(String, f64)>,
+    /// what they go on: the item you wear, or the base to get in white
+    pub on: String,
 }
 
 /// Advice you turned down: a step id, or a finer name for what it was about ("gear-Weapon 1", "unique-<name>", …).

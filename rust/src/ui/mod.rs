@@ -9,6 +9,7 @@ mod kit;
 mod learn;
 mod numbers;
 mod overlay;
+mod path;
 mod setup;
 #[cfg(feature = "shots")]
 mod shots;

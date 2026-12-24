@@ -409,6 +409,7 @@ impl Store {
         if self.request().owner() == *owner {
             self.slot_finds.insert(slot, r);
             self.offers_into_plan();
+            self.path_art(cx);
         }
         cx.notify();
     }
@@ -795,6 +796,7 @@ impl Store {
                             s.refresh_filter(false, cx);
                         }
                         s.offers_into_plan();
+                        s.path_art(cx);
                         s.ways.asked = Some(ctx);
                         s.think_of_other(cx);
                     }
@@ -937,6 +939,7 @@ impl Store {
                         }
                         let sale = s.sale_of(&raw);
                         s.check = Some(Check { sale, finish, raw, compare: c, verdict: v, ai: None, ai_busy: false, at: Instant::now(), from_game, flask, craft, price: None, price_busy: false });
+                        s.path_art(cx);
                         s.st.save();
                     }
                     Ok(Err(e)) => {
@@ -1036,6 +1039,9 @@ impl Store {
         let idx = crate::art::character_index();
         let urls: Vec<String> = idx.values().filter(|u| crate::art::cached(u).is_none()).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         self.art_idx = Arc::new(idx);
+        self.fetch_art(urls, cx);
+    }
+    fn fetch_art(&self, urls: Vec<String>, cx: &mut Context<Self>) {
         if urls.is_empty() {
             return;
         }
@@ -1052,7 +1058,29 @@ impl Store {
 
     /// Cached picture for an item or gem, by any of its names.
     pub fn art_for(&self, names: &[&str]) -> Option<std::path::PathBuf> {
-        names.iter().filter(|n| !n.is_empty()).find_map(|n| self.art_idx.get(&n.to_lowercase())).and_then(|u| crate::art::cached(u))
+        names.iter().filter(|n| !n.is_empty()).find_map(|n| self.art_idx.get(&n.to_lowercase())).and_then(|u| crate::art::cached(u)).or_else(|| {
+            let p = self.prices()?;
+            names.iter().find_map(|n| p.art.get(&n.to_lowercase())).and_then(|u| crate::art::cached(u))
+        })
+    }
+    /// What orbs, runes and essences cost in your league, when that's known.
+    pub fn prices(&self) -> Option<Arc<crate::prices::Prices>> {
+        self.league_name.as_deref().and_then(crate::prices::known)
+    }
+    /// Get the pictures of what the plan, the offers and the checked item take (path.rs).
+    fn path_art(&mut self, cx: &mut Context<Self>) {
+        if offline() {
+            return;
+        }
+        let offers: Vec<&crate::shop::Buy> = self.slot_finds.values().flatten().flat_map(|f| f.buys.iter().take(6)).chain(self.shop.iter().flatten().flat_map(|p| &p.best)).collect();
+        let mut names: Vec<&String> = self.brain.iter().flat_map(|p| &p.steps).flat_map(|x| &x.ways).flat_map(|w| &w.takes).map(|t| &t.0).collect();
+        names.extend(offers.iter().flat_map(|b| &b.exact.takes).map(|t| &t.0));
+        names.extend(self.check.iter().filter_map(|x| x.finish.as_ref()?.item.as_ref()).flat_map(|f| &f.takes).map(|t| &t.0));
+        let prices = self.prices();
+        let mut urls: Vec<String> = names.into_iter().filter_map(|n| prices.as_ref()?.art.get(&n.to_lowercase()).cloned()).chain(offers.iter().filter_map(|b| b.exact.icon.clone())).filter(|u| crate::art::cached(u).is_none()).collect();
+        urls.sort_unstable();
+        urls.dedup();
+        self.fetch_art(urls, cx);
     }
 
     /// Decode passive icons for notables, keystones and jewel sockets (first time: a second or two, then cached PNGs).
@@ -1852,6 +1880,7 @@ impl Store {
                 self.toast(format!("The search stopped early. {e}"), Tone::Orange, cx);
             }
             (self.shop, self.shop_key) = (Some(r), key);
+            self.path_art(cx);
         }
         cx.notify();
     }

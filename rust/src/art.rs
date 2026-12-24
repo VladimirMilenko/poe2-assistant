@@ -74,8 +74,9 @@ pub fn prefetch(urls: Vec<String>) -> usize {
             let r = ureq::get(&u).set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(15)).call()?;
             let mut b = vec![];
             std::io::Read::read_to_end(&mut r.into_reader().take(4 << 20), &mut b)?;
-            if b.len() < 8 || &b[1..4] != b"PNG" {
-                bail!("not a png");
+            // (kept under the same name either way: what a picture is, is read from its first bytes)
+            if b.len() < 12 || (&b[1..4] != b"PNG" && &b[8..12] != b"WEBP") {
+                bail!("not a picture");
             }
             let tmp = url_file(&u).with_extension("part");
             std::fs::write(&tmp, &b)?;

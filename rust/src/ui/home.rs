@@ -36,6 +36,8 @@ struct Todo {
     nodes: Vec<i64>,
     /// ways to get the item, and whether there's one in the slot now
     ways: Vec<crate::brain::Way>,
+    /// the craft this step itself is about
+    craft: Option<crate::brain::Way>,
     worn: bool,
     /// it asks for a rare that isn't there yet
     rare: bool,
@@ -86,6 +88,7 @@ impl Todo {
             nodes: super::tree::step_nodes(a, s),
             // (a craft on what you wear is described by the step itself)
             ways: s.ways.iter().skip(usize::from(on_worn)).cloned().collect(),
+            craft: s.ways.first().filter(|_| on_worn).cloned(),
             worn: crate::craftplan::has_item(s),
             rare,
         }
@@ -99,7 +102,7 @@ impl Todo {
         }
         let now = (a.id == "res").then(|| format!("{}%, aim for 75%", lowest_res(an).round()));
         let gives = a.impact.as_ref().map(|d| tip_promise(&a.id, d));
-        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gives, now, takes: None, tab: a.tab, slot, nodes: vec![], ways: vec![], worn: false, rare: false }
+        Todo { id: a.id.clone(), title: sentences(&a.title), why, how, in_order: false, note: None, gives, now, takes: None, tab: a.tab, slot, nodes: vec![], ways: vec![], craft: None, worn: false, rare: false }
     }
     /// "Show me on the tree"
     fn go_label(&self) -> &'static str {
@@ -400,6 +403,7 @@ impl MainView {
         let what = (!how.is_empty() || t.note.is_some()).then(|| col().when(!how.is_empty(), |d| d.child(how_lines(&how, t.in_order))).children(t.note.clone().map(|n| small(n).max_w(px(620.)))));
         col()
             .gap(px(S16))
+            .children(t.craft.as_ref().and_then(|w| super::path::of_way(s, w, t.slot.as_deref().unwrap_or(""))))
             .children(what)
             .children(ways.about)
             .child(row().flex_wrap().justify_between().gap_x(px(S24)).child(row().flex_wrap().gap_x(px(S16)).gap_y(px(S4)).children(acts)).children(no))

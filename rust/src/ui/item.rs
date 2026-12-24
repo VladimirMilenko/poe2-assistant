@@ -186,6 +186,7 @@ pub fn card_item(ch: &Check, s: &Store) -> Div {
             d.child(div().flex().flex_row().flex_wrap().gap_x(px(S16)).min_w_0().text_size(px(17.)).line_height(px(24.)).font_features(tabular()).children(nums.into_iter().map(|(n, what, up)| div().flex_none().text_color(c(if up { GOOD } else { SOFT })).child(format!("{n} {what}")))))
         })
         .child(small(a.line))
+        .children(super::path::of_check(s, ch).filter(|_| v.once.is_some()))
         .children(cautions(ch, v, s, a.wear).into_iter().map(|t| caution(Tone::Orange, fact(t))))
 }
 /// No answer: which item, and why.
@@ -351,6 +352,7 @@ impl MainView {
                     )
                     .children(art.map(|p| art_tile(Some(p), slot_icon(&v.slot), 96.))),
             )
+            .children(super::path::of_check(s, ch).filter(|_| v.once.is_some()))
             .when(!nums.is_empty(), |d| d.child(figures(nums.into_iter().map(|(n, what, up)| figure(n, what, if up { GOOD } else { SOFT })))))
             .when(!warn.is_empty(), |d| d.child(col().gap(px(S8)).children(warn.into_iter().map(|t| note(Tone::Orange, t)))))
             .when(sell, |d| d.child(row().child(primary("price", "See what it sells for").on_click(on(store, |s, cx| s.price_check(cx))))));
@@ -375,6 +377,7 @@ impl MainView {
             };
             f.item.iter().for_each(|x| line("With".into(), x));
             f.worn.iter().for_each(|x| line("What you wear, with".into(), x));
+            rest.extend(super::path::of_check(s, ch));
         }
         for (slot, alt) in &v.alternatives {
             rest.push(row().flex_wrap().gap_x(px(S12)).gap_y(px(0.)).child(fact(format!("As your {} instead:", slot_name(slot)))).child(slim(gain_or(alt, true, "no real change"))));

@@ -929,7 +929,7 @@ mod tests {
         use crate::assistant::Finish;
         let at = |dps: f64| st(&[("CombinedDPS", dps), ("TotalEHP", 100.0)]);
         let a = Analysis { you: Some(Default::default()), ..Default::default() };
-        let done = |dps: Option<f64>| dps.map(|d| crate::craftplan::Finished { with: vec!["a Storm Rune".into()], takes: vec![], stats: at(d) });
+        let done = |dps: Option<f64>| dps.map(|d| crate::craftplan::Finished { with: vec!["a Storm Rune".into()], takes: vec![], lost: 0, stats: at(d) });
         let of = |now: f64, item: Option<f64>, worn: Option<f64>| {
             let c = CompareResult { base: at(100.0), results: vec![CompareRow { slot: "Weapon 1".into(), valid: true, stats: at(now), current: None }], ..Default::default() };
             let mut v = drop_verdict(&c, &a).unwrap();

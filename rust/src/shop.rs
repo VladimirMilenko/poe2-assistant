@@ -24,8 +24,12 @@ pub struct Exact {
     pub call: String,
     /// where it lies there: "in the tab "For Sale", column 5, row 4"
     pub place: Option<String>,
-    /// its gain counts on this: "With a Storm Rune in it … As it's sold: damage +10%."
+    /// its gain counts with `takes` in it. This says what it is without: "As it's sold: damage +10%."
     pub done: Option<String>,
+    /// the runes and orbs its gain counts on, in the order to use them, with how many of each
+    pub takes: Vec<(String, f64)>,
+    /// its picture
+    pub icon: Option<String>,
     /// what that costs on top, in Exalted Orbs (one each for what has no known price)
     pub extra: f64,
 }
@@ -66,7 +70,7 @@ pub struct Buy {
 }
 impl Buy {
     /// with what its runes cost
-    fn total(&self) -> f64 {
+    pub fn total(&self) -> f64 {
         self.price + self.exact.extra
     }
     pub fn per_ex(&self) -> f64 {
@@ -209,7 +213,7 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
 }
 
 /// What's still to be done to an offer (`Assistant::finish_new`) that makes it better: the verdict then, in words, and what it costs.
-fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64)> {
+fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64, Vec<(String, f64)>)> {
     // (no rune makes up for this much)
     if now.delta.value < -0.4 {
         return None;
@@ -218,10 +222,13 @@ fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model:
     let v = crate::assess::verdict_with(c, a, &now.slot, &f.stats).filter(|v| v.delta.value > now.delta.value + 0.005)?;
     let rates = crate::prices::known(league);
     let price = |n: &str| rates.as_ref().and_then(|r| r.of(n));
-    let known = f.takes.iter().all(|t| price(&t.0).is_some());
     let cost: f64 = f.takes.iter().map(|(n, k)| price(n).unwrap_or(1.0) * k).sum();
-    let adds = known.then_some(cost).map(|x| format!(", which adds {}", crate::prices::about(x))).unwrap_or_default();
-    Some((v, format!("That's with {}{adds}. As it's sold: {}.", crate::assess::list(&f.with), now.impact), cost))
+    let lost = match f.lost {
+        0 => "",
+        1 => " The rune in it now is lost.",
+        _ => " The runes in it now are lost.",
+    };
+    Some((v, format!("The gain counts with all of that done.{lost} As it's sold: {}.", now.impact), cost, f.takes))
 }
 
 /// Where an offer lies in the seller's shop. The site counts from 0.
@@ -260,7 +267,7 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         }
     };
     let v = drop_verdict(&c, a)?;
-    let (v, done, extra) = finished(assistant, a, &c, &raw, &v, league).map_or((v, None, 0.0), |(v, t, x)| (v, Some(t), x));
+    let (v, done, extra, takes) = finished(assistant, a, &c, &raw, &v, league).map_or((v, None, 0.0, vec![]), |(v, t, x, n)| (v, Some(t), x, n));
     let yours = *worn.entry(v.slot.clone()).or_insert_with(|| {
         let f = assistant.finish_worn(a, &v.slot).ok().flatten();
         f.and_then(|f| crate::assess::verdict_with(&c, a, &v.slot, &f.stats)).map_or(0.0, |w| w.delta.value.max(0.0))
@@ -300,6 +307,8 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
             call: crate::extras::api_item_name(&l["item"]),
             place: place(&l["listing"]["stash"]).filter(|_| !in_person),
             done,
+            takes,
+            icon: l["item"]["icon"].as_str().filter(|u| u.starts_with("https://web.poecdn.com/")).map(String::from),
             extra,
         },
     })
@@ -528,8 +537,8 @@ pub fn pick(best: &[Buy], budget: f64) -> Vec<Buy> {
     let mut left = budget;
     let mut out = vec![];
     for b in best {
-        if b.price <= left + 1e-9 {
-            left -= b.price;
+        if b.total() <= left + 1e-9 {
+            left -= b.total();
             out.push(b.clone());
         }
     }

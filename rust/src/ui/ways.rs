@@ -205,7 +205,7 @@ impl MainView {
             out.about.push(body(format!("{}.", w.title)).into_any_element());
             out.acts.push(x.button("make", if open { "Hide how" } else { "Show me how" }, !open).on_click(Self::toggler(me, &key)).into_any_element());
             out.acts.extend(w.price.map(|p| label(format!("Costs {} a try, plus the item", crate::prices::about(p))).into_any_element()));
-            out.opened = open.then(|| self.reveal(&key, col().gap(px(S8)).child(how_lines(&w.how, true)).child(label(GUESS).max_w(px(620.)))));
+            out.opened = open.then(|| self.reveal(&key, col().gap(px(S8)).children(super::path::of_way(s, w, x.slot)).child(how_lines(&w.how, true)).child(label(GUESS).max_w(px(620.)))));
         }
         if buy {
             self.buying(s, x, found, busy, make.is_none(), &mut out, me);
@@ -231,7 +231,7 @@ impl MainView {
             let about = format!("For up to {} exalted. The app tries what's for sale on your character.", trim_num(s.st.shop_budget.max(1.0)));
             return plain_row().flex_wrap().gap_y(px(S8)).child(col().gap(px(0.)).flex_1().min_w(px(200.)).child(body(w.title.clone())).child(small(about))).child(self.look(s, x.slot, x.button("buy", LOOK, false)));
         }
-        let inside = || how_lines(&w.how, w.kind == WayKind::CraftNew).into_any_element();
+        let inside = || col().gap(px(S8)).children(super::path::of_way(s, w, x.slot)).child(how_lines(&w.how, w.kind == WayKind::CraftNew)).into_any_element();
         self.fold(&format!("way-{}-{}", x.id, w.title), w.title.clone(), Some(odds_and_price(w, x.worn).into()), w.gain.as_ref().map(|g| gain_end(g, false).max_w(px(170.))), inside, me)
     }
 
@@ -276,7 +276,7 @@ impl MainView {
         let open = self.is_open(&more);
         let others = f.buys.len().min(6) - 1;
         let shown = if open { others + 1 } else { 1 };
-        let offers = offer_rows(&self.store, &f.buys, shown, &format!("fu-{}", x.id), s.session_present, x.loud && best);
+        let offers = offer_rows(s, &self.store, &f.buys, shown, &format!("fu-{}", x.id), x.loud && best);
         let left_out = (open && f.unpriced > 0).then(|| label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item"))));
         out.about.push(col().gap(px(0.)).child(offers).child(label(format!("{}{when}", how_to_buy(&f.buys, s.session_present))).max_w(px(620.))).children(left_out).into_any_element());
         out.acts.extend((others > 0).then(|| link(SharedString::from(format!("more-{}", x.id)), if open { "Show less".into() } else { format!("Show {others} more") }).on_click(Self::toggler(me, &more)).into_any_element()));
@@ -293,7 +293,7 @@ mod tests {
     use crate::brain::Cost;
 
     fn way(kind: WayKind, pct: Option<f64>, chance: Option<f64>, title: &str) -> Way {
-        Way { kind, title: title.into(), how: vec![], chance, estimate: true, gain: pct.map(|p| Delta { value: p / 100.0, dps_pct: p, ..Default::default() }), price: None }
+        Way { kind, title: title.into(), how: vec![], chance, estimate: true, gain: pct.map(|p| Delta { value: p / 100.0, dps_pct: p, ..Default::default() }), price: None, takes: vec![], on: String::new() }
     }
     fn step(title: &str, ways: Vec<Way>) -> Step {
         Step { id: "gear-Belt".into(), kind: StepKind::Gear, cost: Cost::Find, title: title.into(), why: String::new(), how: vec![], note: None, gain: Delta { value: 0.7, dps_pct: 96.0, ..Default::default() }, after: Default::default(), nodes: vec![], slot: Some("Belt".into()), tab: Tab::Gear, ways }

@@ -335,6 +335,7 @@ mod selftest {
                                 println!("slot {slot} round {round} ({} ms): {} listed, {} tried, {} upgrades", t.elapsed().as_millis(), f.total, f.tried, f.buys.len());
                                 for b in f.buys.iter().take(6) {
                                     println!("  {:>5} ex  {} — {}  {}", b.price, b.name, b.impact, b.exact.done.as_deref().unwrap_or(""));
+                                    println!("           takes {:?}, picture {:?}", b.exact.takes, b.exact.icon.as_deref().map(|u| u.len()));
                                     println!("        {} [{}]", b.exact.place.as_deref().unwrap_or("no place"), b.exact.stats.join(", "));
                                 }
                                 // its link has to show that one item and nothing else

@@ -11,6 +11,9 @@ pub struct Prices {
     pub league: String,
     /// by lower-case name and by the trade site's short name ("orb of alchemy", "alch")
     pub ex: HashMap<String, f64>,
+    /// pictures, by lower-case name
+    #[serde(default)]
+    pub art: HashMap<String, String>,
 }
 impl Prices {
     pub fn of(&self, name: &str) -> Option<f64> {
@@ -37,7 +40,7 @@ pub fn known(league: &str) -> Option<Arc<Prices>> {
 pub fn refresh(league: &str) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    if known(league).map_or(false, |p| crate::account::now_ms() - p.at < HOUR) {
+    if known(league).map_or(false, |p| crate::account::now_ms() - p.at < HOUR && !p.art.is_empty()) {
         return;
     }
     // no answer a moment ago: not again at every look at your character
@@ -48,12 +51,15 @@ pub fn refresh(league: &str) {
     }
     *tried = Some((league.to_string(), std::time::Instant::now()));
     drop(tried);
-    let mut ex = HashMap::new();
+    let (mut ex, mut art) = (HashMap::new(), HashMap::new());
     for ty in ["Currency", "Essences", "Runes"] {
         let url = format!("https://poe.ninja/poe2/api/economy/exchange/current/overview?league={}&type={ty}", urlencoding::encode(league));
         let got = ureq::get(&url).set("User-Agent", "poe2-assistant/3.0").timeout(std::time::Duration::from_secs(8)).call().map_err(|e| e.to_string());
         match got.and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string())) {
-            Ok(v) => ex.extend(read(&v)),
+            Ok(v) => {
+                ex.extend(read(&v));
+                art.extend(pictures(&v));
+            }
             Err(e) => {
                 crate::logfile::log(format!("prices: {e}"));
                 break;
@@ -63,9 +69,13 @@ pub fn refresh(league: &str) {
     if ex.is_empty() {
         return;
     }
-    let p = Prices { at: crate::account::now_ms(), league: league.into(), ex };
+    let p = Prices { at: crate::account::now_ms(), league: league.into(), ex, art };
     let _ = std::fs::write(file(), serde_json::to_string(&p).unwrap_or_default());
     *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(p));
+}
+fn pictures(v: &Value) -> Vec<(String, String)> {
+    let all = [&v["items"], &v["core"]["items"]].into_iter().flat_map(|x| x.as_array().into_iter().flatten());
+    all.filter_map(|i| Some((i["name"].as_str()?.to_lowercase(), i["image"].as_str().filter(|u| u.starts_with("https://assets.poe.ninja/"))?.to_string()))).collect()
 }
 /// One poe.ninja overview. Its values are in the league's main currency; the rates turn them into Exalted Orbs.
 fn read(v: &Value) -> Vec<(String, f64)> {

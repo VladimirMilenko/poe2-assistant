@@ -358,6 +358,12 @@ const BETTER: f64 = 0.01;
 const TRIES: usize = 24;
 /// A craft that works out less often than this isn't worth its currency.
 const LEAST: f64 = 0.1;
+/// What raises quality: how many it takes is only known roughly.
+pub const QUALITY: [&str; 3] = ["Armourer's Scrap", "Arcanist's Etcher", "Blacksmith's Whetstone"];
+/// How many of what, by name.
+fn uses(what: &[(&str, f64)]) -> Vec<(String, f64)> {
+    what.iter().filter(|x| x.1 > 0.0).map(|(n, k)| (n.to_string(), *k)).collect()
+}
 pub const BUY: &str = "Buy on the trade site";
 
 /// The ways to get the step done, best first.
@@ -372,7 +378,7 @@ pub fn find(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
     let budget = q.market.budget;
     out.sort_by(|x, y| score(&y.way, budget).total_cmp(&score(&x.way, budget)));
     let how = vec!["Search the trade site for the stats above, and see which ones are really better for you.".into()];
-    let way = Way { kind: WayKind::Buy, title: BUY.into(), how, chance: None, estimate: true, gain: Some(delta(q.with_target, q.now)), price: None };
+    let way = Way { kind: WayKind::Buy, title: BUY.into(), how, chance: None, estimate: true, gain: Some(delta(q.with_target, q.now)), price: None, takes: vec![], on: String::new() };
     // "better" for reasons no number shows, next to a loss that one does: nobody could tell why to do it
     out.retain(|f| f.way.gain.as_ref().map_or(true, |g| { let (good, bad) = crate::assess::phrases(g, true); !good.is_empty() || bad.is_empty() }));
     let v = if q.ssf || q.cant_buy { 0.0 } else { score(&way, budget) };
@@ -398,8 +404,8 @@ pub fn score(w: &Way, budget: f64) -> f64 {
     w.gain.as_ref().map_or(0.0, |g| g.value.max(0.0)) * w.chance.unwrap_or(1.0) * ease * b / (b + w.price.unwrap_or(unknown))
 }
 /// A sure thing on the item you wear.
-fn sure(q: &Ask, title: String, how: Vec<String>, s: &Stats, price: Option<f64>, item: String) -> Found {
-    Found { way: Way { kind: WayKind::CraftWorn, title, how, chance: None, estimate: false, gain: Some(delta(s, q.now)), price }, item: Some(item), typical: None }
+fn sure(q: &Ask, on: &Worn, title: String, how: Vec<String>, s: &Stats, takes: &[(&str, f64)], item: String) -> Found {
+    Found { way: Way { kind: WayKind::CraftWorn, title, how, chance: None, estimate: false, gain: Some(delta(s, q.now)), price: q.cost(takes), takes: uses(takes), on: on.name.clone() }, item: Some(item), typical: None }
 }
 
 /// Runes and quality.
@@ -411,7 +417,7 @@ fn upkeep(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
         let uses = ((20.0 - w.quality) / match w.rarity.as_str() { "NORMAL" => 5.0, "MAGIC" => 2.0, _ => 1.0 }).ceil();
         if let Some(s) = try_on(std::slice::from_ref(&t))?.pop().flatten().filter(|s| worth(s, q.now) >= BETTER) {
             let how = format!("Use {c}s on it until its quality is 20%. That takes about {uses:.0}.{}", if uses > 5.0 { " Each one adds little to an item like this." } else { "" });
-            out.push(sure(q, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, q.cost(&[(c, uses)]), t));
+            out.push(sure(q, w, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, &[(c, uses)], t));
         }
     }
     out.extend(new_runes(q, w, try_on)?);
@@ -447,8 +453,8 @@ fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     if replaces {
         how.push(if w.runes.len() > 1 { "The runes in it now are lost.".into() } else { format!("The {} in it now is lost.", w.runes[0]) });
     }
-    let price = q.cost(&[(*name, fill as f64), ("Artificer's Orb", orbs as f64)][..if orbs > 0 { 2 } else { 1 }]);
-    Ok(Some(sure(q, format!("Put {put} in your {}", called(&w.name)), how, &s, price, text)))
+    let takes = [("Artificer's Orb", orbs as f64), (*name, fill as f64)];
+    Ok(Some(sure(q, w, format!("Put {put} in your {}", called(&w.name)), how, &s, &takes[usize::from(orbs == 0)..], text)))
 }
 
 /// An item with everything done to it that is sure and cheap: a rune in every free socket, Artificer's Orbs for the sockets it can
@@ -457,8 +463,10 @@ fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
 pub struct Finished {
     /// "a Greater Storm Rune", "an Artificer's Orb", "20% quality": what it takes, in words
     pub with: Vec<String>,
-    /// the same by name, with how many of each
+    /// the same by name, in the order to use them, with how many of each
     pub takes: Vec<(String, f64)>,
+    /// runes that are in it now go
+    pub lost: usize,
     pub stats: Stats,
 }
 /// `q.worn` is the item, as PoB text; `q.now` your character. None: there's nothing to do, or it doesn't help.
@@ -514,8 +522,8 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
                 None => kinds.push((n, 1)),
             }
         }
-        takes.extend(kinds.iter().map(|(n, k)| (n.clone(), *k as f64)));
         takes.extend((orbs > 0).then(|| ("Artificer's Orb".to_string(), orbs as f64)));
+        takes.extend(kinds.iter().map(|(n, k)| (n.clone(), *k as f64)));
         let mut words: Vec<String> = kinds.into_iter().map(|(n, k)| if k > 1 { format!("{} {n}s", number(k)) } else { article(&n) }).collect();
         if lost {
             *words.last_mut().unwrap() += if had > 1 { " in place of the runes in it" } else { " in place of the rune in it" };
@@ -525,7 +533,7 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
         }
         with = [words, with].concat();
     }
-    Ok((!with.is_empty()).then_some(Finished { with, takes, stats }))
+    Ok((!with.is_empty()).then_some(Finished { with, takes, lost: if lost { had } else { 0 }, stats }))
 }
 
 /// One more stat on the item you wear: an essence (sure) or an orb (luck). Neither takes anything off it.
@@ -546,12 +554,13 @@ fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
         let res = try_on(&texts)?;
         let best = es.iter().zip(texts).zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
         if let Some((((e, a), text), Some(s))) = best.filter(|b| q.value(&b.1) >= BETTER) {
-            let mut how = vec![];
+            let (mut how, mut takes) = (vec![], vec![(e.name.as_str(), 1.0)]);
             if free != (0, 0) {
+                takes.insert(0, ("Orb of Augmentation", 1.0));
                 how.push("First use an Orb of Augmentation on it: it has room for one more stat.".to_string());
             }
             how.push(format!("Use {} on it. It becomes rare, keeps its stats, and always gets: {}.", article(&e.name), stat(a)));
-            out.push(sure(q, format!("Use {} on your {}", article(&e.name), called(&w.name)), how, &s, q.cost(&[(&e.name, 1.0)]), text));
+            out.push(sure(q, w, format!("Use {} on your {}", article(&e.name), called(&w.name)), how, &s, &takes, text));
         }
     }
     let (orb, free, what) = match (magic, free) {
@@ -567,7 +576,7 @@ fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
     }
     if let Some((chance, gain)) = one_more(q, &all, try_on, &|a| w.plus(a))?.filter(|x| x.0 >= LEAST) {
         let how = vec![format!("{what} At worst that's a stat that does nothing for you.")];
-        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), called(&w.name)), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]) }, item: None, typical: None });
+        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), called(&w.name)), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]), takes: uses(&[(orb, 1.0)]), on: w.name.clone() }, item: None, typical: None });
     }
     Ok(out)
 }
@@ -582,7 +591,7 @@ fn rare_from_white(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>>
     let good = odds(&res.iter().map(|s| q.value(s)).collect::<Vec<_>>(), &vec![1.0; res.len()]).filter(|o| o.0 >= LEAST);
     Ok(good.map(|(chance, i)| {
         let how = vec!["It becomes rare with four random stats. It has none now, so there's nothing to lose.".into()];
-        Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use an Orb of Alchemy on your {}", called(&w.name)), how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(&[("Orb of Alchemy", 1.0)]) }, item: None, typical: None }
+        Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use an Orb of Alchemy on your {}", called(&w.name)), how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(&[("Orb of Alchemy", 1.0)]), takes: uses(&[("Orb of Alchemy", 1.0)]), on: w.name.clone() }, item: None, typical: None }
     }))
 }
 fn with_lines(raw: &str, lines: &[String]) -> String {
@@ -612,7 +621,7 @@ fn one_tier_up(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     let res = try_on(&ups.iter().map(|u| u.1.clone()).collect::<Vec<_>>())?;
     let Some(((next, text), Some(s))) = ups.into_iter().zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1))).filter(|b| q.value(&b.1) >= BETTER) else { return Ok(None) };
     let how = vec![format!("Use {} on it and pick the stat that becomes: {}.", article(tool), stat(next)), "Then upgrade it at the Reforging Bench. Sanguar only drops in acts 1 and 2.".into()];
-    Ok(Some(sure(q, format!("Raise a stat on your {} with {}", called(&w.name), article(tool)), how, &s, q.cost(&[(tool, 1.0)]), text)))
+    Ok(Some(sure(q, w, format!("Raise a stat on your {} with {}", called(&w.name), article(tool)), how, &s, &[(tool, 1.0)], text)))
 }
 /// The line that makes up the difference between a stat's value now and the middle of a higher tier.
 fn raised(now: &str, tier: &str) -> Option<String> {
@@ -683,7 +692,7 @@ fn make_new(q: &Ask, try_on: &mut Try) -> Result<Vec<Found>> {
         let res = try_on(&texts)?;
         let v: Vec<f64> = res.iter().map(|s| q.value(s)).collect();
         if let Some((chance, i)) = odds(&v, &vec![1.0; v.len()]).filter(|o| o.0 >= LEAST) {
-            out.push(Found { way: Way { kind: WayKind::CraftNew, title, how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(orbs) }, item: None, typical: Some(texts[i].clone()) });
+            out.push(Found { way: Way { kind: WayKind::CraftNew, title, how, chance: Some(chance), estimate: true, gain: res[i].as_ref().map(|s| delta(s, q.now)), price: q.cost(orbs), takes: uses(orbs), on: b.n.clone() }, item: None, typical: Some(texts[i].clone()) });
         }
         Ok(())
     };
@@ -942,7 +951,11 @@ mod tests {
         let bow = |sockets: &str| format!("Rarity: RARE\nDoom Core\nTense Crossbow\nItem Level: 22\nQuality: 20\n{sockets}LevelReq: 30\nImplicits: 0\nAdds 18 to 29 Physical Damage");
         let mut with = |raw: String| {
             let q = Ask { gd: &gd, essences: &[], worn: Some(&raw), base: &gd.bases[0], level: 20.0, ssf: true, market: &market, now: &now, with_target: &now, cant_buy: true };
-            finish(&q, &mut tries).unwrap().map(|f| f.with.join(", "))
+            finish(&q, &mut tries).unwrap().map(|f| {
+                // the socket comes before the rune that goes in it
+                assert!(f.takes.iter().skip(1).all(|t| t.0 != "Artificer's Orb") && !f.takes.is_empty(), "{:?}", f.takes);
+                f.with.join(", ")
+            })
         };
         assert_eq!(with(bow("")).as_deref(), Some("two Storm Runes, two Artificer's Orbs"));
         assert_eq!(with(bow("Sockets: S S\nRune: Storm Rune\nRune: None\n")).as_deref(), Some("a Storm Rune"));
@@ -980,7 +993,7 @@ mod tests {
     }
     #[test]
     fn a_found_price_moves_the_buy_way() {
-        let way = |kind, value: f64, chance| Way { kind, title: format!("{kind:?}"), how: vec![], chance, estimate: chance.is_some(), gain: Some(Delta { value, ..Default::default() }), price: None };
+        let way = |kind, value: f64, chance| Way { kind, title: format!("{kind:?}"), how: vec![], chance, estimate: chance.is_some(), gain: Some(Delta { value, ..Default::default() }), price: None, takes: vec![], on: String::new() };
         let at = |price: f64| score(&Way { price: Some(price), ..way(WayKind::Buy, 0.5, None) }, 10.0);
         let unknown = score(&way(WayKind::Buy, 0.5, None), 10.0);
         assert!(at(1.0) > unknown && at(10.0) < unknown);
