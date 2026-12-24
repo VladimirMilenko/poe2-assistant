@@ -234,7 +234,7 @@ impl MainView {
                             .flex_1()
                             .min_w(px(260.))
                             .child(col().gap(px(0.)).flex_1().children(over).child(body(b.name.clone())).child(gain_text(&b.impact)).children(b.exact.fits.filter(|_| !b.exact.tipped).map(|f| label(f.mark()))))
-                            .child(col().gap(px(0.)).flex_none().items_end().child(body(super::path::cost(s, b)).font_features(tabular())).when(takes, |d| d.child(label("runes included"))))
+                            .child(col().gap(px(0.)).flex_none().items_end().child(body(super::path::cost(s, b)).font_features(tabular())).when(takes, |d| d.child(label(if b.exact.replaces.is_some() { "new runes included" } else { "runes included" }))))
                             .child(chevron(open))
                             .on_click(Self::toggler(me, &key)),
                     )

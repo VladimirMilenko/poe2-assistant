@@ -155,6 +155,12 @@ fn mods(it: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// The runes and the like in an item's sockets.
+fn socketed(it: &Value) -> Vec<String> {
+    let jewel = |s: &Value| s["socket"].as_u64().map_or(false, |i| it["sockets"][i as usize]["type"] == "jewel");
+    it["socketedItems"].as_array().into_iter().flatten().filter(|s| !jewel(s)).filter_map(|s| s["baseType"].as_str().or(s["typeLine"].as_str())).map(clean).collect()
+}
+
 /// Game-style item text (what Ctrl+C copies) from an account API item, so it can go through the normal item check.
 pub fn api_item_text(it: &Value) -> Option<String> {
     let base = it["baseType"].as_str().or(it["typeLine"].as_str())?.to_string();
@@ -191,6 +197,10 @@ pub fn api_item_text(it: &Value) -> Option<String> {
     let sockets = it["sockets"].as_array().into_iter().flatten().filter(|s| s["type"] == "rune").count();
     if sockets > 0 {
         t += &format!("--------\nSockets:{}\n", " S".repeat(sockets));
+        // what's in them, by name: from its stats alone Path of Building can't always tell, and then they'd pass for empty
+        for r in socketed(it) {
+            t += &format!("Rune: {r}\n");
+        }
     }
     if let Some(il) = it["ilvl"].as_i64() {
         t += &format!("--------\nItem Level: {il}\n");
@@ -603,6 +613,12 @@ mod tests {
             "implicitMods": [], "explicitMods": ["+20% to [Fire|Fire] Resistance", "15% increased Movement Speed"]});
         let t = api_item_text(&it).unwrap();
         assert!(t.starts_with("Rarity: Rare\nStorm Track\nThreaded Shoes\n"));
+        assert!(!t.contains("Rune:"));
+        // what's in its sockets is named, a jewel isn't
+        let mut full = it.clone();
+        full["sockets"] = serde_json::json!([{ "group": 0, "type": "rune" }, { "group": 1, "type": "rune" }, { "group": 2, "type": "jewel" }]);
+        full["socketedItems"] = serde_json::json!([{ "baseType": "Lesser Body Rune", "socket": 0 }, { "baseType": "Ruby", "socket": 2 }]);
+        assert!(api_item_text(&full).unwrap().contains("Sockets: S S\nRune: Lesser Body Rune\n--------"));
         assert!(t.contains("Requires: Level 28") && t.contains("+20% to Fire Resistance\n15% increased Movement Speed"));
     }
 }

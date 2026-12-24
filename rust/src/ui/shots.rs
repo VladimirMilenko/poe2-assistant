@@ -150,6 +150,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                     place: Some("in the tab \u{201c}For Sale\u{201d}, column 5, row 4".into()),
                     done: (price == 6.0).then(|| "The gain counts with all of that done. As it's sold: damage +41%, tankiness -2%.".into()),
                     takes: if price == 6.0 { vec![("Artificer's Orb".into(), 2.0), ("Greater Storm Rune".into(), 2.0)] } else { vec![] },
+                    replaces: (price == 6.0).then(|| crate::craftplan::replaces(&["Lesser Iron Rune".into(), "Lesser Iron Rune".into()])).flatten(),
                     icon: None,
                     extra: if price == 6.0 { 3.5 } else { 0.0 },
                     fits: (price == 6.0 || price == 8.0).then_some(crate::fits::Fit::Kind),

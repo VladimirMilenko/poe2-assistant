@@ -40,8 +40,8 @@ fn sign(t: &'static str) -> Div {
     body(t).flex_none().text_color(c(FAINT))
 }
 
-/// None: there's nothing to add to it.
-pub fn path(s: &Store, start: Start, takes: &[(String, f64)]) -> Option<Div> {
+/// None: there's nothing to add to it. `replaces`: said under it when what it has goes.
+pub fn path(s: &Store, start: Start, takes: &[(String, f64)], replaces: Option<String>) -> Option<Div> {
     if takes.is_empty() {
         return None;
     }
@@ -53,8 +53,7 @@ pub fn path(s: &Store, start: Start, takes: &[(String, f64)]) -> Option<Div> {
         // (its sign stays with it when the row wraps)
         row().flex_none().gap(px(S12)).child(sign("+")).child(tile(s.art_for(&[n]), glyph, part_name(n, *k), costs))
     });
-    Some(
-        div()
+    let pictures = div()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -65,14 +64,14 @@ pub fn path(s: &Store, start: Start, takes: &[(String, f64)]) -> Option<Div> {
             .py(px(S8))
             .child(tile(start.art, slot_icon(&start.slot), start.name, start.about))
             .children(parts)
-            .when_some(total.zip(start.plus), |d, (t, plus)| d.child(row().flex_none().gap(px(S12)).child(sign("=")).child(small(format!("{}{plus}", about(t))).text_color(c(INK)).font_weight(FontWeight::MEDIUM)))),
-    )
+            .when_some(total.zip(start.plus), |d, (t, plus)| d.child(row().flex_none().gap(px(S12)).child(sign("=")).child(small(format!("{}{plus}", about(t))).text_color(c(INK)).font_weight(FontWeight::MEDIUM))));
+    Some(col().gap(px(0.)).child(pictures).children(replaces.map(|t| small(t).pb(px(S8)))))
 }
 
 /// An offer with what has to go in it. Goes under its name, next to `cost`.
 pub fn of_offer(s: &Store, b: &Buy) -> Option<Div> {
     let art = b.exact.icon.as_deref().and_then(crate::art::cached);
-    path(s, Start { name: String::new(), about: b.price_words(), art, slot: b.slot.clone(), price: Some(b.price), plus: None }, &b.exact.takes)
+    path(s, Start { name: String::new(), about: b.price_words(), art, slot: b.slot.clone(), price: Some(b.price), plus: None }, &b.exact.takes, b.exact.replaces.clone())
 }
 /// What you pay for an offer in all: what the seller asks, and what has to go in it.
 pub fn cost(s: &Store, b: &Buy) -> String {
@@ -92,7 +91,7 @@ pub fn of_way(s: &Store, w: &Way, slot: &str) -> Option<Div> {
     let new = w.kind == WayKind::CraftNew;
     let art = s.art_for(&[&w.on]);
     let (name, about) = if new { (format!("White {}", w.on), "you find or buy it".into()) } else { (String::new(), "you have it".into()) };
-    path(s, Start { name, about, art, slot: slot.into(), price: Some(0.0), plus: Some(if new { " a try, plus the item" } else { "" }) }, &w.takes)
+    path(s, Start { name, about, art, slot: slot.into(), price: Some(0.0), plus: Some(if new { " a try, plus the item" } else { "" }) }, &w.takes, None)
 }
 /// A checked item with what would finish it. Goes where its name has been said.
 pub fn of_check(s: &Store, ch: &super::store::Check) -> Option<Div> {
@@ -107,7 +106,7 @@ pub fn of_check(s: &Store, ch: &super::store::Check) -> Option<Div> {
         }
         None => ("you have it".into(), Some(0.0)),
     };
-    path(s, Start { name: String::new(), about, art, slot, price, plus: Some("") }, &f.takes)
+    path(s, Start { name: String::new(), about, art, slot, price, plus: Some("") }, &f.takes, crate::craftplan::replaces(&f.lost))
 }
 
 #[cfg(test)]

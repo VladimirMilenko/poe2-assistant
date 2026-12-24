@@ -181,6 +181,8 @@ impl<'a> Worn<'a> {
         let base = &gd.bases[item.base_data?];
         let affixes: Vec<&Mod> = item.affixes.iter().filter_map(|id| gd.mods.iter().find(|m| m.raw.id == *id)).collect();
         let runes: Vec<String> = raw.lines().filter_map(|l| l.trim().strip_prefix("Rune:")).map(|r| r.trim().to_string()).filter(|r| r != "None").collect();
+        // (its stats say there's something in it, and nobody knows what: that isn't an empty socket)
+        let runes = if runes.is_empty() && raw.lines().any(|l| l.contains("{rune}") || l.trim_end().ends_with("(rune)")) { vec![HIDDEN.to_string(); (item.sockets as usize).max(1)] } else { runes };
         Some(Worn {
             raw,
             name: if item.name.is_empty() { base.n.clone() } else { item.name.clone() },
@@ -214,6 +216,25 @@ impl<'a> Worn<'a> {
         let lines: Vec<String> = std::iter::once(format!("Sockets: {}", vec!["S"; runes.len()].join(" "))).chain(runes.iter().map(|r| format!("Rune: {r}"))).collect();
         self.with(&["Sockets:", "Rune:"], &lines)
     }
+}
+/// A rune that isn't known by name.
+const HIDDEN: &str = "?";
+/// Is it known what all of these do? Only then can anything be said to be better.
+fn known(gd: &GameData, runes: &[String]) -> bool {
+    runes.iter().all(|n| gd.runes.iter().any(|r| r.raw.n == *n))
+}
+/// Said where new runes go in place of others: "Replaces 2 × Lesser Iron Rune, already in it."
+pub fn replaces(lost: &[String]) -> Option<String> {
+    let what = match lost {
+        [] => return None,
+        l => {
+            let mut kinds: Vec<&String> = l.iter().collect();
+            kinds.sort();
+            kinds.dedup();
+            crate::assess::list(&kinds.iter().map(|k| match l.iter().filter(|r| r == k).count() { 1 => k.to_string(), n => format!("{n} × {k}") }).collect::<Vec<_>>())
+        }
+    };
+    Some(format!("Replaces {what}, already in it."))
 }
 /// Rune sockets Artificer's Orbs can bring an item to.
 fn socket_limit(b: &Base) -> usize {
@@ -439,6 +460,9 @@ fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     let sets: Vec<(&(&str, String), String)> = runes.iter().filter_map(|r| Some((r, w.with_runes(&[keep.clone(), vec![r.0.to_string(); fill]].concat())?))).collect();
     let res = try_on(&sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>())?;
     let replaces = keep.is_empty() && !w.runes.is_empty();
+    if replaces && !known(q.gd, &w.runes) {
+        return Ok(None);
+    }
     let best = sets.into_iter().zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
     let Some((((name, does), text), Some(s))) = best.filter(|b| q.value(&b.1) >= if replaces { 3.0 * BETTER } else { BETTER }) else { return Ok(None) };
     let orbs = limit.saturating_sub(w.sockets);
@@ -451,7 +475,7 @@ fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     let put = if fill > 1 { format!("{} {name}s", number(fill)) } else { article(name) };
     how.push(format!("{}: {}.", if fill > 1 { "Each rune gives" } else { "The rune gives" }, tidy(does)));
     if replaces {
-        how.push(if w.runes.len() > 1 { "The runes in it now are lost.".into() } else { format!("The {} in it now is lost.", w.runes[0]) });
+        how.extend(self::replaces(&w.runes));
     }
     let takes = [("Artificer's Orb", orbs as f64), (*name, fill as f64)];
     Ok(Some(sure(q, w, format!("Put {put} in your {}", called(&w.name)), how, &s, &takes[usize::from(orbs == 0)..], text)))
@@ -465,8 +489,8 @@ pub struct Finished {
     pub with: Vec<String>,
     /// the same by name, in the order to use them, with how many of each
     pub takes: Vec<(String, f64)>,
-    /// runes that are in it now go
-    pub lost: usize,
+    /// the runes that are in it now and go
+    pub lost: Vec<String>,
     pub stats: Stats,
 }
 /// `q.worn` is the item, as PoB text; `q.now` your character. None: there's nothing to do, or it doesn't help.
@@ -504,7 +528,7 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
     let (mut into, mut then) = fill(w.runes.clone(), stats.clone())?;
     let mut put = into.split_off(had.min(into.len()));
     let mut lost = false;
-    if had > 0 {
+    if had > 0 && known(q.gd, &w.runes) {
         let (all, s) = fill(vec![], stats.clone())?;
         // the runes in it are lost, so that has to be clearly better
         if all.len() >= had && worth(&s, &then) >= 3.0 * BETTER {
@@ -533,7 +557,7 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
         }
         with = [words, with].concat();
     }
-    Ok((!with.is_empty()).then_some(Finished { with, takes, lost: if lost { had } else { 0 }, stats }))
+    Ok((!with.is_empty()).then_some(Finished { with, takes, lost: if lost { w.runes.clone() } else { vec![] }, stats }))
 }
 
 /// One more stat on the item you wear: an essence (sure) or an orb (luck). Neither takes anything off it.
@@ -833,6 +857,7 @@ mod tests {
                 { "n": "Lesser Storm Rune", "slot": "weapon", "ty": "Rune", "x": ["Adds 1 to 10 Lightning Damage"], "l": 1 },
                 { "n": "Storm Rune", "slot": "weapon", "ty": "Rune", "x": ["Adds 1 to 20 Lightning Damage"], "l": 15 },
                 { "n": "Greater Storm Rune", "slot": "weapon", "ty": "Rune", "x": ["Adds 1 to 30 Lightning Damage"], "l": 30 },
+                { "n": "Old Rune", "slot": "weapon", "ty": "SoulCore", "x": ["Adds 1 to 2 Lightning Damage"], "l": 1 },
                 { "n": "Masterwork Rune", "slot": "weapon", "ty": "Rune", "x": ["Upgrades a socketed Rune"], "l": 1 },
                 { "n": "Storm Rune", "slot": "armour", "ty": "Rune", "x": ["+14% to Lightning Resistance"], "l": 15 },
             ]
@@ -962,6 +987,13 @@ mod tests {
         assert_eq!(with(bow("Sockets: S S\nRune: Storm Rune\nRune: Storm Rune\n")), None);
         assert_eq!(with(bow("Sockets: S S\nRune: Old Rune\nRune: Old Rune\n")).as_deref(), Some("two Storm Runes in place of the runes in it"));
         assert_eq!(with(bow("Sockets: S S\n") + "\nCorrupted"), None);
+        // something is in it, by its stats, and nobody knows what: not an empty socket
+        assert_eq!(with(bow("Sockets: S S\nRune: None\nRune: None\n") + "\n{enchant}{rune}Something new"), None);
+        assert_eq!(with(bow("Sockets: S S\nRune: Rune of Tomorrow\nRune: Rune of Tomorrow\n")), None);
+        let l = |v: &[&str]| replaces(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(l(&["Iron Rune", "Iron Rune"]).as_deref(), Some("Replaces 2 × Iron Rune, already in it."));
+        assert_eq!(l(&["Storm Rune", "Iron Rune"]).as_deref(), Some("Replaces Iron Rune and Storm Rune, already in it."));
+        assert_eq!(l(&[]), None);
     }
     #[test]
     fn ways_are_honest() {

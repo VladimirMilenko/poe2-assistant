@@ -28,6 +28,8 @@ pub struct Exact {
     pub done: Option<String>,
     /// the runes and orbs its gain counts on, in the order to use them, with how many of each
     pub takes: Vec<(String, f64)>,
+    /// said when those go in place of runes it has: "Replaces 2 × Lesser Iron Rune, already in it."
+    pub replaces: Option<String>,
     /// its picture
     pub icon: Option<String>,
     /// what that costs on top, in Exalted Orbs (one each for what has no known price)
@@ -218,7 +220,7 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
 }
 
 /// What's still to be done to an offer (`Assistant::finish_new`) that makes it better: the verdict then, in words, and what it costs.
-fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64, Vec<(String, f64)>)> {
+fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64, crate::craftplan::Finished)> {
     // (no rune makes up for this much)
     if now.delta.value < -0.4 {
         return None;
@@ -228,12 +230,7 @@ fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model:
     let rates = crate::prices::known(league);
     let price = |n: &str| rates.as_ref().and_then(|r| r.of(n));
     let cost: f64 = f.takes.iter().map(|(n, k)| price(n).unwrap_or(1.0) * k).sum();
-    let lost = match f.lost {
-        0 => "",
-        1 => " The rune in it now is lost.",
-        _ => " The runes in it now are lost.",
-    };
-    Some((v, format!("The gain counts with all of that done.{lost} As it's sold: {}.", now.impact), cost, f.takes))
+    Some((v, format!("The gain counts with all of that done. As it's sold: {}.", now.impact), cost, f))
 }
 
 /// Where an offer lies in the seller's shop. The site counts from 0.
@@ -272,13 +269,18 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         }
     };
     let v = drop_verdict(&c, a)?;
-    let (v, done, extra, takes) = finished(assistant, a, &c, &raw, &v, league).map_or((v, None, 0.0, vec![]), |(v, t, x, n)| (v, Some(t), x, n));
+    let (v, done, extra, takes, lost) = finished(assistant, a, &c, &raw, &v, league).map_or((v, None, 0.0, vec![], vec![]), |(v, t, x, f)| (v, Some(t), x, f.takes, f.lost));
     let yours = *worn.entry(v.slot.clone()).or_insert_with(|| {
         let f = assistant.finish_worn(a, &v.slot).ok().flatten();
         f.and_then(|f| crate::assess::verdict_with(&c, a, &v.slot, &f.stats)).map_or(0.0, |w| w.delta.value.max(0.0))
     });
     if dbg {
         eprintln!("[shop]   {} ex  {:?} {:.3} (yours with runes {yours:.3})  {}  {}", price, v.kind, v.delta.value, c.item.display_name(), done.as_deref().unwrap_or(""));
+    }
+    if dbg && l["item"]["sockets"].is_array() {
+        let it = &l["item"];
+        let has: Vec<&str> = it["socketedItems"].as_array().into_iter().flatten().filter_map(|x| x["baseType"].as_str()).collect();
+        eprintln!("[shop]     sockets {}, in them {has:?}, takes {takes:?}, rune lines {:?}", it["sockets"].as_array().map_or(0, |x| x.len()), it["runeMods"].as_array().into_iter().flatten().filter_map(|m| m["description"].as_str().or(m.as_str())).collect::<Vec<_>>());
     }
     // (one that's only better because yours has an empty socket isn't)
     if !v.kind.is_upgrade() || v.delta.value <= if yours > 0.0 { yours + 0.02 } else { 0.0 } {
@@ -316,6 +318,7 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
             place: place(&l["listing"]["stash"]).filter(|_| !in_person),
             done,
             takes,
+            replaces: crate::craftplan::replaces(&lost),
             icon: l["item"]["icon"].as_str().filter(|u| u.starts_with("https://web.poecdn.com/")).map(String::from),
             extra,
         },

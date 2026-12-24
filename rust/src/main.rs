@@ -179,6 +179,26 @@ mod selftest {
             // (what it wears itself has to fit)
             let fit = |i: &std::collections::BTreeMap<String, crate::model::DetailItem>| i.iter().map(|(slot, x)| format!("{slot} {:?}", s.assistant.fits(&a, &x.raw, slot))).collect::<Vec<_>>().join(", ");
             println!("fits the final build, its own: {}", fit(&p.details.items));
+            // offers with something in their sockets already
+            use serde_json::json;
+            let offer = |runes: &[&str], says: &[&str]| {
+                let it = json!({ "frameType": 2, "name": "Made Up", "typeLine": "Alloy Crossbow", "baseType": "Alloy Crossbow", "ilvl": 40, "sockets": [{ "group": 0, "type": "rune" }, { "group": 1, "type": "rune" }],
+                    "socketedItems": runes.iter().enumerate().map(|(i, r)| json!({ "baseType": r, "socket": i })).collect::<Vec<_>>(), "runeMods": says, "explicitMods": ["Adds 11 to 22 Fire Damage"] });
+                let raw = crate::extras::api_item_text(&it).unwrap_or_default();
+                let named = s.assistant.finish_new(&a, &raw, "Weapon 1");
+                match named { Ok(f) => f.map_or("nothing to do".into(), |f| format!("{:?} {}", f.takes, crate::craftplan::replaces(&f.lost).unwrap_or_default())), Err(e) => format!("FAIL {e:#}") }
+            };
+            let odd = "Adds 5 to 7 of something nobody has heard of";
+            for (what, runes, says) in [
+                ("empty", &[][..], &[][..]),
+                ("one Greater Storm Rune", &["Greater Storm Rune"], &["Adds 1 to 30 Lightning Damage"]),
+                ("the best already", &["Greater Storm Rune", "Greater Storm Rune"], &["Adds 2 to 60 Lightning Damage"]),
+                ("weak ones", &["Lesser Iron Rune", "Lesser Iron Rune"], &["30% increased Physical Damage"]),
+                ("one nobody knows", &["Rune of Tomorrow", "Rune of Tomorrow"], &[odd]),
+                ("nameless, unknown", &[], &[odd]),
+            ] {
+                println!("sockets, {what}: {}", offer(runes, says));
+            }
             println!("fits the final build, yours: {}", a.you.as_ref().map(|y| fit(&y.details.items)).unwrap_or_default());
         }
         if let Some(i) = &a.items {

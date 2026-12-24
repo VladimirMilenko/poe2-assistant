@@ -536,7 +536,20 @@ impl Assistant {
     /// Only the new item's half of `finish`.
     pub fn finish_new(&self, a: &Analysis, raw: &str, slot: &str) -> Result<Option<crate::craftplan::Finished>> {
         let own = self.call_on(a.key.as_deref().unwrap_or_default(), "itemText", json!({ "raw": raw }))?;
-        own["raw"].as_str().map_or(Ok(None), |t| self.finish_text(a, t, slot))
+        let Some(text) = own["raw"].as_str() else { return Ok(None) };
+        // Path of Building leaves out a rune's stat when it can't tell which rune it is: then nobody knows what would be replaced
+        if !self.keeps_runes(raw, text) {
+            return Ok(None);
+        }
+        self.finish_text(a, text, slot)
+    }
+    /// Is every stat from a rune in `raw` in `text` too?
+    fn keeps_runes(&self, raw: &str, text: &str) -> bool {
+        let Some(gd) = self.gd.read().unwrap().clone() else { return true };
+        let mods = |t: &str| engine::parse_item(t, &gd).map(|i| i.mods).unwrap_or_default();
+        // (Path of Building calls them enchantments as well)
+        let after = mods(text);
+        mods(raw).iter().filter(|m| m.kind == "rune" && !m.text.starts_with("Bonded")).all(|m| after.iter().any(|x| x.key == m.key))
     }
     /// Only what you wear.
     pub fn finish_worn(&self, a: &Analysis, slot: &str) -> Result<Option<crate::craftplan::Finished>> {
