@@ -236,7 +236,8 @@ impl Store {
 
     /// The plan is on screen and nothing else runs: work out where the other way leads, if that can be of interest.
     pub(super) fn think_of_other(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.brain_busy || self.ways.going || self.ways.other.is_some() {
+        // (what to do to your items is worked out on the same character: it goes first, and calls this when done)
+        if self.busy || self.brain_busy || self.improve_busy || self.ways.going || self.ways.other.is_some() {
             return;
         }
         let (Some(shown), Some(a), Some(p), Some(asked), Some(m)) = (self.made_from.clone(), self.analysis.clone(), self.brain.clone(), self.ways.asked.clone(), self.maps_now()) else {
@@ -304,6 +305,7 @@ impl Store {
         self.offers_into_plan();
         self.refresh_filter(false, cx);
         self.take_over(cx);
+        self.improve_worn(cx);
         self.recheck_waiting(cx); // (with more damage nothing waits for resistances)
     }
     fn on_screen(&self) -> Option<Worked> {

@@ -114,7 +114,7 @@ pub fn shorter(how: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 /// What a way uses, in a word or two: "Runes", "Orb of Alchemy".
-fn short_way(w: &Way) -> String {
+pub(super) fn short_way(w: &Way) -> String {
     let t = w.title.as_str();
     if t.contains(" Rune") {
         return "Runes".into();

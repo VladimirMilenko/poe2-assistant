@@ -23,6 +23,7 @@ mod craftplan;
 mod decline;
 mod filter;
 mod fits;
+mod improve;
 mod journey;
 mod lean;
 mod learn;
@@ -179,6 +180,23 @@ mod selftest {
             // (what it wears itself has to fit)
             let fit = |i: &std::collections::BTreeMap<String, crate::model::DetailItem>| i.iter().map(|(slot, x)| format!("{slot} {:?}", s.assistant.fits(&a, &x.raw, slot))).collect::<Vec<_>>().join(", ");
             println!("fits the final build, its own: {}", fit(&p.details.items));
+            let league = league(&req);
+            for (what, ssf, market) in [("trade", false, crate::craftplan::Market { budget: 10.0, prices: league.and_then(|l| crate::prices::known(&l)) }), ("alone", true, crate::craftplan::Market { budget: 10.0, prices: None })] {
+                let t = std::time::Instant::now();
+                match crate::improve::all(&s.assistant, &req, ssf, &market) {
+                    Ok(i) => {
+                        println!("improve, {what}: {} tried in {} ms, together {} for {:?}; nothing {:?}, locked {:?}", i.tried, t.elapsed().as_millis(), crate::assess::summary(&i.gain), i.cost, i.nothing, i.locked);
+                        for b in &i.items {
+                            println!("improve  {} {}: {} for {:?}", b.slot, b.name, crate::assess::summary(&b.gain), b.cost.words());
+                            let line = |k: &str, w: &crate::brain::Way| println!("improve    {k} {} | {} | {:?} {:?} {:?} | {}", w.title, w.gain.as_ref().map(crate::assess::summary).unwrap_or_default(), w.chance, w.price, w.takes, w.how.join(" "));
+                            b.plan.sure.iter().for_each(|w| line("sure", w));
+                            b.plan.luck.iter().for_each(|w| line("luck", w));
+                            b.plan.dear.iter().for_each(|w| line("dear", w));
+                        }
+                    }
+                    Err(e) => println!("improve, {what}: FAIL {e:#}"),
+                }
+            }
             // offers with something in their sockets already
             use serde_json::json;
             let offer = |runes: &[&str], says: &[&str]| {

@@ -1,4 +1,5 @@
 //! Native UI (GPUI + gpui-component): main window, in-game overlay, tray icon and global hotkeys.
+mod better;
 mod boss;
 mod coach;
 mod gear;
@@ -157,7 +158,7 @@ pub(crate) fn system_scale() -> f32 {
 }
 
 /// Tray icon (show / overlay / quit) and global hotkeys:
-///   Ctrl+Shift+Space — show/hide the overlay;  Ctrl+Shift+X — check the item on the clipboard.
+///   Ctrl+Shift+Space — show/hide the overlay;  Ctrl+Shift+PageDown — its next advice;  Ctrl+Shift+X — check the item on the clipboard.
 fn system_integration(store: Entity<Store>, cx: &mut App) {
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -165,10 +166,12 @@ fn system_integration(store: Entity<Store>, cx: &mut App) {
 
     let hk_overlay = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
     let hk_check = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyX);
+    let hk_next = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::PageDown);
     match GlobalHotKeyManager::new() {
         Ok(m) => {
             let _ = m.register(hk_overlay);
             let _ = m.register(hk_check);
+            let _ = m.register(hk_next);
             Box::leak(Box::new(m));
         }
         Err(e) => eprintln!("hotkeys unavailable: {e}"),
@@ -214,6 +217,10 @@ fn system_integration(store: Entity<Store>, cx: &mut App) {
             let _ = store.update(cx, |s, cx| {
                 if ev.id == hk_overlay.id() {
                     s.toggle_overlay(cx);
+                } else if ev.id == hk_next.id() {
+                    if s.overlay_on() {
+                        s.next_advice(cx);
+                    }
                 } else if ev.id == hk_check.id() {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         let t = cb.get_text().unwrap_or_default();

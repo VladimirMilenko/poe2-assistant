@@ -335,7 +335,7 @@ async fn settle(store: &Entity<Store>, secs: u64, cx: &mut AsyncApp) -> bool {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(secs) {
         cx.background_executor().timer(Duration::from_millis(100)).await;
-        if store.read_with(cx, |s, _| !s.busy && !crate::update::missing() && !s.brain_busy && !s.thinking_of_other() && !s.checking && !s.bulk_busy) {
+        if store.read_with(cx, |s, _| !s.busy && !crate::update::missing() && !s.brain_busy && !s.improve_busy && !s.thinking_of_other() && !s.checking && !s.bulk_busy) {
             return true;
         }
     }
@@ -378,6 +378,16 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
         store_character(&crate::config::StoredCharacter { hash: format!("{name}{level}"), at: 0, name: name.into(), json: v.to_string() });
     };
     let event = |name: &str| Event::Character { changed: true, level: None, name: name.into() };
+
+    // ── the overlay goes through the advice, and round again ──
+    let many = store.read_with(cx, |s, _| s.brain.as_ref().map_or(0, |p| p.steps.iter().map(|x| &x.title).collect::<std::collections::HashSet<_>>().len()));
+    let mut seen = vec![];
+    for _ in 0..many {
+        seen.extend(store.read_with(cx, |s, _| s.hud_title()));
+        store.update(cx, |s, cx| s.next_advice(cx));
+    }
+    let kinds = seen.iter().collect::<std::collections::HashSet<_>>().len();
+    check(many > 1 && kinds == many && store.read_with(cx, |s, _| s.hud_title()) == seen.first().cloned(), &format!("the overlay's next advice: {kinds} of {many}, then the first again"));
 
     // ── advice turned down, by hand and by the coach, and brought back ──
     let first = store.read_with(cx, |s, _| s.brain.as_ref().and_then(|p| p.steps.first().map(|x| (p.about(x), x.id.clone(), x.title.clone()))));
@@ -496,6 +506,7 @@ async fn drill(store: &Entity<Store>, cx: &mut AsyncApp) -> i32 {
     let done = settle(store, 60, cx).await;
     let back = store.read_with(cx, |s, _| worth(s));
     check(done && back == even && store.read_with(cx, |s, _| fits(s) && s.play() == play()), "back and forth in the middle of it: the numbers are the first ones again");
+    check(store.read_with(cx, |s, _| s.improved().map_or(false, |i| !i.items.is_empty())), "what to do to the items you wear is there, for the character as it is");
 
     // ── another character ──
     let other = "Someone else";

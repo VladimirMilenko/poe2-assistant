@@ -169,12 +169,20 @@ struct Worn<'a> {
     quality: f64,
     runes: Vec<String>,
     sockets: usize,
+    /// the stat an essence adds before anything else is done
+    grown: Option<Aff>,
+    /// the random one that came with it: a prefix?
+    filled: Option<bool>,
+}
+/// It can't be changed any more.
+pub fn locked(raw: &str) -> bool {
+    let is = |l: &str| ["Corrupted", "Mirrored", "Sanctified", "Unmodifiable"].iter().any(|w| l.strip_prefix(w).map_or(false, |r| r.is_empty() || r.trim() == ": true"));
+    raw.lines().any(|l| is(l.trim()))
 }
 impl<'a> Worn<'a> {
     /// None for what can't be changed any more, or isn't recognised.
     fn read(gd: &'a GameData, raw: &'a str) -> Option<Worn<'a>> {
-        let locked = |l: &str| ["Corrupted", "Mirrored", "Sanctified", "Unmodifiable"].iter().any(|w| l.strip_prefix(w).map_or(false, |r| r.is_empty() || r.trim() == ": true"));
-        if raw.lines().any(|l| locked(l.trim())) {
+        if locked(raw) {
             return None;
         }
         let item = crate::engine::parse_item(raw, gd)?;
@@ -194,12 +202,16 @@ impl<'a> Worn<'a> {
             quality: item.quality,
             sockets: (item.sockets as usize).max(runes.len()),
             runes,
+            grown: None,
+            filled: None,
         })
     }
     /// (prefixes, suffixes) that fit on top of what it has, with room for `side` of each.
     fn room(&self, side: usize) -> (usize, usize) {
         let p = self.affixes.iter().filter(|m| m.raw.t == "P").count();
-        (side.saturating_sub(p), side.saturating_sub(self.affixes.len() - p))
+        let (gp, gs) = self.grown.as_ref().map_or((0, 0), |g| if g.prefix { (1, 0) } else { (0, 1) });
+        let (fp, fs) = self.filled.map_or((0, 0), |p| if p { (1, 0) } else { (0, 1) });
+        (side.saturating_sub(p + gp + fp), side.saturating_sub(self.affixes.len() - p + gs + fs))
     }
     /// It with more stats.
     fn plus(&self, a: &Aff) -> String {
@@ -248,10 +260,24 @@ fn socket_limit(b: &Base) -> usize {
 /// The runes everybody finds, in the best tier for this level: (name, what it does here). Left out: what neither damage nor
 /// tankiness shows, and attributes you have enough of.
 fn runes_for<'g>(gd: &'g GameData, b: &Base, level: f64, now: &Stats) -> Vec<(&'g str, String)> {
+    let mut best: Vec<(&str, f64, &str, String)> = vec![];
+    for (family, l, n, does) in rune_tiers(gd, b, level, now) {
+        match best.iter_mut().find(|x| x.0 == family) {
+            Some(x) if x.1 < l => *x = (family, l, n, does),
+            Some(_) => {}
+            None => best.push((family, l, n, does)),
+        }
+    }
+    let mut v: Vec<(&str, String)> = best.into_iter().map(|x| (x.2, x.3)).collect();
+    v.sort();
+    v
+}
+/// The same in every tier: (family, level, name, what it does here).
+fn rune_tiers<'g>(gd: &'g GameData, b: &Base, level: f64, now: &Stats) -> Vec<(&'g str, f64, &'g str, String)> {
     let enough = |a: &str| now.g(a) >= now.g(&format!("Req{a}"));
     let ty = b.ty.to_lowercase();
     let kind = if is_armour(&b.ty) || b.ty == "Focus" { "armour" } else if is_caster(&b.ty) && b.st != "Warstaff" { "caster" } else { "weapon" };
-    let mut best: HashMap<&str, (f64, &str, String)> = HashMap::new();
+    let mut out = vec![];
     for r in gd.runes.iter().map(|r| &r.raw).filter(|r| r.ty == "Rune" && r.l <= level && (r.slot == kind || r.slot == ty)) {
         let Some(plain) = r.n.strip_suffix(" Rune") else { continue };
         let family = plain.strip_prefix("Lesser ").or(plain.strip_prefix("Greater ")).unwrap_or(plain);
@@ -265,14 +291,9 @@ fn runes_for<'g>(gd: &'g GameData, b: &Base, level: f64, now: &Stats) -> Vec<(&'
         if skip {
             continue;
         }
-        let e = best.entry(family).or_insert((-1.0, "", String::new()));
-        if r.l > e.0 {
-            *e = (r.l, r.n.as_str(), r.x.join(", "));
-        }
+        out.push((family, r.l, r.n.as_str(), r.x.join(", ")));
     }
-    let mut v: Vec<(&str, String)> = best.into_values().map(|x| (x.1, x.2)).collect();
-    v.sort();
-    v
+    out
 }
 fn quality_currency(b: &Base) -> Option<&'static str> {
     if is_armour(&b.ty) {
@@ -431,46 +452,70 @@ fn sure(q: &Ask, on: &Worn, title: String, how: Vec<String>, s: &Stats, takes: &
 
 /// Runes and quality.
 fn upkeep(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
+    let quality = more_quality(q, w, try_on)?;
+    Ok(quality.into_iter().chain(new_runes(q, w, true, None, try_on)?).collect())
+}
+fn more_quality(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
     let quality = quality_currency(w.base).filter(|_| w.quality < 20.0).and_then(|c| Some((c, w.with(&["Quality:"], &["Quality: 20".into()])?)));
-    let mut out = vec![];
     if let Some((c, t)) = quality {
         // each one gives 5% on a white item, 2% on a magic one and 1% on the rest (from player guides, so only "about")
         let uses = ((20.0 - w.quality) / match w.rarity.as_str() { "NORMAL" => 5.0, "MAGIC" => 2.0, _ => 1.0 }).ceil();
         if let Some(s) = try_on(std::slice::from_ref(&t))?.pop().flatten().filter(|s| worth(s, q.now) >= BETTER) {
             let how = format!("Use {c}s on it until its quality is 20%. That takes about {uses:.0}.{}", if uses > 5.0 { " Each one adds little to an item like this." } else { "" });
-            out.push(sure(q, w, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, &[(c, uses)], t));
+            return Ok(Some(sure(q, w, format!("Raise the quality of your {}", called(&w.name)), vec![how], &s, &[(c, uses)], t)));
         }
     }
-    out.extend(new_runes(q, w, try_on)?);
-    Ok(out)
+    Ok(None)
 }
 /// The best runes for something you wear, on their own. `free`: only where nothing is lost, so not in place of other runes.
 pub fn runes_for_worn(q: &Ask, free: bool, try_on: &mut Try) -> Result<Option<Found>> {
     match q.worn.and_then(|r| Worn::read(q.gd, r)).filter(|w| if free { w.rarity != "NORMAL" && w.runes.len() < socket_limit(w.base).max(w.sockets) } else { is_armour(&w.base.ty) }) {
-        Some(w) => new_runes(q, &w, try_on),
+        Some(w) => new_runes(q, &w, !free, None, try_on),
         None => Ok(None),
     }
 }
-fn new_runes(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
+/// The free sockets, or all of them when that's clearly better: the runes that are in already are lost then (`lose`: they may be).
+/// `budget`: only what's worth its price at that, in lower tiers too.
+fn new_runes(q: &Ask, w: &Worn, lose: bool, budget: Option<f64>, try_on: &mut Try) -> Result<Option<Found>> {
     let limit = if socket_limit(w.base) == 0 { 0 } else { socket_limit(w.base).max(w.sockets) };
-    // free sockets first. Runes that are in already are lost when others go in, so that has to be clearly better
-    let keep = if w.runes.len() < limit { w.runes.clone() } else { vec![] };
+    let gives = |f: &Option<Found>| f.as_ref().and_then(|f| f.way.gain.as_ref()).map_or(0.0, |g| g.value);
+    let add = if w.runes.len() < limit { rune_set(q, w, limit, w.runes.clone(), budget, try_on)? } else { None };
+    let swap = if lose && !w.runes.is_empty() && limit > 0 && known(q.gd, &w.runes) { rune_set(q, w, limit, vec![], budget, try_on)? } else { None };
+    Ok(if gives(&swap) >= gives(&add) + 3.0 * BETTER { swap } else { add })
+}
+fn rune_set(q: &Ask, w: &Worn, limit: usize, keep: Vec<String>, budget: Option<f64>, try_on: &mut Try) -> Result<Option<Found>> {
     let fill = limit - keep.len().min(limit);
-    let runes = if fill > 0 { runes_for(q.gd, w.base, q.level, q.now) } else { vec![] };
+    let runes = match budget {
+        Some(_) => rune_tiers(q.gd, w.base, q.level, q.now).into_iter().map(|x| (x.2, x.3)).collect(),
+        None => runes_for(q.gd, w.base, q.level, q.now),
+    };
+    let orbs = limit.saturating_sub(w.sockets);
+    let pays = |names: &[(&str, f64)], s: &Option<Stats>| budget.map_or(true, |b| affordable(q.cost(&[&[("Artificer's Orb", orbs as f64)][usize::from(orbs == 0)..], names].concat()), q.value(s), b));
     let sets: Vec<(&(&str, String), String)> = runes.iter().filter_map(|r| Some((r, w.with_runes(&[keep.clone(), vec![r.0.to_string(); fill]].concat())?))).collect();
     let res = try_on(&sets.iter().map(|s| s.1.clone()).collect::<Vec<_>>())?;
     let replaces = keep.is_empty() && !w.runes.is_empty();
-    if replaces && !known(q.gd, &w.runes) {
-        return Ok(None);
-    }
-    let best = sets.into_iter().zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
+    let best = sets.into_iter().zip(res).filter(|x| pays(&[(x.0.0.0, fill as f64)], &x.1)).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
     let Some((((name, does), text), Some(s))) = best.filter(|b| q.value(&b.1) >= if replaces { 3.0 * BETTER } else { BETTER }) else { return Ok(None) };
-    let orbs = limit.saturating_sub(w.sockets);
+    // two different ones may do more than two of the same: the second fire resistance rune can be one too many
+    let mut mixed = None;
+    if fill == 2 {
+        let pairs: Vec<(&(&str, String), String)> = runes.iter().filter(|r| r.0 != *name).filter_map(|r| Some((r, w.with_runes(&[keep.clone(), vec![name.to_string(), r.0.to_string()]].concat())?))).collect();
+        let res = try_on(&pairs.iter().map(|p| p.1.clone()).collect::<Vec<_>>())?;
+        let top = pairs.into_iter().zip(res).filter(|x| pays(&[(*name, 1.0), (x.0.0.0, 1.0)], &x.1)).filter_map(|(p, r)| Some((p, r?))).max_by(|x, y| worth(&x.1, q.now).total_cmp(&worth(&y.1, q.now)));
+        mixed = top.filter(|t| worth(&t.1, q.now) > worth(&s, q.now) + 0.5 * BETTER);
+    }
     let mut how = vec![];
     match orbs {
         0 => {}
         1 => how.push("Use an Artificer's Orb on it for a rune socket.".to_string()),
         _ => how.push(format!("Use {} Artificer's Orbs on it, one for each rune socket.", number(orbs))),
+    }
+    if let Some((((other, gives), text), s)) = mixed {
+        how.push(format!("The {name} gives: {}.", tidy(does)));
+        how.push(format!("The {other} gives: {}.", tidy(gives)));
+        how.extend(self::replaces(&w.runes).filter(|_| replaces));
+        let takes = [("Artificer's Orb", orbs as f64), (*name, 1.0), (*other, 1.0)];
+        return Ok(Some(sure(q, w, format!("Put {} and {} in your {}", article(name), article(other), called(&w.name)), how, &s, &takes[usize::from(orbs == 0)..], text)));
     }
     let put = if fill > 1 { format!("{} {name}s", number(fill)) } else { article(name) };
     how.push(format!("{}: {}.", if fill > 1 { "Each rune gives" } else { "The rune gives" }, tidy(does)));
@@ -562,21 +607,24 @@ pub fn finish(q: &Ask, try_on: &mut Try) -> Result<Option<Finished>> {
 
 /// One more stat on the item you wear: an essence (sure) or an orb (luck). Neither takes anything off it.
 fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
-    let mut out = vec![];
-    if w.rarity == "NORMAL" && w.ilvl > 0.0 && q.level >= 5.0 {
-        out.extend(rare_from_white(q, w, try_on)?);
-    }
-    if w.ilvl <= 0.0 || w.affixes.is_empty() || !matches!(w.rarity.as_str(), "MAGIC" | "RARE") {
-        return Ok(out);
-    }
-    let magic = w.rarity == "MAGIC";
-    let taken: Vec<&str> = w.affixes.iter().map(|m| m.raw.g.as_str()).collect();
-    let free = w.room(if magic { 1 } else { 3 });
-    if magic {
+    let sure = essence_on(q, w, None, try_on)?.map(|x| x.0);
+    Ok(sure.into_iter().chain(orb_on(q, w, try_on)?).collect())
+}
+/// It has stats, all of them known, and more can be added.
+fn takes_more(w: &Worn) -> bool {
+    w.ilvl > 0.0 && !w.affixes.is_empty() && matches!(w.rarity.as_str(), "MAGIC" | "RARE")
+}
+/// The essence that does most for a magic item, and the stat it gives. `budget`: only one that's worth its price at that.
+fn essence_on(q: &Ask, w: &Worn, budget: Option<f64>, try_on: &mut Try) -> Result<Option<(Found, Aff)>> {
+    if takes_more(w) && w.rarity == "MAGIC" {
+        let taken: Vec<&str> = w.affixes.iter().map(|m| m.raw.g.as_str()).collect();
+        let free = w.room(1);
         let es: Vec<(&Essence, Aff)> = usable(q, w.base, w.ilvl).into_iter().filter(|(_, a)| !taken.contains(&a.group.as_str())).collect();
         let texts: Vec<String> = es.iter().map(|(_, a)| w.plus(a)).collect();
         let res = try_on(&texts)?;
-        let best = es.iter().zip(texts).zip(res).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
+        let augment = [("Orb of Augmentation", 1.0)];
+        let pays = |e: &Essence, s: &Option<Stats>| budget.map_or(true, |b| affordable(q.cost(&[&augment[usize::from(free == (0, 0))..], &[(e.name.as_str(), 1.0)]].concat()), q.value(s), b));
+        let best = es.iter().zip(texts).zip(res).filter(|x| pays(x.0.0.0, &x.1)).max_by(|x, y| q.value(&x.1).total_cmp(&q.value(&y.1)));
         if let Some((((e, a), text), Some(s))) = best.filter(|b| q.value(&b.1) >= BETTER) {
             let (mut how, mut takes) = (vec![], vec![(e.name.as_str(), 1.0)]);
             if free != (0, 0) {
@@ -584,25 +632,127 @@ fn add_to_worn(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Vec<Found>> {
                 how.push("First use an Orb of Augmentation on it: it has room for one more stat.".to_string());
             }
             how.push(format!("Use {} on it. It becomes rare, keeps its stats, and always gets: {}.", article(&e.name), stat(a)));
-            out.push(sure(q, w, format!("Use {} on your {}", article(&e.name), called(&w.name)), how, &s, &takes, text));
+            return Ok(Some((sure(q, w, format!("Use {} on your {}", article(&e.name), called(&w.name)), how, &s, &takes, text), a.clone())));
         }
     }
+    Ok(None)
+}
+/// One more stat at random.
+fn orb_on(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
+    if w.rarity == "NORMAL" && w.ilvl > 0.0 && q.level >= 5.0 {
+        return rare_from_white(q, w, try_on);
+    }
+    if !takes_more(w) {
+        return Ok(None);
+    }
+    let magic = w.rarity == "MAGIC";
+    let taken: Vec<&str> = w.affixes.iter().map(|m| m.raw.g.as_str()).chain(w.grown.as_ref().map(|g| g.group.as_str())).collect();
+    let free = w.room(if magic { 1 } else { 3 });
     let (orb, free, what) = match (magic, free) {
         (true, (0, 0)) => ("Regal Orb", w.room(3), "It becomes rare, keeps its stats and gets one more at random."),
         (true, f) => ("Orb of Augmentation", f, "It keeps its stat and gets a second one at random."),
-        (false, (0, 0)) => return Ok(out),
+        (false, (0, 0)) => return Ok(None),
         (false, f) => ("Exalted Orb", f, "It keeps its stats and gets one more at random."),
     };
     let all: Vec<Aff> = pool(q.gd, w.base, w.ilvl).into_iter().filter(|a| (if a.prefix { free.0 } else { free.1 }) > 0 && !taken.contains(&a.group.as_str())).collect();
     // with a stat for a higher level than yours you couldn't wear it any more
     if all.is_empty() || all.iter().any(|a| asks(a.lvl) > q.level) {
-        return Ok(out);
+        return Ok(None);
     }
     if let Some((chance, gain)) = one_more(q, &all, try_on, &|a| w.plus(a))?.filter(|x| x.0 >= LEAST) {
         let how = vec![format!("{what} At worst that's a stat that does nothing for you.")];
-        out.push(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), called(&w.name)), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]), takes: uses(&[(orb, 1.0)]), on: w.name.clone() }, item: None, typical: None });
+        return Ok(Some(Found { way: Way { kind: WayKind::CraftWorn, title: format!("Use {} on your {}", article(orb), called(&w.name)), how, chance: Some(chance), estimate: true, gain: Some(gain), price: q.cost(&[(orb, 1.0)]), takes: uses(&[(orb, 1.0)]), on: w.name.clone() }, item: None, typical: None }));
     }
-    Ok(out)
+    Ok(None)
+}
+
+/// Everything worth doing to an item you wear.
+#[derive(Clone, Debug)]
+pub struct Improved {
+    /// in order, each with what it gives on top of the ones before it
+    pub sure: Vec<Way>,
+    /// what may help after that
+    pub luck: Option<Way>,
+    /// would help, but costs more than it's worth
+    pub dear: Vec<Way>,
+    /// the item with the sure ones done, and you with it on
+    pub item: String,
+    pub stats: Stats,
+}
+/// Is it worth its price? A few percent may cost all you want to spend, one percent a quarter of it.
+fn affordable(price: Option<f64>, value: f64, budget: f64) -> bool {
+    price.map_or(true, |p| p <= budget.max(1.0) * (value / 0.04).min(1.0))
+}
+fn fair(w: &Way, budget: f64) -> bool {
+    affordable(w.price, w.gain.as_ref().map_or(0.0, |g| g.value), budget)
+}
+/// What a step of `improve` was.
+enum Did {
+    Quality,
+    Runes,
+    /// the stat it gives, and the side of the random one that came before it
+    Essence(Aff, Option<bool>),
+    Tier,
+}
+/// `ask.worn` is the item, `ask.now` you. None: it can't be changed, or isn't recognised.
+pub fn improve(ask: &Ask, try_on: &mut Try) -> Result<Option<Improved>> {
+    let Some(raw) = ask.worn.filter(|r| Worn::read(ask.gd, r).is_some()) else { return Ok(None) };
+    let budget = ask.market.budget;
+    let mut out = Improved { sure: vec![], luck: None, dear: vec![], item: raw.to_string(), stats: ask.now.clone() };
+    let mut grown: Option<(Aff, Option<bool>)> = None;
+    // (once each: new runes would go in place of the ones just bought, and the bench step isn't seen in the item's text)
+    let (mut runes_in, mut tier_up) = (false, false);
+    // (each kind comes up once, so this is more than enough)
+    for _ in 0..6 {
+        let (text, had) = (out.item.clone(), grown.clone());
+        let now = out.stats.clone();
+        let q = Ask { gd: ask.gd, essences: ask.essences, worn: Some(&text), base: ask.base, level: ask.level, ssf: ask.ssf, market: ask.market, now: &now, with_target: &now, cant_buy: true };
+        let Some(mut w) = Worn::read(q.gd, &text) else { break };
+        if let Some((stat, filled)) = had {
+            w.rarity = "RARE".into();
+            (w.grown, w.filled) = (Some(stat), filled);
+        }
+        // quality takes fewer on a magic item than on a rare one, so an essence comes after it
+        let mut found: Vec<(Found, Did)> = more_quality(&q, &w, try_on)?.into_iter().map(|f| (f, Did::Quality)).collect();
+        if !runes_in {
+            let best = new_runes(&q, &w, true, None, try_on)?;
+            // the best ones are too dear: lesser ones may do
+            let lesser = if best.as_ref().map_or(false, |f| !fair(&f.way, budget)) { new_runes(&q, &w, true, Some(budget), try_on)? } else { None };
+            found.extend(best.into_iter().chain(lesser).map(|f| (f, Did::Runes)));
+        }
+        if !found.iter().any(|f| fair(&f.0.way, budget)) {
+            let (p, s) = w.room(1);
+            let filled = (p + s > 0).then_some(p > 0);
+            let best = essence_on(&q, &w, None, try_on)?;
+            let other = if best.as_ref().map_or(false, |f| !fair(&f.0.way, budget)) { essence_on(&q, &w, Some(budget), try_on)? } else { None };
+            found.extend(best.into_iter().chain(other).map(|(f, a)| (f, Did::Essence(a, filled))));
+            if !tier_up {
+                found.extend(one_tier_up(&q, &w, try_on)?.map(|f| (f, Did::Tier)));
+            }
+        }
+        let (good, dear): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| fair(&f.0.way, budget));
+        // (what's too dear now may not be later, and the other way round: the last word counts)
+        out.dear = dear.into_iter().map(|f| f.0.way).filter(|w| w.gain.as_ref().map_or(false, |g| g.value >= 2.0 * BETTER)).collect();
+        let Some((best, did)) = good.into_iter().max_by(|x, y| score(&x.0.way, budget).total_cmp(&score(&y.0.way, budget))) else {
+            out.luck = orb_on(&q, &w, try_on)?.map(|f| f.way).filter(|x| x.price.map_or(true, |p| p <= budget.max(1.0)));
+            let (p, s) = w.room(3);
+            if let Some(l) = out.luck.as_mut().filter(|_| w.rarity == "RARE" && p + s > 1) {
+                l.how.push(format!("It has room for {} more, one orb each.", number(p + s)));
+            }
+            break;
+        };
+        let Some(item) = best.item else { break };
+        let Some(stats) = try_on(std::slice::from_ref(&item))?.pop().flatten() else { break };
+        (out.item, out.stats) = (item, stats);
+        match did {
+            Did::Quality => {}
+            Did::Runes => runes_in = true,
+            Did::Essence(stat, filled) => grown = Some((stat, filled)),
+            Did::Tier => tier_up = true,
+        }
+        out.sure.push(best.way);
+    }
+    Ok(Some(out))
 }
 /// The item you wear has no stats yet: there's nothing on it to lose.
 fn rare_from_white(q: &Ask, w: &Worn, try_on: &mut Try) -> Result<Option<Found>> {
@@ -908,6 +1058,10 @@ mod tests {
         let gd = game();
         let w = Worn::read(&gd, RING).unwrap();
         assert_eq!((w.name.as_str(), w.ilvl, w.affixes.len(), w.room(3)), ("Golem Grasp", 25.0, 2, (2, 2)));
+        // an essence's suffix, and the random prefix before it
+        let mut grown = Worn::read(&gd, RING).unwrap();
+        (grown.grown, grown.filled) = (Some(Aff { prefix: false, ..Default::default() }), Some(true));
+        assert_eq!(grown.room(3), (1, 1));
         assert!(w.plus(&Aff { lines: vec!["+(5-8) to Strength".into()], ..Default::default() }).ends_with("Resistance\n{range:0.5}+(5-8) to Strength"));
         assert!(Worn::read(&gd, &format!("{RING}\nCorrupted")).is_none());
         // a stat the data doesn't know: it isn't clear what fits

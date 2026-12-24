@@ -152,6 +152,8 @@ pub struct Store {
     pub session_present: bool,
     pub plan_busy: bool,
     pub overlay_visible: bool,
+    /// advice passed over in the overlay, by title (`next_advice`); the plan itself keeps it
+    pub hud_skipped: std::collections::HashSet<String>,
     pub area_level: Option<u32>,
     /// the same area as the log calls it: "G1_4", "MapUberBoss_Monolith"
     pub area_code: Option<String>,
@@ -177,6 +179,10 @@ pub struct Store {
     pub flash_at: Option<Instant>,
     pub uniques: Option<Result<Vec<crate::shop::UniquePick>, String>>,
     pub uniques_busy: bool,
+    /// what to do to the items you wear (`improve`)
+    improve: Option<crate::improve::Improve>,
+    pub improve_busy: bool,
+    improve_no: u64,
     /// last waystone checked: (report, when, copied in game)
     pub way: Option<(crate::waystone::WayReport, Instant, bool)>,
     /// the character's league (from the last account sync), refreshed after each analysis
@@ -295,6 +301,7 @@ impl Store {
             session_present: config::trade_session().is_some(),
             plan_busy: false,
             overlay_visible,
+            hud_skipped: Default::default(),
             area_level: None,
             area_code: None,
             death: None,
@@ -314,6 +321,9 @@ impl Store {
             flash_at: None,
             uniques: None,
             uniques_busy: false,
+            improve: None,
+            improve_busy: false,
+            improve_no: 0,
             way: None,
             league_name: None,
             misc: None,
@@ -570,6 +580,8 @@ impl Store {
         self.plan_no.fetch_add(1, Ordering::SeqCst);
         self.ways.forget();
         (self.coach, self.shop, self.uniques) = (None, None, None);
+        (self.improve, self.improve_busy) = (None, false);
+        self.improve_no += 1;
         self.slot_finds.clear();
         self.shop_auto_at = None; // the list for this one hasn't run yet
         if old.0 != new.0 {
@@ -799,6 +811,7 @@ impl Store {
                         s.offers_into_plan();
                         s.path_art(cx);
                         s.ways.asked = Some(ctx);
+                        s.improve_worn(cx);
                         s.think_of_other(cx);
                     }
                     Err(e) => {
@@ -1076,6 +1089,7 @@ impl Store {
         }
         let offers: Vec<&crate::shop::Buy> = self.slot_finds.values().flatten().flat_map(|f| f.buys.iter().take(6)).chain(self.shop.iter().flatten().flat_map(|p| &p.best)).collect();
         let mut names: Vec<&String> = self.brain.iter().flat_map(|p| &p.steps).flat_map(|x| &x.ways).flat_map(|w| &w.takes).map(|t| &t.0).collect();
+        names.extend(self.improve.iter().flat_map(|i| &i.items).flat_map(|b| b.plan.sure.iter().chain(&b.plan.luck)).flat_map(|w| &w.takes).map(|t| &t.0));
         names.extend(offers.iter().flat_map(|b| &b.exact.takes).map(|t| &t.0));
         names.extend(self.check.iter().filter_map(|x| x.finish.as_ref()?.item.as_ref()).flat_map(|f| &f.takes).map(|t| &t.0));
         let prices = self.prices();
@@ -1893,6 +1907,7 @@ impl Store {
         self.shop = None;
         self.slot_finds.clear();
         self.uniques = None;
+        self.improve = None;
         self.analyze(cx);
     }
     pub fn set_play_mode(&mut self, ssf: Option<bool>, hardcore: Option<bool>, cx: &mut Context<Self>) {
@@ -1906,6 +1921,54 @@ impl Store {
             self.think(cx); // with or without "buy" steps
         }
         cx.notify();
+    }
+    /// What to do to the items you wear, for the character as it is (about a second; nothing is asked of any website).
+    pub fn improve_worn(&mut self, cx: &mut Context<Self>) {
+        let (Some(a), Some(req)) = (self.analysis.clone().filter(|a| a.you.is_some()), self.made_from.clone()) else { return };
+        self.improve_no += 1;
+        self.improve_busy = true;
+        cx.notify();
+        let (no, svc, ssf) = (self.improve_no, self.svc.clone(), self.ssf_mode());
+        let mut market = crate::craftplan::Market { budget: self.st.shop_budget.max(1.0), prices: None };
+        let league = self.league_name.clone().filter(|_| !ssf);
+        let rx = bg(move || {
+            market.prices = league.and_then(|l| crate::prices::known(&l));
+            // (something else may be calculated in between: then once more)
+            let mut tries = 0;
+            loop {
+                match crate::improve::all(&svc.assistant, &req, ssf, &market) {
+                    Err(e) if tries < 3 && e.to_string() == "stale" => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                    }
+                    r => return r.map_err(|e| format!("{e:#}")),
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
+            let _ = this.update(cx, |s, cx| {
+                if s.improve_no != no {
+                    return; // a newer one is on its way
+                }
+                s.improve_busy = false;
+                match r {
+                    Ok(i) => {
+                        s.improve = Some(i).filter(|i| Some(i.key.as_str()) == a.key.as_deref());
+                        s.path_art(cx);
+                    }
+                    Err(e) => crate::logfile::log(format!("making gear better: {e}")),
+                }
+                s.think_of_other(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// The answer to that, if it's about the character as it is.
+    pub fn improved(&self) -> Option<&crate::improve::Improve> {
+        let key = self.analysis.as_ref().and_then(|a| a.key.as_deref())?;
+        self.improve.as_ref().filter(|i| i.key == key)
     }
     /// Uniques you can wear now that are upgrades, priced on trade (unless solo self-found).
     pub fn find_uniques(&mut self, cx: &mut Context<Self>) {

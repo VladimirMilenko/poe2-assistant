@@ -302,6 +302,7 @@ impl MainView {
                     .child(head)
                     .when(!s.ssf_mode(), |d| d.child(self.shop(s, &store, &me))),
             )
+            .children(self.better_section(s, &|slot: &str| ideal(slot).map(|d| d.value), &me))
             .child(section("What you wear", Some(about.into())).child(rows(slots.iter().map(|(slot, p)| self.slot_row(s, &a, slot, p, ideal(slot).map(|d| d.value), step(slot), &store, &me)))))
             .child(self.uniques(s, &store));
 
@@ -367,8 +368,10 @@ impl MainView {
         let mut d = col().gap(px(S24));
 
         // what to do, when the plan starts with this slot (the page's sentence says what and why)
+        let mine = s.improved().and_then(|i| i.items.iter().find(|b| b.slot == slot));
         if let Some(st) = step {
-            if st.kind == StepKind::Wear || on_worn(st) {
+            // (what to do to it stands below)
+            if st.kind == StepKind::Wear || on_worn(st) && mine.is_none() {
                 let takes = st.ways.first().filter(|_| on_worn(st)).and_then(|w| super::path::of_way(s, w, slot));
                 d = d.child(col().gap(px(S4)).children(takes).children((!st.how.is_empty()).then(|| how_lines(&st.how, false))));
             }
@@ -448,7 +451,13 @@ impl MainView {
             let what = if loss.is_some() { "What each line of it gives you." } else { "What's on it." };
             d = d.child(self.fold(&format!("own-{slot}"), format!("Your {}", it.summary.display_name()), Some(format!("{}. {what}", kind_line(&it.summary)).into()), None, || wear.into_any_element(), me));
         }
-        if let Some(e) = eng {
+        if let Some(b) = mine {
+            let new = eng.and_then(|_| slot_values(a).into_iter().find(|v| v.slot == slot)?.upgrade).map(|d| d.value);
+            d = d.child(col().gap(px(S4)).child(label("Make yours better")).child(self.better_item(s, b, new)));
+        } else if s.improved().is_some() && cur.is_some() {
+            let locked = s.improved().map_or(false, |i| i.locked.iter().any(|x| x == slot));
+            d = d.child(small(if locked { "It's corrupted or mirrored, so the app doesn't suggest changes to it." } else { "Nothing you could add to it is worth the trouble right now." }));
+        } else if let Some(e) = eng {
             let mut tips: Vec<String> = e.craft.iter().chain(e.notes.iter()).map(|t| sentences(t)).collect();
             if !e.runes.is_empty() && !tips.iter().any(|t| t.to_lowercase().contains("best rune")) {
                 tips.push(format!("Runes that fit: {}.", list(&e.runes.iter().take(3).map(|r| r.name.clone()).collect::<Vec<_>>())));
@@ -480,6 +489,7 @@ impl MainView {
             st2.update(cx, |s, cx| {
                 s.st.shop_budget = b;
                 s.save(cx);
+                s.improve_worn(cx); // (what's worth its price depends on it)
             })
         });
         let (st3, me2) = (store.clone(), me.clone());

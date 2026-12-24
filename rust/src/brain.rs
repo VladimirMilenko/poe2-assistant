@@ -465,7 +465,7 @@ fn spirit_short(s: &Stats) -> f64 {
     s.get("SpiritUnreserved").map_or(0.0, |v| (-v).max(0.0))
 }
 /// Not to be had at any price: it stops something from working, or in maps it costs a resistance (`maps::keeps_caps`).
-fn breaks(after: &Stats, before: &Stats) -> bool {
+pub fn breaks(after: &Stats, before: &Stats) -> bool {
     stops(after, before) || !crate::maps::keeps_caps(after, before)
 }
 /// Would `after` stop something from working that works now (attribute requirements, spirit), or need an item that can't be

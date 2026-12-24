@@ -314,7 +314,7 @@ impl Render for OverlayView {
                 None => "PoE2 Assistant".to_string(),
             };
             let head = self.header(Card::Hud, label(who).into_any_element(), cx).into_any_element();
-            let hud = hud_body(store.read(cx));
+            let hud = hud_body(store.read(cx), &store);
             let card = panel(CARD_W).relative().child(rect_tracker(self.rect.clone()));
             return root.child(card.child(col().gap(px(S4)).px(px(S16)).pt(px(S8)).pb(px(S16)).child(head).child(hud)));
         }
@@ -360,8 +360,39 @@ fn area_danger(s: &Store, a: &crate::model::Analysis) -> Option<String> {
     (above >= 3.0 && crate::road::in_campaign(code, level)).then(|| format!("This area is {above:.0} levels above you. Play carefully."))
 }
 
+impl Store {
+    /// The plan's steps, else the best tips.
+    fn hud_advice(&self) -> Vec<(String, Option<Promise>)> {
+        match (&self.brain, &self.analysis) {
+            (Some(p), _) => p.steps.iter().map(|x| (x.title.clone(), Some(Promise::of(x)))).collect(),
+            (None, Some(a)) if a.you.is_some() => build_advice(a).into_iter().map(|x| (x.title, x.impact.map(|d| super::home::tip_promise(&x.id, &d)))).collect(),
+            _ => vec![],
+        }
+    }
+    /// The one on the overlay: the first that wasn't passed over.
+    fn hud_at(&self, all: &[(String, Option<Promise>)]) -> usize {
+        all.iter().position(|x| !self.hud_skipped.contains(&x.0)).unwrap_or(0)
+    }
+    #[cfg(feature = "shots")]
+    pub fn hud_title(&self) -> Option<String> {
+        let all = self.hud_advice();
+        all.get(self.hud_at(&all)).map(|x| x.0.clone())
+    }
+    /// Not this now: the overlay shows the next one. After the last it begins again.
+    pub fn next_advice(&mut self, cx: &mut Context<Self>) {
+        let all = self.hud_advice();
+        if let Some((title, _)) = all.get(self.hud_at(&all)) {
+            self.hud_skipped.insert(title.clone());
+        }
+        if all.iter().all(|x| self.hud_skipped.contains(&x.0)) {
+            self.hud_skipped.clear();
+        }
+        cx.notify();
+    }
+}
+
 /// The HUD, most urgent first: what just killed you, the next thing to do, your numbers, what's wrong.
-fn hud_body(s: &Store) -> Div {
+fn hud_body(s: &Store, store: &Entity<Store>) -> Div {
     let Some(a) = s.analysis.as_ref().filter(|a| a.you.is_some()) else {
         return small(if s.waiting() { "Reading your character…" } else if s.busy { "Working out your numbers…" } else { "Open the assistant to load your character." });
     };
@@ -380,20 +411,30 @@ fn hud_body(s: &Store) -> Div {
     }
 
     // the next step: from the plan, else the best tip
-    let mut next: Vec<(String, Option<Promise>)> = match &s.brain {
-        Some(p) => p.steps.iter().map(|x| (x.title.clone(), Some(Promise::of(x)))).collect(),
-        None => build_advice(a).into_iter().map(|x| (x.title, x.impact.map(|d| super::home::tip_promise(&x.id, &d)))).collect(),
-    };
-    next.truncate(2);
-    let mut next = next.into_iter();
-    if let Some((t, d)) = next.next() {
+    let all = s.hud_advice();
+    let (at, many) = (s.hud_at(&all), all.len());
+    let then = all.iter().skip(at + 1).find(|x| !s.hud_skipped.contains(&x.0)).map(|x| x.0.clone());
+    if let Some((t, d)) = all.into_iter().nth(at) {
+        let store = store.clone();
+        let button = div()
+            .id("hud-next")
+            .flex_none()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .bg(ca(0xffffff, 0.08))
+            .hover(|d| d.bg(ca(0xffffff, 0.14)))
+            .cursor_pointer()
+            .child(small("Next advice"))
+            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.next_advice(cx)));
         out = out.child(
             col()
                 .gap(px(S4))
                 .children(s.boss_aim().map(|b| label(format!("Getting ready for {}", b.name))))
                 .child(title(t))
                 .children(d.map(|d| d.main()))
-                .children(next.next().map(|(t, _)| small(format!("Then: {t}")))),
+                .children(then.map(|t| small(format!("Then: {t}"))))
+                .children((many > 1).then(|| row().justify_between().pt(px(S4)).child(label(format!("{} of {many}", at + 1))).child(button))),
         );
     }
 

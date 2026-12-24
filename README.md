@@ -74,6 +74,7 @@ It's one `.exe`, with no Node, browser or Electron.
 - **Overlay:** transparent, always on top, and click-through except over its cards, which can be dragged.
 - **Tray icon and global hotkeys:**
   - **Ctrl+Shift+Space** shows or hides the overlay;
+  - **Ctrl+Shift+Page Down** shows the overlay's next piece of advice;
   - **Ctrl+Shift+X** checks the item on the clipboard.
 - **Path of Building's Lua engine does all the game math.** It runs in a child process (`poe2-helper.exe --pob-host`) that loads PoB's own `lua51.dll` and our `pob-bridge/bridge.lua`, which is compiled into the exe.
 - **Everything else is Rust:** item engine, combat model, advice, PoE account OAuth, game-log watcher, clipboard watcher, trade, and the Claude coach.
