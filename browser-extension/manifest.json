@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "PoE2 Assistant for the trade site",
+  "version": "1.0",
+  "description": "Shows what each item on the Path of Exile 2 trade site would do for your character. Needs the PoE2 Assistant app running on this PC.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAk4Dr6QvCEmneUjYhpFS6ZaMzbAByqOO9+70DDkhKeBBT5w1cIkOL0bYXjtJNqaCpYpWgcgTy28Iy83tEI/dbdrv9XseoOhFKndOdG7JkQxVSXZwAoxRKyjNP1KDLKx5Pi0I+sPy/dtLUk3/V766aK8tHwGQlFcML26ZLCQzUe7PgiOkA5nSv46h9TZkpppb7Wq9NeOxEhqJNru3XfFri63zRP58efJinHkMhuN9QZgAy8KFP7//B6SBTXqckd9olbOzX0kjU6bc8MyQbesnQmqDNx9dVgppwfPPRqPQdzFp6VtEF/jJWt5EefdgwuDmelWgsbGavxMhjGYM8JL48gQIDAQAB",
+  "minimum_chrome_version": "111",
+  "icons": {
+    "128": "icon.png"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.pathofexile.com/trade2*",
+        "https://*.pathofexile2.com/trade*",
+        "https://pathofexile2.com/trade*"
+      ],
+      "js": [
+        "tap.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*.pathofexile.com/trade2*",
+        "https://*.pathofexile2.com/trade*",
+        "https://pathofexile2.com/trade*"
+      ],
+      "js": [
+        "page.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

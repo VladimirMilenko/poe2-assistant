@@ -106,7 +106,7 @@ pub struct ShopPlan {
 }
 
 /// A listing's price in Exalted Orbs, and what is asked if that's another currency. None: no price, or no rate known for it.
-fn price_ex(listing: &Value, rates: Option<&crate::prices::Prices>) -> Option<(f64, Option<(f64, String)>)> {
+pub fn price_ex(listing: &Value, rates: Option<&crate::prices::Prices>) -> Option<(f64, Option<(f64, String)>)> {
     let p = &listing["price"];
     let (n, c) = (p["amount"].as_f64()?, p["currency"].as_str()?);
     if c == "exalted" { Some((n, None)) } else { Some((n * rates?.of(c)?, Some((n, c.to_string())))) }
@@ -226,7 +226,7 @@ fn find(s: &crate::model::EngineSlot, level: f64, ids: &std::collections::HashMa
 }
 
 /// What's still to be done to an offer (`Assistant::finish_new`) that makes it better: the verdict then, in words, and what it costs.
-fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64, crate::craftplan::Finished)> {
+pub fn finished(assistant: &Assistant, a: &crate::model::Analysis, c: &crate::model::CompareResult, raw: &str, now: &crate::assess::DropVerdict, league: &str) -> Option<(crate::assess::DropVerdict, String, f64, crate::craftplan::Finished)> {
     // (no rune makes up for this much)
     if now.delta.value < -0.4 {
         return None;
@@ -400,7 +400,10 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
 /// What an offer is worth buying: its gain, less up to a quarter of it for a price that takes the whole budget. So the strongest one
 /// wins, unless another gives nearly as much for clearly less.
 fn worth_buying(b: &Buy, budget: f64) -> f64 {
-    b.value * (1.0 - 0.25 * (b.total() / budget.max(1.0)).min(2.0))
+    worth(b.value, b.total(), budget)
+}
+pub fn worth(value: f64, cost: f64, budget: f64) -> f64 {
+    value * (1.0 - 0.25 * (cost / budget.max(1.0)).min(2.0))
 }
 /// What may be given up at most for one that also fits the finished build: less than what counts as an upgrade, and a tenth of the gain.
 const CLOSE: f64 = 0.015;

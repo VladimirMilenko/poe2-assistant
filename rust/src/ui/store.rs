@@ -342,6 +342,12 @@ impl Store {
             shop_key: String::new(),
             uniques_key: String::new(),
         };
+        if s.st.trade_page && !offline() {
+            // (a newer app brings a newer extension: it reloads itself when it hears so)
+            if let Err(e) = crate::tradepage::write_files().and_then(|_| s.svc.page.start(&s.svc)) {
+                crate::logfile::log(format!("trade page: {e:#}"));
+            }
+        }
         // Path of Building and app updates: at start, then every 6 hours
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
@@ -520,6 +526,9 @@ impl Store {
                 }
             }
             Event::Advice(c) => self.on_advice(c, cx),
+            Event::TradePage(tx) => {
+                let _ = tx.send(self.for_trade_page());
+            }
             Event::Engine { ready } => {
                 // (asked for before it was here)
                 if ready {
@@ -1308,6 +1317,32 @@ impl Store {
         // listings fetched without the session have no tokens: search again next time
         self.slot_finds.clear();
         self.toast(if v.is_empty() { "Trade site sign-in removed." } else { "Trade site sign-in saved. Search again, and one click reaches the seller." }, Tone::Green, cx);
+        cx.notify();
+    }
+    fn for_trade_page(&self) -> crate::tradepage::Now {
+        use crate::tradepage::{Now, Ready};
+        if !self.st.configured() {
+            return Now::Not("nobody", "Connect your character in PoE2 Assistant first.");
+        }
+        let Some(a) = self.analysis.as_ref().filter(|a| a.you.is_some() && !self.waiting()) else {
+            return if self.error.is_some() { Now::Not("nobody", "PoE2 Assistant couldn't read your character. Open the app to see why.") } else { Now::Not("reading", "PoE2 Assistant is still reading your character…") };
+        };
+        Now::Ready(Box::new(Ready { req: self.request(), who: format!("{}, level {}", a.you().state.who(), a.you().state.level), misc: self.misc.clone(), league: self.league().unwrap_or_default(), budget: self.st.shop_budget }))
+    }
+    /// The browser extension: put its files where the browser can load them, and answer it from now on.
+    pub fn use_trade_page(&mut self, on: bool, cx: &mut Context<Self>) {
+        let done = if on { crate::tradepage::write_files().and_then(|_| self.svc.page.start(&self.svc)) } else { Ok(self.svc.page.stop()) };
+        match done {
+            Ok(()) => {
+                self.st.trade_page = on;
+                self.save(cx);
+                if on {
+                    cx.write_to_clipboard(ClipboardItem::new_string(crate::tradepage::folder().display().to_string()));
+                }
+                self.toast(if on { "Ready, and the folder's path is copied. Now load it in your browser." } else { "The app no longer answers the browser extension." }, Tone::Green, cx);
+            }
+            Err(e) => self.toast(format!("{e:#}"), Tone::Red, cx),
+        }
         cx.notify();
     }
     /// Whisper the seller (the game sends it) or travel to their hideout, through the trade site.

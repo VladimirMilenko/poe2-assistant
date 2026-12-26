@@ -317,6 +317,32 @@ impl MainView {
                 .child(small("Treat it like a password. It stays on this PC and is only sent to pathofexile.com. Logging out on the website ends it.").max_w(px(620.)))
                 .into_any_element()
         };
+        let page = || {
+            let step = |n: &str, t: &str| row().items_start().gap(px(S12)).child(fact(n.to_string()).w(px(12.)).flex_none().text_color(c(FAINT))).child(fact(t.to_string()).flex_1());
+            let on_ = s.st.trade_page;
+            inside("On pathofexile.com's trade site, every item then shows what it would do for your character, under its price. For Chrome, Edge, Brave and the like.")
+                .child(
+                    col()
+                        .gap(px(S4))
+                        .max_w(px(620.))
+                        .child(step("1", "Press the button below. It turns this on and copies a folder's path."))
+                        .child(step("2", "In your browser's address bar, type chrome://extensions (Edge: edge://extensions) and turn on Developer mode."))
+                        .child(step("3", "Press Load unpacked, paste the path into the window's address bar, press Enter, then Select Folder."))
+                        .child(step("4", "Load the trade site again.")),
+                )
+                .child(
+                    row()
+                        .gap(px(S16))
+                        .child(quiet("page-on", if on_ { "Copy the path again" } else { "Turn on and copy the path" }).on_click(on(store, |s, cx| s.use_trade_page(true, cx))))
+                        .when(on_, |r| r.child(link("page-off", "Turn off").on_click(on(store, |s, cx| s.use_trade_page(false, cx))))),
+                )
+                .child(small(match s.svc.page.seen() {
+                    _ if !on_ => "The app has to be running while you shop. The extension talks to nothing but this app, and asks nothing extra of the trade site.".to_string(),
+                    Some(t) => format!("It works. The extension last asked: {}.", ago(t)),
+                    None => "The extension hasn't asked anything since the app started.".to_string(),
+                }).max_w(px(620.)))
+                .into_any_element()
+        };
         let setups = || {
             let (input, st2) = (self.profile_input.clone(), store.clone());
             let save = quiet("pf-save", "Save what I have now").on_click(move |_, window, cx| {
@@ -346,6 +372,7 @@ impl MainView {
         vec![
             self.fold("ai-key", "The coach", Some("Answers questions about your character in plain words.".into()), Some(state(s.key_present)), coach, me),
             self.fold("trade-session", "Trade in one click", Some("Reach a seller from here, without the trade site.".into()), Some(state(s.session_present)), trade, me),
+            self.fold("trade-page", "On the trade site", Some("See in your browser what each item would do for you.".into()), Some(state(s.st.trade_page)), page, me),
             self.fold("saved-setups", "Saved setups", Some("Switch between characters or builds.".into()), Some(small(if s.st.profiles.is_empty() { "None".into() } else { s.st.profiles.len().to_string() })), setups, me),
         ]
     }

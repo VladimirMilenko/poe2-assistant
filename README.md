@@ -49,6 +49,14 @@ To check that a download was built from this code by GitHub: `gh attestation ver
 
 </details>
 
+## On the trade site
+
+A browser extension (Chrome, Edge, Brave and the like) shows under every listing on the official trade site what the item would do for your character: damage, tankiness, resistances, and whether it's an upgrade at all. The best buy among the results is marked.
+
+To install it, open **Setup, Extras, On the trade site** in the app and follow the four steps there. The app has to be running: it does the calculating.
+
+The extension reads the listings your browser has already loaded, so it makes no requests to the trade site. It talks only to the app on your PC, and the app answers only this extension. The code is in [`browser-extension`](browser-extension).
+
 ## Quick start (Windows)
 
 - **Packaged app:** unzip `PoE2-Assistant.zip` (from the GitHub releases) and run `PoE2 Assistant.exe`. It updates itself from the latest release.

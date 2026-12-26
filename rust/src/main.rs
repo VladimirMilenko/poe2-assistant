@@ -29,6 +29,7 @@ mod lean;
 mod learn;
 mod logfile;
 mod trade;
+mod tradepage;
 mod travel;
 mod update;
 mod brain;

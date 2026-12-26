@@ -35,6 +35,8 @@ pub enum Event {
     Engine { ready: bool },
     /// the coach turned advice down or brought it back, because you asked it to
     Advice(crate::coach::AdviceChange),
+    /// the browser extension asks about an item: who is it for?
+    TradePage(flume::Sender<crate::tradepage::Now>),
 }
 
 pub struct Services {
@@ -42,6 +44,7 @@ pub struct Services {
     pub assistant: Arc<Assistant>,
     pub account: Arc<PoeAccount>,
     pub log: Arc<ClientLogWatcher>,
+    pub page: crate::tradepage::TradePage,
     tx: flume::Sender<Event>,
     pub rx: flume::Receiver<Event>,
     syncing: Mutex<()>,
@@ -62,6 +65,7 @@ impl Services {
             assistant,
             account: Arc::new(PoeAccount::new(ua)),
             log: Arc::new(ClientLogWatcher::new()),
+            page: Default::default(),
             tx,
             rx,
             syncing: Mutex::new(()),

@@ -107,6 +107,8 @@ pub struct AppState {
     pub balance: crate::combat::Balance,
     /// chime + flash on the overlay when a copied item is an upgrade
     pub upgrade_alert: bool,
+    /// answer the browser extension, on this PC only
+    pub trade_page: bool,
     /// advice you turned down and how earlier advice turned out, per character and build
     #[serde(deserialize_with = "crate::learn::lenient")]
     pub learn: crate::learn::Memory,
@@ -192,6 +194,7 @@ impl Default for AppState {
             hardcore: None,
             balance: Default::default(),
             upgrade_alert: true,
+            trade_page: false,
             learn: Default::default(),
             bosses: BTreeMap::new(),
             act_of: None,

@@ -679,6 +679,15 @@ pub fn start(store: Entity<Store>, cx: &mut App) {
             store.update(cx, |s, _| s.svc.pob.kill());
             std::process::exit(fails);
         }
+        // answers the browser extension for a while, like the app does
+        if let Some(secs) = arg("--trade-page").and_then(|n| n.parse().ok()) {
+            settle(&store, wait, cx).await;
+            let on = store.read_with(cx, |s, _| s.svc.page.start(&s.svc));
+            println!("TRADE PAGE {on:?}");
+            cx.background_executor().timer(Duration::from_secs(secs)).await;
+            store.update(cx, |s, _| s.svc.pob.kill());
+            std::process::exit(0);
+        }
         if std::env::args().any(|a| a == "--idle") {
             settle(&store, wait, cx).await;
             let h = main.0.update(cx, |_, w, _| overlay::handle(w)).unwrap_or(0);
