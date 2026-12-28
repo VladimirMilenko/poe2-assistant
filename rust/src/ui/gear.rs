@@ -176,7 +176,84 @@ fn slot_find_list(s: &Store, f: &crate::shop::SlotFind, slot: &str, offers: Div)
         .child(offers)
 }
 
+/// What came of looking for something like the guide's item, in words.
+fn like_guide_head(f: &crate::shop::SlotFind, session: bool) -> String {
+    let g = f.guide.clone().unwrap_or_default();
+    let mut say = vec![];
+    if f.buys.is_empty() {
+        say.push(if g.wanted.is_empty() { "Nobody is selling it right now.".to_string() } else { format!("Nothing like it is for sale under {} exalted right now.", trim_num(f.budget)) });
+    } else {
+        if !g.wanted.is_empty() {
+            say.push(format!("{} like it for sale.", f.total));
+        }
+        if g.from_level.is_none() && !f.buys.iter().any(|b| b.kind.is_upgrade()) {
+            say.push(if g.wanted.is_empty() { "It isn't worth wearing yet." } else { "None of these is worth wearing yet." }.to_string());
+        }
+        say.push(how_to_buy(&f.buys, session));
+    }
+    if let Some(n) = g.from_level {
+        say.insert(0, format!("You can wear it from level {n}.{}", if f.buys.is_empty() { "" } else { " The numbers are what it would give you as you are now." }));
+    }
+    say.retain(|t| !t.is_empty());
+    say.join(" ")
+}
+
 impl MainView {
+    /// The item the guide wears in a slot, what's on it, and the search for one like it.
+    fn guide_item(&self, s: &Store, a: &Analysis, slot: &str, p: &crate::model::PlanItem, me: &Entity<Self>) -> Div {
+        let gives = delta(&p.stats, &p.base);
+        let usable = p.item.req.level <= a.you().state.level;
+        let name = p.item.display_name();
+        let what = if name.strip_prefix("Plan ").unwrap_or(&name) == p.item.base_name { kind_line(&p.item) } else { format!("{name}, {}", kind_line(&p.item)) };
+        let own: Vec<Div> = crate::uniqueloss::whole_lines(&p.item.lines).iter().filter(|l| l.0 == "explicit").map(|l| small(tidy(&l.1))).collect();
+        let (unique, some) = (p.item.rarity == "UNIQUE", !own.is_empty());
+        let mut d = col()
+            .gap(px(S12))
+            .child(
+                col()
+                    .gap(px(0.))
+                    .child(label(if usable { "The build wears" } else { "The build wears, later on" }))
+                    .child(row().items_start().gap(px(S16)).child(body(what).flex_1()).when(usable && gives.value.abs() > 0.01, |r| r.child(gain_end(&gives, true).text_size(px(T_SMALL)).line_height(px(22.)))))
+                    .children(own),
+            );
+        if s.ssf_mode() || !(unique || some && matches!(p.item.rarity.as_str(), "RARE" | "MAGIC")) {
+            return d;
+        }
+        let at = crate::shop::guide_key(slot);
+        let busy = s.slot_busy.as_deref() == Some(at.as_str());
+        let sl = slot.to_string();
+        let (text, tip) = if unique {
+            ("Find it on trade".to_string(), "Searches the trade site for this unique, at any price, and shows what it would do for you now.")
+        } else {
+            (format!("Find one like it under {} exalted", trim_num(s.st.shop_budget.max(1.0))), "Searches the trade site for the same kinds of stats, in amounts you can get at your level, and tries each item on your character.")
+        };
+        d = d.child(row().child(quiet(SharedString::from(format!("like-{slot}")), text).busy(busy).blocked(s.slot_busy.is_some() && !busy).tooltip(tip).on_click(on(&self.store, move |s, cx| s.find_like_guide(sl.clone(), cx)))));
+        if busy {
+            return d.child(small("Looking for it and trying it on your character. This takes a few seconds."));
+        }
+        match s.found(&at) {
+            None => d,
+            Some(Err(e)) => d.child(note(Tone::Orange, sentences(e))),
+            Some(Ok(f)) => {
+                let url = f.url.clone();
+                let g = f.guide.clone().unwrap_or_default();
+                let head = like_guide_head(f, s.session_present);
+                let offers = rows(f.buys.iter().take(6).enumerate().map(|(i, b)| {
+                    let (id, like) = (format!("like-{slot}-{i}"), b.exact.like.clone().map(small));
+                    if i == 0 { self.offer(s, b, &id, like, None, false, me) } else { self.other_offer(s, b, &id, like, None, me) }
+                }));
+                d.child(
+                    col()
+                        .gap(px(S4))
+                        .child(row().items_start().gap(px(S16)).child(small(head).flex_1()).child(link(SharedString::from(format!("like-open-{slot}")), "See them all").flex_none().on_click(move |_, _, cx| cx.open_url(&url))))
+                        .when(!g.wanted.is_empty(), |d| d.child(label(format!("Looked for, at your level: {}.", list(&g.wanted)))))
+                        .when(!g.later.is_empty(), |d| d.child(label(format!("Not on items you can wear yet: {}.", list(&g.later)))))
+                        .when(f.unpriced > 0, |d| d.child(label(format!("{} left out: priced in another currency, and the app doesn't know its rate.", plural(f.unpriced, "item")))))
+                        .child(offers),
+                )
+            }
+        }
+    }
     /// The first `n` offers for one slot: the one to buy, with why, then the others on a line each, opening to how they compare to
     /// that one. `loud`: getting the first is the page's main action.
     pub(super) fn offer_rows(&self, s: &Store, buys: &[Buy], n: usize, id: &str, loud: bool, me: &Entity<Self>) -> Div {
@@ -426,6 +503,9 @@ impl MainView {
             }
             d = d.child(find);
         }
+        if let Some(p) = a.divergence.as_ref().and_then(|d| d.plan_items.get(slot)) {
+            d = d.child(self.guide_item(s, a, slot, p, me));
+        }
 
         // ── quietly: what you wear, how to make it better, what the build has ──
         if let Some(it) = cur {
@@ -465,18 +545,6 @@ impl MainView {
             if !tips.is_empty() && cur.is_some() {
                 d = d.child(col().gap(px(S4)).child(label("Make yours better")).children(tips.into_iter().map(small)));
             }
-        }
-        if let Some(p) = a.divergence.as_ref().and_then(|d| d.plan_items.get(slot)) {
-            let gives = delta(&p.stats, &p.base);
-            let usable = p.item.req.level <= you.state.level;
-            let name = p.item.display_name();
-            let what = if name.strip_prefix("Plan ").unwrap_or(&name) == p.item.base_name { kind_line(&p.item) } else { format!("{name}, {}", kind_line(&p.item)) };
-            d = d.child(
-                col()
-                    .gap(px(0.))
-                    .child(label(if usable { "The build wears" } else { "The build wears, later on" }))
-                    .child(row().items_start().gap(px(S16)).child(body(what).flex_1()).when(usable && gives.value.abs() > 0.01, |r| r.child(gain_end(&gives, true).text_size(px(T_SMALL)).line_height(px(22.))))),
-            );
         }
         d
     }

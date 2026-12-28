@@ -26,6 +26,7 @@ mod fits;
 mod improve;
 mod journey;
 mod lean;
+mod like;
 mod learn;
 mod logfile;
 mod trade;
@@ -359,13 +360,16 @@ mod selftest {
             println!("batch split: {n} items from 3 pasted");
         }
         if std::env::args().any(|x| x == "--net") {
-            if std::env::var("POE2_SHOP_ONLY").is_err() {
+            // (one slot only: nothing else is asked, the site's limits are the player's too)
+            let one = std::env::var("POE2_NET_ONLY").map_or(false, |x| x.starts_with("slot:"));
+            if !one && std::env::var("POE2_SHOP_ONLY").is_err() {
                 fails += net_checks(&a);
             }
             let gd = s.assistant.gd.read().unwrap().clone(); // (no lock held below: the analysis may need to write it)
             if let (Some(gd), Some((_, it))) = (gd, a.you().details.items.iter().find(|(_, i)| i.summary.rarity == "RARE")) {
                 let league = std::env::var("POE2_LEAGUE").unwrap_or_else(|_| crate::trade::current_league());
-                match crate::trade::price_check(&it.raw, &gd, &league) {
+                match if one { Ok(Default::default()) } else { crate::trade::price_check(&it.raw, &gd, &league) } {
+                    _ if one => {}
                     Ok(p) => println!("price check ({league}): {} listed ({}), cheapest {:?}", p.total, p.basis, p.prices.iter().take(5).collect::<Vec<_>>()),
                     Err(e) => {
                         println!("FAIL price check: {e:#}");
@@ -377,10 +381,14 @@ mod selftest {
                     // one ranked search for a slot, then the same again (served from the cache)
                     for round in 0..2 {
                         let t = std::time::Instant::now();
-                        match crate::shop::slot_upgrades(&s.assistant, &req, slot, 10.0, &league) {
+                        let guide = slot.strip_prefix("guide ");
+                        let find = guide.map_or_else(|| crate::shop::slot_upgrades(&s.assistant, &req, slot, 10.0, &league), |g| crate::shop::like_guide(&s.assistant, &req, g, 10.0, &league));
+                        match find {
                             Ok(f) => {
                                 println!("slot {slot} round {round} ({} ms): {} listed, {} tried, {} upgrades", t.elapsed().as_millis(), f.total, f.tried, f.buys.len());
+                                println!("  {:?}", f.guide);
                                 for b in f.buys.iter().take(6) {
+                                    println!("  like {:?} {:?}", b.exact.like, b.kind);
                                     println!("  {:>5} ex  {} — {}  {} fits {:?} tipped {}", b.price, b.name, b.impact, b.exact.done.as_deref().unwrap_or(""), b.exact.fits, b.exact.tipped);
                                     println!("           takes {:?}, picture {:?}", b.exact.takes, b.exact.icon.as_deref().map(|u| u.len()));
                                     println!("        {} [{}]", b.exact.place.as_deref().unwrap_or("no place"), b.exact.stats.join(", "));

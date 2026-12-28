@@ -38,6 +38,8 @@ pub struct Exact {
     pub fits: Option<crate::fits::Fit>,
     /// it's first because of that: another one is a touch better now (`rank`)
     pub tipped: bool,
+    /// looked for because the guide wears something like it (`like_guide`): how much it's like that one
+    pub like: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -138,7 +140,7 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
         let mut worn = Default::default();
         let found = look(
             |listed| find(s, level, &ids, budget, league, PER_SLOT, listed),
-            |l, url, in_person| try_listing(assistant, &key, &a, &s.slot, l, url, league, in_person, &mut worn),
+            |l, url, in_person| try_listing(assistant, &key, &a, &s.slot, l, url, league, in_person, &mut worn, false),
             league,
             false,
         );
@@ -163,9 +165,8 @@ pub fn build(assistant: &Assistant, req: &Request, budget: f64, league: &str) ->
 }
 
 /// What came of looking for one slot.
-#[derive(Default)]
-struct Looked {
-    buys: Vec<Buy>,
+struct Looked<B> {
+    buys: Vec<B>,
     /// the search the buys are from (the first one, when there are none)
     url: String,
     /// for sale, read and left out for want of a rate: all searches together
@@ -177,8 +178,8 @@ struct Looked {
 type Found = Option<(String, u64, Vec<Value>)>;
 /// Instant buyout first. Sellers in person are only asked for when that has nothing better: always with `thorough`, else (a list
 /// of many slots, on a limited number of requests) only if all there was got tried.
-fn look(mut search: impl FnMut(&str) -> Result<Found>, mut try_on: impl FnMut(&Value, &str, bool) -> Option<Buy>, league: &str, thorough: bool) -> Result<Option<Looked>> {
-    let mut out = Looked::default();
+fn look<B>(mut search: impl FnMut(&str) -> Result<Found>, mut try_on: impl FnMut(&Value, &str, bool) -> Option<B>, league: &str, thorough: bool) -> Result<Option<Looked<B>>> {
+    let mut out = Looked { buys: vec![], url: String::new(), total: 0, read: 0, unpriced: 0 };
     let rates = crate::prices::known(league);
     for listed in [crate::trade::INSTANT, crate::trade::IN_PERSON] {
         let Some((id, total, listings)) = search(listed)? else { return Ok(None) };
@@ -247,8 +248,8 @@ fn place(stash: &Value) -> Option<String> {
 }
 
 /// Try one trade listing on your character; an upgrade becomes a Buy. It counts with runes in its sockets, and so does what you wear:
-/// `worn` keeps what that would give you, by slot.
-fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, in_person: bool, worn: &mut std::collections::HashMap<String, f64>) -> Option<Buy> {
+/// `worn` keeps what that would give you, by slot. `any`: one that isn't an upgrade counts too.
+fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slot: &str, l: &Value, url: &str, league: &str, in_person: bool, worn: &mut std::collections::HashMap<String, f64>, any: bool) -> Option<Buy> {
     let dbg = std::env::var("POE2_TRADE_DEBUG").is_ok();
     if l["gone"] == true {
         return None; // sold since
@@ -288,8 +289,11 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         let has: Vec<&str> = it["socketedItems"].as_array().into_iter().flatten().filter_map(|x| x["baseType"].as_str()).collect();
         eprintln!("[shop]     sockets {}, in them {has:?}, takes {takes:?}, rune lines {:?}", it["sockets"].as_array().map_or(0, |x| x.len()), it["runeMods"].as_array().into_iter().flatten().filter_map(|m| m["description"].as_str().or(m.as_str())).collect::<Vec<_>>());
     }
+    if any && v.kind == VerdictKind::CantUse {
+        return None;
+    }
     // (one that's only better because yours has an empty socket isn't)
-    if !v.kind.is_upgrade() || v.delta.value <= if yours > 0.0 { yours + 0.02 } else { 0.0 } {
+    if !any && (!v.kind.is_upgrade() || v.delta.value <= if yours > 0.0 { yours + 0.02 } else { 0.0 }) {
         return None;
     }
     let fits = assistant.fits(a, &raw, &v.slot);
@@ -319,6 +323,7 @@ fn try_listing(assistant: &Assistant, key: &str, a: &crate::model::Analysis, slo
         exact: Exact {
             fits,
             tipped: false,
+            like: None,
             stats: crate::extras::api_item_stats(&l["item"]),
             call: crate::extras::api_item_name(&l["item"]),
             place: place(&l["listing"]["stash"]).filter(|_| !in_person),
@@ -363,6 +368,21 @@ pub struct SlotFind {
     /// the character it was tried on (`Analysis::key`)
     pub key: String,
     pub at: Option<std::time::Instant>,
+    /// it was a search for something like the guide's item there (`like_guide`), and not for upgrades
+    pub guide: Option<GuideFind>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct GuideFind {
+    /// the level the guide's own unique asks for, when that's above yours
+    pub from_level: Option<f64>,
+    /// "maximum life 40+": what was looked for. Empty for a unique
+    pub wanted: Vec<String>,
+    /// stats of the guide's item that nothing you can wear has yet
+    pub later: Vec<String>,
+}
+/// Where the answer of `like_guide` is kept next to those of `slot_upgrades`.
+pub fn guide_key(slot: &str) -> String {
+    format!("guide {slot}")
 }
 
 /// Listings tried for a single slot (two fetch requests; the ranked search puts the best first).
@@ -377,7 +397,7 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
     let mut worn = Default::default();
     let found = look(
         |listed| find(&s, level, &ids, budget, league, PER_SLOT_DEEP, listed),
-        |l, url, in_person| try_listing(assistant, &key, &a, slot, l, url, league, in_person, &mut worn),
+        |l, url, in_person| try_listing(assistant, &key, &a, slot, l, url, league, in_person, &mut worn, false),
         league,
         true,
     )?
@@ -392,9 +412,85 @@ pub fn slot_upgrades(assistant: &Assistant, req: &Request, slot: &str, budget: f
         unpriced: found.unpriced,
         key,
         at: Some(std::time::Instant::now()),
+        guide: None,
     };
     rank(&mut out.buys, budget);
     Ok(out)
+}
+
+/// So many to choose from is enough: the search isn't made wider.
+const ENOUGH: usize = 6;
+/// What's for sale like the item the guide wears in `slot`: that very unique, or a rare with the same kinds of stats, as much of each
+/// as you can wear. Tried on your character, better or not.
+pub fn like_guide(assistant: &Assistant, req: &Request, slot: &str, budget: f64, league: &str) -> Result<SlotFind> {
+    let ids = crate::trade::stat_ids()?;
+    let a = assistant.analyze(req)?;
+    let gd = assistant.gd.read().unwrap().clone().ok_or_else(|| anyhow::anyhow!("the game's data isn't loaded yet"))?;
+    let raw = a.plan.as_ref().and_then(|p| p.details.items.get(slot)).map(|i| i.raw.clone()).ok_or_else(|| anyhow::anyhow!("the guide has no item there"))?;
+    let guide = crate::engine::parse_item(&raw, &gd).ok_or_else(|| anyhow::anyhow!("the app can't read the guide's item"))?;
+    let (level, unique) = (a.level(), guide.rarity == "UNIQUE");
+    let w = if unique { Default::default() } else { crate::like::wanted(&guide, level, &gd) };
+    let tries = crate::like::queries(&guide, &w, level, budget, &gd, &ids, crate::config::trade_session().is_some());
+    if tries.is_empty() {
+        anyhow::bail!("the guide doesn't say which stats this item needs, so there's nothing to search for");
+    }
+    let key = a.key.clone().unwrap_or_default();
+    let mut worn = Default::default();
+    let found = look(
+        |listed| {
+            let mut all: Found = None;
+            for (i, q) in tries.iter().enumerate() {
+                match crate::trade::search_fetch(league, &crate::trade::among(q, listed), if unique { PER_SLOT } else { PER_SLOT_DEEP }) {
+                    // (the next search is wider: the few this one had are in it as well)
+                    Ok((id, total, more)) => {
+                        let mut got = all.take().map(|x| x.2).unwrap_or_default();
+                        let new: Vec<Value> = more.into_iter().filter(|l| !got.iter().any(|g| g["id"] == l["id"])).collect();
+                        got.extend(new);
+                        let enough = got.len() >= ENOUGH;
+                        all = Some((id, total, got));
+                        if enough {
+                            break;
+                        }
+                    }
+                    // (the site turned the search down: a simpler one is next)
+                    Err(e) if e.to_string().contains("400") && i + 1 < tries.len() => crate::logfile::log(format!("search like the guide's item refused, trying a simpler one: {e:#}")),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(all)
+        },
+        |l, url, in_person| {
+            let mut b = try_listing(assistant, &key, &a, slot, l, url, league, in_person, &mut worn, true)?;
+            // (that it fits the final build goes without saying)
+            b.exact.fits = None;
+            let l = crate::engine::parse_item(&b.raw, &gd).filter(|_| !unique).map(|it| crate::like::like(&it, &w));
+            b.exact.like = l.as_ref().map(|l| l.words());
+            Some((b, l.map_or(0, |l| l.has)))
+        },
+        league,
+        true,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("nothing to search for in this slot"))?;
+    let mut buys = found.buys;
+    // what makes you stronger first; of those, the most like it
+    buys.sort_by(|(x, m), (y, n)| y.kind.is_upgrade().cmp(&x.kind.is_upgrade()).then(n.cmp(m)).then(worth_buying(y, budget).total_cmp(&worth_buying(x, budget))).then(x.total().total_cmp(&y.total())));
+    let need = guide.base_data.map(|b| gd.bases[b].req.l).into_iter().chain(guide.req_level).fold(0.0, f64::max);
+    Ok(SlotFind {
+        slot: slot.to_string(),
+        budget,
+        total: found.total,
+        tried: found.read - found.unpriced,
+        buys: buys.into_iter().map(|x| x.0).collect(),
+        url: found.url,
+        unpriced: found.unpriced,
+        key,
+        at: Some(std::time::Instant::now()),
+        guide: Some(GuideFind {
+            from_level: Some(need).filter(|n| unique && *n > level),
+            wanted: w.aims.iter().map(|x| x.words()).collect(),
+            later: w.later,
+        }),
+    })
 }
 
 /// What an offer is worth buying: its gain, less up to a quarter of it for a price that takes the whole budget. So the strongest one

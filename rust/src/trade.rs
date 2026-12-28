@@ -75,6 +75,18 @@ fn pseudo(key: &str) -> Option<String> {
     matches!(e, "fire" | "cold" | "lightning" | "chaos").then(|| format!("pseudo.pseudo_total_{e}_resistance"))
 }
 
+/// The trade site's id of a stat (`ItemMod::key`) on an item of type `ty`.
+pub fn stat_id(key: &str, ty: &str, ids: &HashMap<String, String>) -> Option<String> {
+    pseudo(key).or_else(|| explicit_id(key, ty, ids))
+}
+/// The site keeps a few stats twice: "(Local)" is the item's own evasion or attack speed, the other one is the character's. An item only
+/// has the one that goes with its type.
+fn explicit_id(key: &str, ty: &str, ids: &HashMap<String, String>) -> Option<String> {
+    let key = norm(key);
+    let own = if crate::engine::is_armour(ty) || ty == "Focus" { ["armour", "evasion rating", "energy shield", "block chance"].iter().any(|d| key.contains(d)) } else { category(ty, "").map_or(false, |c| c.starts_with("weapon.")) };
+    own.then(|| ids.get(&format!("{key} (local)"))).flatten().or_else(|| ids.get(&key)).cloned()
+}
+
 pub fn category(ty: &str, sub: &str) -> Option<&'static str> {
     Some(match ty {
         "Body Armour" => "armour.chest",
@@ -129,7 +141,7 @@ pub fn slot_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>) 
     for a in &ideal.affixes {
         for line in a.text.split(" / ") {
             let t = templ(line);
-            if let Some(id) = pseudo(&t.key).or_else(|| ids.get(&norm(&t.key)).cloned()) {
+            if let Some(id) = stat_id(&t.key, &ideal.base.ty, ids) {
                 if !filters.iter().any(|f: &Value| f["id"] == *id) {
                     let min = if t.lo > 0.0 { (t.lo * 0.75).floor() } else { t.lo };
                     filters.push(json!({ "id": id, "value": { "min": min } }));
@@ -177,7 +189,7 @@ pub fn ranked_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, String>
             let w = a.weights.get(i).copied().unwrap_or(0.0);
             let t = templ(line);
             // a real (explicit) stat: pseudo totals aren't sortable everywhere
-            let Some(id) = ids.get(&norm(&t.key)).cloned() else { continue };
+            let Some(id) = explicit_id(&t.key, &ideal.base.ty, ids) else { continue };
             // weight per point × a typical roll = what the line is worth
             let worth = w * t.hi.abs().max(t.lo.abs()).max(t.value.abs()).max(1.0);
             if worth > 0.0 && best.as_ref().map_or(true, |b| worth > b.0) {
@@ -203,7 +215,7 @@ pub fn weighted_query(slot: &EngineSlot, level: f64, ids: &HashMap<String, Strin
                 continue;
             }
             let t = templ(line);
-            let Some(id) = pseudo(&t.key).or_else(|| ids.get(&norm(&t.key)).cloned()) else { continue };
+            let Some(id) = stat_id(&t.key, &ideal.base.ty, ids) else { continue };
             // weights in "per point × 100", rounded: readable on the site
             let w = ((w * 100.0 * 100.0).round() / 100.0).max(0.01);
             match filters.iter_mut().find(|f| f["id"] == *id) {
@@ -310,7 +322,7 @@ pub fn listing_url(league: &str, id: &str) -> String {
 }
 
 /// What similar items are listed for on the trade site right now.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PriceInfo {
     /// listings matching the search
     pub total: u64,
@@ -355,12 +367,13 @@ fn like_query(item: &crate::engine::Item, by: &[crate::sale::By], corrupted: boo
     if !corrupted {
         q["query"]["filters"]["misc_filters"] = json!({ "filters": { "corrupted": { "option": "false" } } });
     }
+    let ty = item.base_data.map_or("", |b| gd.bases[b].ty.as_str());
     let (mut stats, mut n) = (vec![], 0);
     for x in by {
         match x {
             By::Stat(key, least) => {
                 // (the total also counts what the item has from elsewhere, for the others as well)
-                let Some(id) = pseudo(key).filter(|_| !unique).or_else(|| ids.get(&norm(key)).cloned()) else { continue };
+                let Some(id) = pseudo(key).filter(|_| !unique).or_else(|| explicit_id(key, ty, ids)) else { continue };
                 stats.push(json!({ "id": id, "value": { "min": least } }));
             }
             By::Total(what, least) => q["query"]["filters"]["equipment_filters"]["filters"][*what] = json!({ "min": least }),
@@ -377,8 +390,9 @@ fn like_query(item: &crate::engine::Item, by: &[crate::sale::By], corrupted: boo
 pub fn similar_query(item: &crate::engine::Item, gd: &crate::engine::GameData, ids: &HashMap<String, String>) -> (Value, String) {
     let status = json!({ "option": INSTANT });
     let mut filters: Vec<Value> = vec![];
+    let ty = item.base_data.map_or("", |b| gd.bases[b].ty.as_str());
     for m in item.mods.iter().filter(|m| m.kind == "explicit" && !m.key.is_empty()) {
-        let Some(id) = pseudo(&m.key).or_else(|| ids.get(&norm(&m.key)).cloned()) else { continue };
+        let Some(id) = stat_id(&m.key, ty, ids) else { continue };
         if filters.iter().any(|f| f["id"] == *id) {
             continue;
         }
@@ -708,6 +722,14 @@ mod tests {
         let q = like_query(&item, &[By::Stat("+# to all attributes".into(), 50.0)], true, &gd, &ids).unwrap();
         assert_eq!((&q["query"]["name"], &q["query"]["stats"][0]["filters"][0]["id"], q["query"]["filters"].get("misc_filters")), (&json!("Astramentis"), &json!("explicit.stat_all"), None));
         assert!(like_query(&item, &[], true, &gd, &ids).is_some());
+    }
+    #[test]
+    fn the_items_own_stat_or_the_characters() {
+        let e = |id: &str, text: &str| json!({ "id": id, "text": text, "type": "explicit" });
+        let ids = parse_stats(&json!({ "result": [{ "entries": [e("explicit.own", "#% increased Evasion Rating (Local)"), e("explicit.char", "#% increased Evasion Rating"), e("explicit.fast", "#% increased Attack Speed (Local)"), e("explicit.faster", "#% increased Attack Speed")] }] }));
+        let id = |key: &str, ty: &str| stat_id(key, ty, &ids).unwrap();
+        let (ev, fast) = ("#% increased evasion rating", "#% increased attack speed");
+        assert_eq!((id(ev, "Boots"), id(ev, "Amulet"), id(fast, "Bow"), id(fast, "Gloves")), ("explicit.own".into(), "explicit.char".into(), "explicit.fast".into(), "explicit.faster".into()));
     }
     #[test]
     fn builds_a_search() {

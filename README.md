@@ -111,6 +111,8 @@ It's one `.exe`, with no Node, browser or Electron.
 - *Look for one to buy* asks the trade site for that slot, only when you press it. One offer is marked *Best one to buy*, with why; each of the others says how it compares. The strongest one wins, unless another gives nearly as much for clearly less (`shop::rank`). You see what's on each one and where it lies in the seller's shop, the link opens exactly that listing, and *Travel* copies its name for the shop's search box. Empty sockets count as if the best runes were in, with what those cost; so do yours.
 - Prices of currency, essences and runes come from poe.ninja, at most once an hour. Playing solo self-found, there are no prices and nothing to buy.
 
+- *Find one like it* (on the item the build wears) searches for the guide's own item: a unique by its name, a rare by its kinds of stats. The amounts are what you can wear at your level (`like.rs`), since the guide's rolls are for the finished build. Each offer says how many of the stats it has and what it would do for you now.
+
 **Trade links.**
 - "Find one on trade" opens the official PoE2 trade site.
 - The search uses the slot's item category, at most your level, and the realistic rare's mods (at least half of them, at decent rolls).

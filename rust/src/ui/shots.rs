@@ -155,6 +155,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                     extra: if price == 6.0 { 3.5 } else { 0.0 },
                     fits: (price == 6.0 || price == 8.0).then_some(crate::fits::Fit::Kind),
                     tipped: false,
+                    like: None,
                 },
             };
             // as with a trade site session: one to travel to, one that others want too, one to write to
@@ -177,6 +178,14 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
                 .collect();
             crate::shop::rank(&mut offers, 10.0);
             s.got_offers(&owner, "Weapon 1".into(), Ok(SlotFind { slot: "Weapon 1".into(), budget: 10.0, total: 143, tried: 20, buys: offers, key: key.clone(), ..Default::default() }), cx);
+            let mut like: Vec<Buy> = [("Dusk Pace, Lizardscale Boots", 4.0, (0.0, 9.0), "Has 4 of the 5 stats, short on chaos resistance"), ("Gale Tread, Lizardscale Boots", 2.0, (0.0, 5.0), "Has 3 of the 5 stats, short on maximum life and chaos resistance")].into_iter().map(|(n, p, by, l)| {
+                let mut b = buy("Boots", n, p, by);
+                (b.exact.like, b.hideout_token) = (Some(l.into()), token());
+                b
+            }).collect();
+            like[1].kind = crate::assess::VerdictKind::Sidegrade;
+            let guide = Some(crate::shop::GuideFind { from_level: None, wanted: vec!["movement speed 12+".into(), "maximum life 45+".into(), "evasion rating 30+".into(), "fire resistance 15+".into()], later: vec!["chaos resistance".into()] });
+            s.got_offers(&owner, crate::shop::guide_key("Boots"), Ok(SlotFind { slot: "Boots".into(), budget: 10.0, total: 31, tried: 20, buys: like, key: key.clone(), guide, ..Default::default() }), cx);
             s.got_shop(&owner, key, Ok(ShopPlan { budget: 10.0, pick: best[..2].to_vec(), best, searched: vec!["Weapon 1".into(); 8], nothing: vec!["Helmet".into(), "Gloves".into(), "Boots".into()], stopped: None }), cx);
             let uniq = |name: &str, base: &str, slot: &str, impact: &str, price: Option<(f64, String)>| UniquePick { name: name.into(), base: base.into(), slot: slot.into(), req: 28.0, value: 0.1, impact: impact.into(), kind: crate::assess::VerdictKind::Upgrade, price, listed: 12, url: Some("https://example.invalid".into()) };
             // (the uniques were looked for with other gear on)
@@ -252,7 +261,7 @@ fn stage(s: &mut Store, state: &str, cx: &mut Context<Store>) {
             };
             for (i, slot) in slots.into_iter().take(2).enumerate() {
                 let buys = if i == 0 && state == "offer" { vec![buy(&slot, "Bramble Thunder, Bombard Crossbow of the Exceptionally Long Name", 6.0, None, 64.0), buy(&slot, "Doom Loop, Bombard Crossbow", 9.0, Some((1.0, "chaos".into())), 41.0), buy(&slot, "Rift Bane, Bombard Crossbow", 2.0, None, 22.0)] } else { vec![] };
-                s.slot_finds.insert(slot.clone(), Ok(SlotFind { slot, budget: 10.0, total: 143, tried: 19, unpriced: 1 - i, buys, url: "https://example.invalid".into(), key: key.clone(), at: Some(Instant::now()) }));
+                s.slot_finds.insert(slot.clone(), Ok(SlotFind { slot, budget: 10.0, total: 143, tried: 19, unpriced: 1 - i, buys, url: "https://example.invalid".into(), key: key.clone(), at: Some(Instant::now()), guide: None }));
             }
             s.offers_into_plan();
         }

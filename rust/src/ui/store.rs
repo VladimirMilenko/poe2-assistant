@@ -401,27 +401,34 @@ impl Store {
 
     /// Search the trade site for one slot and try the listings on your character — results show in the slot.
     pub fn find_slot_upgrades(&mut self, slot: String, cx: &mut Context<Self>) {
+        self.look_for(slot, false, cx);
+    }
+    /// Search it for something like the item the guide wears there.
+    pub fn find_like_guide(&mut self, slot: String, cx: &mut Context<Self>) {
+        self.look_for(slot, true, cx);
+    }
+    fn look_for(&mut self, slot: String, guide: bool, cx: &mut Context<Self>) {
         if offline() {
             return;
         }
         if self.slot_busy.is_some() || self.analysis.is_none() {
             return;
         }
-        self.slot_busy = Some(slot.clone());
+        let at = if guide { crate::shop::guide_key(&slot) } else { slot.clone() };
+        self.slot_busy = Some(at.clone());
         cx.notify();
         let svc = self.svc.clone();
         let req = self.request();
         let budget = self.st.shop_budget.max(1.0);
         let league = self.league();
-        let sl = slot.clone();
         let owner = req.owner();
         let rx = bg(move || {
             let league = league.unwrap_or_else(crate::trade::current_league);
-            crate::shop::slot_upgrades(&svc.assistant, &req, &sl, budget, &league).map_err(|e| format!("{e:#}"))
+            if guide { crate::shop::like_guide(&svc.assistant, &req, &slot, budget, &league) } else { crate::shop::slot_upgrades(&svc.assistant, &req, &slot, budget, &league) }.map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let r = rx.recv_async().await.unwrap_or_else(|_| Err("failed".into()));
-            let _ = this.update(cx, |s, cx| s.got_offers(&owner, slot, r, cx));
+            let _ = this.update(cx, |s, cx| s.got_offers(&owner, at, r, cx));
         })
         .detach();
     }
@@ -452,7 +459,7 @@ impl Store {
     /// What was found for sale, for the character as it is, into the plan's ways to buy.
     pub(super) fn offers_into_plan(&mut self) {
         let (Some(key), Some(p)) = (self.analysis.as_ref().and_then(|a| a.key.clone()), self.brain.as_mut()) else { return };
-        let fits: Vec<_> = self.slot_finds.values().flatten().filter(|f| f.key == key).collect();
+        let fits: Vec<_> = self.slot_finds.values().flatten().filter(|f| f.key == key && f.guide.is_none()).collect();
         if !fits.is_empty() {
             let q = Arc::make_mut(p);
             fits.into_iter().for_each(|f| crate::craftplan::with_offer(q, f));
